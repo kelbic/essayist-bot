@@ -15,6 +15,7 @@ import asyncio
 import html
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 
@@ -251,7 +252,7 @@ def _footer_html(d, info: dict | None) -> str:
         return ""
     link = f"https://t.me/{TWIDGEST_BOT}?start=src_c{int(d.channel_id)}"
     collected = f'<a href="{link}">Собрано @{TWIDGEST_BOT}</a>'
-    if d.author and d.tweet_id and not str(d.tweet_id).startswith("custom:"):
+    if d.author and d.tweet_id and not str(d.tweet_id).startswith(("custom:", "pending:")):
         src = f"https://x.com/{d.author}/status/{d.tweet_id}"
         return f'<a href="{html.escape(src)}">→ Источник</a> · {collected}'
     return collected
@@ -299,6 +300,115 @@ def _card(cand_title: str, author: str | None, niche: str, res) -> str:
     return head[:TG_LIMIT]
 
 
+_DEEPLINK_PENDING_RE = re.compile(r"^essay_p(\d+)$")
+_DEEPLINK_TWEET_RE = re.compile(r"^essay_(\d+)_([A-Za-z0-9_:-]+)$")
+
+
+def parse_essay_deeplink(arg: str | None) -> tuple[str, int, str | None] | None:
+    """Разбирает start-параметры из предложки Twidgest:
+    - 'essay_p<pending_post_id>' -> ('pending', pending_post_id, None)
+    - 'essay_<channel_id>_<tweet_id>' -> ('tweet', channel_id, tweet_id)
+    """
+    raw = (arg or "").strip()
+    if not raw:
+        return None
+    mp = _DEEPLINK_PENDING_RE.match(raw)
+    if mp:
+        return ("pending", int(mp.group(1)), None)
+    mt = _DEEPLINK_TWEET_RE.match(raw)
+    if mt:
+        return ("tweet", int(mt.group(1)), mt.group(2))
+    return None
+
+
+async def _handle_deeplink_essay(
+    message: Message,
+    uid: int,
+    deeplink: tuple[str, int, str | None],
+) -> None:
+    """Запускает генерацию разбора по переходу из карточки предложки Twidgest."""
+    if not await auth.is_entitled(st, uid, ADMIN):
+        await message.answer(NO_PRO, reply_markup=_buy_kb())
+        return
+
+    kind, first_id, tweet_id = deeplink
+    if kind == "pending":
+        cand = await candidates.get_by_pending_post(TWIDGEST_DB, first_id)
+        if not cand:
+            await message.answer("⚠️ Карточка предложки не найдена в базе Twidgest.")
+            return
+        ch, allowed = await _resolve_channel(uid, cand.channel_id)
+        if not ch or not ch.target_chat_id:
+            await message.answer("Канал не найден или без target_chat_id.")
+            return
+        if not allowed:
+            await message.answer(NO_ACCESS_CHANNEL)
+            return
+    else:
+        ch, allowed = await _resolve_channel(uid, first_id)
+        if not ch or not ch.target_chat_id:
+            await message.answer("Канал не найден или без target_chat_id.")
+            return
+        if not allowed:
+            await message.answer(NO_ACCESS_CHANNEL)
+            return
+        cand = await candidates.get_by_tweet(TWIDGEST_DB, first_id, tweet_id or "")
+        if not cand:
+            await message.answer("⚠️ Твит не найден в базе канала.")
+            return
+
+    if not cand.target_chat_id:
+        await message.answer("У канала нет target_chat_id.")
+        return
+
+    ok_q, deny = await _quota_take(uid)
+    if not ok_q:
+        await message.answer(deny, reply_markup=_buy_kb())
+        return
+
+    author_lbl = f"@{cand.author}" if cand.author else "источнику"
+    await message.answer(
+        f"🔎 Генерирую разбор по {author_lbl} (канал «{cand.title}», ниша: {cand.niche})… ~минуту."
+    )
+    res = await generate_essay(
+        tweet_text=cand.text,
+        author=cand.author or None,
+        niche=cand.niche,
+        channel=cand.title,
+        api_key=ANTHROPIC_KEY,
+    )
+    await st.record_cost(
+        cand.channel_id, uid, res.ok, res.total_searches, res.tokens_in, res.tokens_out
+    )
+    if not res.ok:
+        await st.refund_essay(uid)
+        await message.answer(f"⚠️ Не получилось: {res.error}")
+        if res.infra_error:
+            await _alert_admin_infra(message.bot, res.error)
+        return
+
+    did = await st.create_draft(
+        channel_id=cand.channel_id,
+        owner_user_id=ch.user_id,
+        tweet_id=cand.tweet_id,
+        tweet_text=cand.text,
+        author=cand.author or None,
+        niche=cand.niche,
+        target_chat_id=cand.target_chat_id,
+        title=cand.title,
+        brief=res.brief,
+        draft=res.draft,
+        violations=res.violations,
+        total_searches=res.total_searches,
+    )
+    for chunk in _chunks(res.draft):
+        await message.answer(chunk)
+    await message.answer(
+        _card(cand.title, cand.author or None, cand.niche, res),
+        reply_markup=_kb_main(did),
+    )
+
+
 @dp.message(Command("start"))
 async def cmd_start(message: Message, command: CommandObject) -> None:
     uid = message.from_user.id
@@ -306,6 +416,11 @@ async def cmd_start(message: Message, command: CommandObject) -> None:
     just_granted = False
     if not _is_admin(uid):
         just_granted = await st.ensure_trial(uid)  # авто-триал, ровно один раз
+
+    deeplink = parse_essay_deeplink(command.args if command else None)
+    if deeplink is not None:
+        await _handle_deeplink_essay(message, uid, deeplink)
+        return
     if await auth.is_entitled(st, uid, ADMIN):
         suffix = ""
         if just_granted:
