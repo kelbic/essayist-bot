@@ -1,16 +1,20 @@
-"""Essayist: твит-сигнал → заземлённый авторский разбор через Anthropic web_search.
+"""Essayist: твит-сигнал → заземлённый авторский разбор через единый OpenRouter + Web Search.
 
 Изолированный модуль: ничего из twidgest не импортирует.
-Оптимизированная схема (3 рычага экономии + рост качества текста):
-1. Двухступенчатая маршрутизация: быстрая модель (Haiku) ведёт планирование,
-   пакетный веб-поиск, синтез брифа и JSON-фактчекинг; сильная редакторская
-   модель (Sonnet) пишет и правит только сам авторский текст (_draft / _revise).
-2. Native Anthropic Prompt Caching (`cache_control: {"type": "ephemeral"}`) на
-   статичном system-блоке И на общем блоке `ТВИТ + БРИФ` между _draft → _revise
-   + 2 эталонных few-shot разбора вместо стены запретов.
-3. Пакетный веб-поиск: 4–6 вопросов объединяются в 2 сгруппированных search-вызова
-   (max_uses=2 на группу → максимум 4 поиска вместо 12), режа входные токены поиска
-   в 2–3× при сохранении предохранителя «0 поисков = ошибка».
+Оптимизированная схема (единый OpenRouter + защита цены + встроенный веб-поиск):
+1. Трёхступенчатая маршрутизация моделей через переменные окружения:
+   - OPENROUTER_MODEL_FAST (default: google/gemini-2.5-flash-lite) — PLANNER и SEARCHER;
+   - OPENROUTER_MODEL_CRITIC (default: google/gemini-2.5-flash) — SYNTHESIZER и CRITIC;
+   - OPENROUTER_MODEL_STRONG (default: deepseek/deepseek-v3.2-exp; либо одной строкой
+     в .env переключается на anthropic/claude-sonnet-4.5) — DRAFTER и REVISE.
+2. Защита цены на фолбэках провайдеров: "provider": {"sort": "price", "allow_fallbacks": true}
+   (управляется через OPENROUTER_PROVIDER_SORT и OPENROUTER_ALLOW_FALLBACKS) +
+   кэширование статичного system-промпта и общего контекста ТВИТ + БРИФ.
+3. Встроенный веб-поиск OpenRouter ("plugins": [{"id": "web", "max_results": 5}]) вместо
+   дорогого прямого Anthropic web_search ($10/1K), извлечение реальных url_citation и
+   жёсткий предохранитель: 0 реальных веб-источников → прерывание без выдумки.
+4. Точный учёт себестоимости по фактическому полю usage.cost (USD) от OpenRouter
+   с расчётным фолбэком по токенам, если провайдер не прислал cost.
 """
 from __future__ import annotations
 
@@ -20,17 +24,48 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import aiohttp
 
 logger = logging.getLogger("essayist")
 
-ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
-ANTHROPIC_VERSION = "2023-06-01"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504, 529}
-DEFAULT_MODEL = "claude-sonnet-4-6"
-DEFAULT_FAST_MODEL = "claude-haiku-4-5"
+
+DEFAULT_MODEL_FAST = "google/gemini-2.5-flash-lite"
+DEFAULT_MODEL_CRITIC = "google/gemini-2.5-flash"
+DEFAULT_MODEL_STRONG = "deepseek/deepseek-v3.2-exp"
+DEFAULT_MODEL_FALLBACK = "deepseek/deepseek-v3.2"
+
+# Алиасы обратной совместимости
+DEFAULT_FAST_MODEL = DEFAULT_MODEL_FAST
+DEFAULT_MODEL = DEFAULT_MODEL_STRONG
+
+DEFAULT_WEB_MAX_RESULTS = 5
+
+# Расчётные тарифы фолбэка (USD за 1M in / 1M out токенов), если провайдер не вернул usage.cost
+_FALLBACK_PRICING_PER_MTOK: tuple[tuple[str, float, float], ...] = (
+    ("gemini-2.5-flash-lite", 0.10, 0.40),
+    ("gemini-3.1-flash-lite", 0.25, 1.50),
+    ("gemini-2.5-flash", 0.30, 2.50),
+    ("gemini-3-flash", 0.50, 3.00),
+    ("gemini-3.5-flash", 1.50, 9.00),
+    ("deepseek-v3.2-exp", 0.27, 0.41),
+    ("deepseek-v3.2", 0.26, 0.38),
+    ("deepseek", 0.27, 1.10),
+    ("claude-haiku", 1.00, 5.00),
+    ("claude-sonnet", 3.00, 15.00),
+)
+_DEFAULT_FALLBACK_RATE = (0.50, 2.00)
+_FALLBACK_WEB_SEARCH_USD = 0.005  # базовый тариф поиска OpenRouter (Parallel/Firecrawl/Perplexity)
+
+_TRACKING_QUERY_PARAMS = frozenset({
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "utm_id", "fbclid", "gclid", "mc_cid", "mc_eid", "yclid",
+})
+_MD_LINK_RE = re.compile(r"\[([^\[\]\n]{1,200})\]\((https?://[^\s()<>]+)\)")
 
 
 # ── Substance Gate (зеркало twidgest core/quality_gate.find_teaser_admission) ──────────
@@ -79,6 +114,13 @@ def find_teaser_admission(text: str) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class WebSource:
+    url: str
+    title: str = ""
+    snippet: str = ""
+
+
 @dataclass
 class EssayResult:
     ok: bool
@@ -92,23 +134,230 @@ class EssayResult:
     tokens_out: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    cost_usd: float = 0.0
 
 
-class _Anthropic:
-    def __init__(self, api_key: str, model: str, max_attempts: int = 6,
-                 base_delay: float = 5.0, timeout: int = 180) -> None:
+def _clean_source_url(raw_url: str) -> str | None:
+    """Валидирует http(s)-ссылку и убирает трекинговые utm/fbclid хвосты и якоря."""
+    u = (raw_url or "").strip().rstrip(".,;:)>]\"'")
+    if not u:
+        return None
+    try:
+        parts = urlsplit(u)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or not parts.netloc:
+        return None
+    kept_q = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in _TRACKING_QUERY_PARAMS and not k.lower().startswith("utm_")
+    ]
+    clean_query = urlencode(kept_q, doseq=True)
+    return urlunsplit((scheme, parts.netloc.lower(), parts.path or "/", clean_query, ""))
+
+
+def _domain_of(url: str) -> str:
+    try:
+        host = urlsplit(url).netloc.lower()
+        return host.removeprefix("www.") or url
+    except ValueError:
+        return url
+
+
+def extract_web_sources(data: dict | None) -> list[WebSource]:
+    """Извлекает реальные веб-источники из ответа OpenRouter Chat Completions:
+    1) message.annotations (элементы type == 'url_citation', вложенный или плоский формат);
+    2) API-массив citations (поддержка нативного поиска провайдеров);
+    3) обогащение заголовков и верифицированных под-ссылок из markdown-ссылок ответа,
+       ТОЛЬКО если API реально вернул хотя бы один поисковый источник (иначе сработает
+       предохранитель — модель не может обойти его выдуманной ссылкой в тексте).
+    """
+    if not isinstance(data, dict):
+        return []
+    choices = data.get("choices")
+    msg: dict = {}
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        if not isinstance(msg, dict):
+            msg = {}
+
+    by_url: dict[str, WebSource] = {}
+    grounded_hosts: set[str] = set()
+
+    def _add(raw_url: str, title: str = "", snippet: str = "") -> None:
+        clean = _clean_source_url(raw_url)
+        if not clean:
+            return
+        grounded_hosts.add(_domain_of(clean))
+        clean_title = re.sub(r"\s+", " ", (title or "")).strip()[:200]
+        clean_snip = re.sub(r"\s+", " ", (snippet or "")).strip()[:300]
+        prev = by_url.get(clean)
+        if prev is None:
+            by_url[clean] = WebSource(url=clean, title=clean_title, snippet=clean_snip)
+        else:
+            by_url[clean] = WebSource(
+                url=clean,
+                title=prev.title or clean_title,
+                snippet=prev.snippet or clean_snip,
+            )
+
+    annotations = msg.get("annotations")
+    if isinstance(annotations, list):
+        for ann in annotations:
+            if not isinstance(ann, dict) or ann.get("type") != "url_citation":
+                continue
+            nested = ann.get("url_citation")
+            uc = nested if isinstance(nested, dict) else ann
+            _add(
+                str(uc.get("url") or ""),
+                str(uc.get("title") or ""),
+                str(uc.get("content") or uc.get("snippet") or ""),
+            )
+
+    for raw_cit_list in (msg.get("citations"), data.get("citations")):
+        if isinstance(raw_cit_list, list):
+            for item in raw_cit_list:
+                if isinstance(item, str):
+                    _add(item)
+                elif isinstance(item, dict):
+                    _add(
+                        str(item.get("url") or ""),
+                        str(item.get("title") or ""),
+                        str(item.get("content") or item.get("snippet") or ""),
+                    )
+
+    # Жёсткий барьер: если сам поиск не прислал ни одной url_citation/citations,
+    # ссылки внутри текста ответа НЕ считаются реальным веб-поиском.
+    if not by_url:
+        return []
+
+    content_txt = msg.get("content")
+    if isinstance(content_txt, str) and content_txt:
+        for label, link in _MD_LINK_RE.findall(content_txt):
+            clean = _clean_source_url(link)
+            if not clean:
+                continue
+            if clean in by_url or _domain_of(clean) in grounded_hosts:
+                _add(clean, title=label)
+
+    return list(by_url.values())
+
+
+def _format_sources_block(sources: list[WebSource]) -> str:
+    if not sources:
+        return ""
+    lines = ["Верифицированные веб-источники (url_citation):"]
+    for src in sources:
+        title = src.title or _domain_of(src.url)
+        entry = f"- {title} — {src.url}"
+        if src.snippet:
+            entry += f" ({src.snippet[:220]})"
+        lines.append(entry)
+    return "\n".join(lines)
+
+
+def estimate_fallback_cost_usd(
+    model: str,
+    tokens_in: int,
+    tokens_out: int,
+    *,
+    cache_read_tokens: int = 0,
+    is_search: bool = False,
+) -> float:
+    """Расчётный фолбэк стоимости в USD, если провайдер не прислал usage.cost."""
+    m_low = (model or "").lower()
+    in_rate, out_rate = _DEFAULT_FALLBACK_RATE
+    for needle, r_in, r_out in _FALLBACK_PRICING_PER_MTOK:
+        if needle in m_low:
+            in_rate, out_rate = r_in, r_out
+            break
+    uncached_in = max(0, int(tokens_in) - max(0, int(cache_read_tokens)))
+    cached_in = max(0, min(int(tokens_in), int(cache_read_tokens)))
+    tok_usd = (
+        uncached_in / 1e6 * in_rate
+        + cached_in / 1e6 * (in_rate * 0.25)
+        + max(0, int(tokens_out)) / 1e6 * out_rate
+    )
+    if is_search and (tokens_in > 0 or tokens_out > 0):
+        tok_usd += _FALLBACK_WEB_SEARCH_USD
+    return tok_usd
+
+
+def build_provider_routing(
+    provider_sort: str | None = None,
+    allow_fallbacks: bool | None = None,
+) -> dict | None:
+    """Формирует блок provider для OpenRouter (по умолчанию sort='price', allow_fallbacks=True).
+    Отключается установкой OPENROUTER_PROVIDER_SORT=off|none|0|false."""
+    raw_sort = (
+        provider_sort
+        if provider_sort is not None
+        else os.environ.get("OPENROUTER_PROVIDER_SORT", "price")
+    )
+    sort_val = (raw_sort or "").strip().lower()
+    if sort_val in ("", "off", "none", "0", "false", "disabled"):
+        return None
+    if allow_fallbacks is None:
+        raw_fb = os.environ.get("OPENROUTER_ALLOW_FALLBACKS", "true").strip().lower()
+        fb_val = raw_fb not in ("0", "false", "no", "off")
+    else:
+        fb_val = bool(allow_fallbacks)
+    return {"sort": sort_val, "allow_fallbacks": fb_val}
+
+
+def build_web_plugin(
+    max_results: int = DEFAULT_WEB_MAX_RESULTS,
+    engine: str | None = None,
+) -> dict:
+    """Формирует конфигурацию штатного плагина веб-поиска OpenRouter."""
+    plugin: dict = {"id": "web", "max_results": max(1, int(max_results))}
+    eff_engine = (
+        engine if engine is not None else os.environ.get("OPENROUTER_WEB_ENGINE", "")
+    ).strip()
+    if eff_engine and eff_engine.lower() not in ("auto", "default", "off", "none"):
+        plugin["engine"] = eff_engine
+    return plugin
+
+
+class _OpenRouter:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        *,
+        max_attempts: int = 5,
+        base_delay: float = 3.0,
+        timeout: int = 180,
+        base_url: str | None = None,
+        provider_sort: str | None = None,
+        allow_fallbacks: bool | None = None,
+        fallback_model: str | None = None,
+    ) -> None:
         self.model = model
+        self.base_url = (
+            base_url or os.environ.get("OPENROUTER_BASE_URL") or OPENROUTER_URL
+        ).strip()
+        self.provider = build_provider_routing(provider_sort, allow_fallbacks)
+        self.fallback_model = (
+            fallback_model
+            if fallback_model is not None
+            else os.environ.get("OPENROUTER_MODEL_FALLBACK", DEFAULT_MODEL_FALLBACK).strip()
+        )
         self.usage_in = 0
         self.usage_out = 0
         self.cache_read_in = 0
         self.cache_write_in = 0
+        self.cost_usd = 0.0
         self.max_attempts = max_attempts
         self.base_delay = base_delay
         self.timeout = timeout
         self._headers = {
-            "x-api-key": api_key,
-            "anthropic-version": ANTHROPIC_VERSION,
-            "content-type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "HTTP-Referer": "https://github.com/essayist-bot",
+            "X-Title": "EssayistBot",
         }
 
     def _payload(
@@ -117,80 +366,170 @@ class _Anthropic:
         user: str,
         max_tokens: int,
         temperature: float,
-        tools=None,
+        plugins: list[dict] | None = None,
         *,
         cached_context: str | None = None,
     ) -> dict:
-        # Native Prompt Caching: статичный system-блок идёт ПЕРВЫМ с cache_control,
-        # динамическая дата — вторым некэшируемым блоком, чтобы префикс кэша не ломался.
+        # Статичный system-блок идёт отдельно с cache_control={"type": "ephemeral"},
+        # а динамическая дата — в user, чтобы не сбрасывать префиксный кэш провайдеров.
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         date_block = (
-            f"Сегодня {datetime.utcnow():%Y-%m-%d} (UTC). Твои знания старее этой даты. "
+            f"[Сегодня {today} (UTC). Твои знания старее этой даты. "
             f"Результаты веб-поиска с датами до сегодняшней ВКЛЮЧИТЕЛЬНО — реальные свежие "
-            f"публикации, а не вымысел; не отвергай их из-за того, что дата позже cutoff."
+            f"публикации, а не вымысел; не отвергай их из-за того, что дата позже cutoff.]"
         )
         system_blocks = [
             {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}},
-            {"type": "text", "text": date_block},
         ]
+        dated_user = f"{date_block}\n\n{user}"
         if cached_context:
             user_content: str | list[dict] = [
                 {"type": "text", "text": cached_context, "cache_control": {"type": "ephemeral"}},
-                {"type": "text", "text": user},
+                {"type": "text", "text": dated_user},
             ]
         else:
-            user_content = user
+            user_content = dated_user
 
         p: dict = {
             "model": self.model,
             "max_tokens": max_tokens,
             "temperature": temperature,
-            "system": system_blocks,
-            "messages": [{"role": "user", "content": user_content}],
+            "messages": [
+                {"role": "system", "content": system_blocks},
+                {"role": "user", "content": user_content},
+            ],
         }
-        if tools:
-            p["tools"] = tools
+        if self.provider and "openrouter.ai" in self.base_url.lower():
+            p["provider"] = dict(self.provider)
+        if plugins:
+            p["plugins"] = plugins
         return p
 
     async def _post(self, payload: dict) -> dict | None:
         last = "unknown"
+        cur_payload = dict(payload)
+        switched_dead_model = False
         for attempt in range(1, self.max_attempts + 1):
             try:
                 async with aiohttp.ClientSession(headers=self._headers) as s:
-                    async with s.post(ANTHROPIC_URL, json=payload, timeout=self.timeout) as r:
+                    async with s.post(self.base_url, json=cur_payload, timeout=self.timeout) as r:
                         body = await r.text()
                         if r.status == 200:
-                            return json.loads(body)
-                        if r.status not in RETRYABLE_HTTP:
+                            data = json.loads(body)
+                            if isinstance(data, dict) and "error" in data and not data.get("choices"):
+                                err = data.get("error") or {}
+                                code = int(err.get("code") or 0) if str(err.get("code") or "").isdigit() else 0
+                                if code in RETRYABLE_HTTP or code >= 500:
+                                    last = f"OpenRouter embedded error {code}: {str(err)[:200]}"
+                                else:
+                                    logger.error(
+                                        "OpenRouter non-retryable embedded error: model=%s err=%s",
+                                        cur_payload.get("model"), str(err)[:300],
+                                    )
+                                    return None
+                            else:
+                                return data
+                        elif (
+                            r.status == 404
+                            and "no endpoints found" in body.lower()
+                            and not switched_dead_model
+                            and self.fallback_model
+                            and cur_payload.get("model") != self.fallback_model
+                        ):
+                            logger.warning(
+                                "OpenRouter model %s has no active endpoints (404), "
+                                "switching to fallback %s",
+                                cur_payload.get("model"),
+                                self.fallback_model,
+                            )
+                            switched_dead_model = True
+                            self.model = self.fallback_model
+                            cur_payload = {**cur_payload, "model": self.fallback_model}
+                            continue
+                        elif r.status not in RETRYABLE_HTTP:
                             logger.error(
-                                "Anthropic API non-retryable error: model=%s "
-                                "status=%d body=%s",
-                                self.model, r.status, body[:300],
+                                "OpenRouter API non-retryable error: model=%s status=%d body=%s",
+                                cur_payload.get("model"), r.status, body[:300],
                             )
                             return None
-                        last = f"HTTP {r.status}"
+                        else:
+                            last = f"HTTP {r.status}"
             except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError) as exc:
                 last = f"{type(exc).__name__}: {exc}"
             if attempt < self.max_attempts:
                 await asyncio.sleep(self.base_delay * (2 ** (attempt - 1)))
         logger.error(
-            "Anthropic API failed after %d attempts: model=%s last=%s",
-            self.max_attempts, self.model, last,
+            "OpenRouter API failed after %d attempts: model=%s last=%s",
+            self.max_attempts, cur_payload.get("model"), last,
         )
         return None
 
     @staticmethod
-    def _text(data: dict) -> str:
-        return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+    def _text(data: dict | None) -> str:
+        if not isinstance(data, dict):
+            return ""
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            msg = choices[0].get("message") or {}
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, str):
+                return content.strip()
+            if isinstance(content, list):
+                return "".join(
+                    b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+                ).strip()
+        return ""
 
-    def _track(self, data) -> None:
-        u = (data or {}).get("usage") or {}
-        inp = int(u.get("input_tokens") or 0)
-        c_read = int(u.get("cache_read_input_tokens") or 0)
-        c_write = int(u.get("cache_creation_input_tokens") or 0)
-        self.usage_in += inp + c_read + c_write
-        self.usage_out += int(u.get("output_tokens") or 0)
+    def _track(self, data: dict | None, *, is_search: bool = False) -> None:
+        if not isinstance(data, dict):
+            return
+        u = data.get("usage") or {}
+        if not isinstance(u, dict):
+            return
+        prompt_details = u.get("prompt_tokens_details") or {}
+        if not isinstance(prompt_details, dict):
+            prompt_details = {}
+
+        if "prompt_tokens" in u:
+            inp_total = int(u.get("prompt_tokens") or 0)
+            c_read = int(
+                prompt_details.get("cached_tokens")
+                or u.get("cache_read_input_tokens")
+                or 0
+            )
+            c_write = int(
+                prompt_details.get("cache_write_tokens")
+                or u.get("cache_creation_input_tokens")
+                or 0
+            )
+        else:
+            # Обратная совместимость со схемой input_tokens / output_tokens
+            c_read = int(u.get("cache_read_input_tokens") or 0)
+            c_write = int(u.get("cache_creation_input_tokens") or 0)
+            inp_total = int(u.get("input_tokens") or 0) + c_read + c_write
+
+        out_total = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
+        self.usage_in += inp_total
+        self.usage_out += out_total
         self.cache_read_in += c_read
         self.cache_write_in += c_write
+
+        raw_cost = u.get("cost")
+        if raw_cost is None:
+            raw_cost = u.get("total_cost")
+        if raw_cost is not None:
+            try:
+                self.cost_usd += max(0.0, float(raw_cost))
+                return
+            except (TypeError, ValueError):
+                pass
+        self.cost_usd += estimate_fallback_cost_usd(
+            self.model,
+            inp_total,
+            out_total,
+            cache_read_tokens=c_read,
+            is_search=is_search,
+        )
 
     async def call(
         self,
@@ -204,17 +543,46 @@ class _Anthropic:
         data = await self._post(
             self._payload(system, user, max_tokens, temperature, cached_context=cached_context)
         )
-        self._track(data)
-        return self._text(data) if data else None
-
-    async def search(self, system: str, user: str, max_tokens: int, max_uses: int = 2, temperature: float = 0.1):
-        tools = [{"type": "web_search_20250305", "name": "web_search", "max_uses": max_uses}]
-        data = await self._post(self._payload(system, user, max_tokens, temperature, tools))
-        self._track(data)
+        self._track(data, is_search=False)
         if not data:
-            return None, 0
-        n = ((data.get("usage") or {}).get("server_tool_use") or {}).get("web_search_requests") or 0
-        return self._text(data), int(n)
+            return None
+        txt = self._text(data)
+        return txt if txt else None
+
+    async def search(
+        self,
+        system: str,
+        user: str,
+        max_tokens: int,
+        *,
+        max_results: int = DEFAULT_WEB_MAX_RESULTS,
+        engine: str | None = None,
+        temperature: float = 0.1,
+    ) -> tuple[str | None, list[WebSource]]:
+        plugin = build_web_plugin(max_results=max_results, engine=engine)
+        payload = self._payload(system, user, max_tokens, temperature, plugins=[plugin])
+        data = await self._post(payload)
+        if data is None and "engine" in plugin:
+            # Безопасный фолбэк: если кастомный engine из env отклонён API (напр. HTTP 400),
+            # повторяем один раз со штатным плагином {"id": "web", "max_results": ...} без engine.
+            fallback_plugin = {"id": "web", "max_results": plugin["max_results"]}
+            logger.warning(
+                "OpenRouter web plugin with engine=%r failed; retrying with default web plugin",
+                plugin.get("engine"),
+            )
+            data = await self._post(
+                self._payload(system, user, max_tokens, temperature, plugins=[fallback_plugin])
+            )
+        self._track(data, is_search=True)
+        if not data:
+            return None, []
+        sources = extract_web_sources(data)
+        txt = self._text(data)
+        return txt, sources
+
+
+# Алиас для обратной совместимости импортов в тестах/скриптах
+_Anthropic = _OpenRouter
 
 
 def _parse_json(raw: str | None) -> dict:
@@ -237,10 +605,10 @@ PLANNER_SYSTEM = """Ты планируешь фактчек-ресёрч для
 - ПЕРВЫЙ вопрос всегда содержит дословное название главной сущности НА АНГЛИЙСКОМ + "official announcement" (пример: "Claude Fable 5 official announcement Anthropic"). Вопросы про новые релизы формулируй на английском.
 - Верни СТРОГО JSON без markdown: {"questions": ["...", "..."]}"""
 
-SEARCHER_SYSTEM = """Ответь на пакет вопросов, ОБЯЗАТЕЛЬНО опираясь на web_search — НЕ отвечай из памяти (твои знания старее новостей).
-Выполни 1–2 точных поисковых запроса, чтобы закрыть все вопросы пакета сразу.
-Давай только сжатую проверяемую конкретику: числа, даты, имена, условия и домен/URL источника.
-Если факта в результатах нет — пиши «не найдено» (это не значит, что факта не существует).
+SEARCHER_SYSTEM = """Ответь на пакет вопросов, ОБЯЗАТЕЛЬНО опираясь на результаты веб-поиска — НЕ отвечай из памяти (твои знания старее новостей).
+Закрой все вопросы пакета сразу в одном сжатом списке проверяемых фактов.
+Давай только проверяемую конкретику: числа, даты, имена, условия и точный домен/URL источника.
+Если факта в результатах поиска нет — пиши «не найдено» (это не значит, что факта не существует).
 Формат без вступления:
 - <факт с конкретикой> — [источник]"""
 
@@ -321,7 +689,7 @@ def _drafter_system(niche: str, channel: str, length_rule: str) -> str:
 
 
 def _group_questions(questions: list[str], groups: int = 2) -> list[list[str]]:
-    """Группирует 4–6 вопросов в 2 пакета для экономии вызовов web_search (Рычаг 3)."""
+    """Группирует 4–6 вопросов в 2 пакета для экономии вызовов web_search."""
     if len(questions) <= 1 or groups <= 1:
         return [questions] if questions else []
     n_groups = min(groups, len(questions))
@@ -331,32 +699,45 @@ def _group_questions(questions: list[str], groups: int = 2) -> list[list[str]]:
     return [b for b in buckets if b]
 
 
-async def _plan(planner: _Anthropic, tweet: str, cap: int) -> list[str]:
-    raw = await planner.call(PLANNER_SYSTEM, f"Тема-сигнал (твит):\n{tweet}", 450, 0.3)
+async def _plan(planner: _OpenRouter, tweet: str, cap: int) -> list[str]:
+    raw = await planner.call(PLANNER_SYSTEM, f"Тема-сигнал (твит):\n{tweet}", 800, 0.3)
     qs = _parse_json(raw).get("questions", [])
     return [q for q in qs if isinstance(q, str)][:cap] if qs else []
 
 
-async def _search_batch(searcher: _Anthropic, questions: list[str], max_uses: int):
+async def _search_batch(
+    searcher: _OpenRouter,
+    questions: list[str],
+    *,
+    max_results: int = DEFAULT_WEB_MAX_RESULTS,
+    engine: str | None = None,
+) -> tuple[str | None, list[WebSource]]:
     q_block = "\n".join(f"{i}. {q}" for i, q in enumerate(questions, 1))
     user = f"Вопросы для проверки (закрой все в одном сжатом списке фактов):\n{q_block}"
-    return await searcher.search(SEARCHER_SYSTEM, user, 1000, max_uses=max_uses, temperature=0.1)
+    return await searcher.search(
+        SEARCHER_SYSTEM,
+        user,
+        1500,
+        max_results=max_results,
+        engine=engine,
+        temperature=0.1,
+    )
 
 
-async def _synthesize(verifier: _Anthropic, tweet: str, findings: list[tuple[str, str]]) -> str | None:
+async def _synthesize(verifier: _OpenRouter, tweet: str, findings: list[tuple[str, str]]) -> str | None:
     blocks = "\n\n".join(f"[Запросы: {q}]\n{a}" for q, a in findings)
     user = f"Тема (твит):\n{tweet}\n\nСобранные факты:\n{blocks}\n\nСведи в проверенный бриф."
-    return await verifier.call(SYNTHESIZER_SYSTEM, user, 1400, 0.1)
+    return await verifier.call(SYNTHESIZER_SYSTEM, user, 1800, 0.1)
 
 
 def _shared_context(tweet: str, brief: str) -> str:
     return f"ИСХОДНЫЙ ТВИТ (сигнал темы):\n{tweet}\n\nБРИФ ПРОВЕРЕННОЙ ФАКТУРЫ (единственный источник фактов):\n{brief}"
 
 
-async def _critique(critic: _Anthropic, tweet: str, brief: str, draft: str) -> dict:
+async def _critique(critic: _OpenRouter, tweet: str, brief: str, draft: str) -> dict:
     ctx = _shared_context(tweet, brief)
     user = f"ЧЕРНОВИК:\n{draft}\n\nПроверь строго по списку нарушений и верни JSON."
-    return _parse_json(await critic.call(CRITIC_SYSTEM, user, 1000, 0.0, cached_context=ctx))
+    return _parse_json(await critic.call(CRITIC_SYSTEM, user, 1400, 0.0, cached_context=ctx))
 
 
 def _partial_rule(partial: bool) -> str:
@@ -376,24 +757,24 @@ def _partial_rule(partial: bool) -> str:
     )
 
 
-async def _draft(writer: _Anthropic, tweet: str, brief: str, channel: str, niche: str,
+async def _draft(writer: _OpenRouter, tweet: str, brief: str, channel: str, niche: str,
                  length_rule: str, partial: bool = False) -> str | None:
     ctx = _shared_context(tweet, brief)
     user = f"Канал: {channel}{_partial_rule(partial)}\n\nНапиши разбор. Начни сразу с факта/хука."
     return await writer.call(
         _drafter_system(niche, channel, length_rule),
         user,
-        2400,
+        2600,
         0.55,
         cached_context=ctx,
     )
 
 
-async def _revise(writer: _Anthropic, tweet: str, brief: str, draft: str, violations: list[dict],
+async def _revise(writer: _OpenRouter, tweet: str, brief: str, draft: str, violations: list[dict],
                   channel: str, niche: str, length_rule: str, partial: bool = False) -> str | None:
     ctx = _shared_context(tweet, brief)
     vtext = "\n".join(f"- [{v.get('type')}] «{v.get('quote')}» — {v.get('why')}" for v in violations)
-    # _revise переиспользует И кэшируемый DRAFTER_SYSTEM, И кэшируемый ctx (ТВИТ + БРИФ)!
+    # _revise переиспользует И кэшируемый DRAFTER_SYSTEM, И кэшируемый ctx (ТВИТ + БРИФ)
     user = (
         f"ТЕКУЩИЙ ЧЕРНОВИК:\n{draft}\n\n"
         f"ФАКТЧЕКЕР НАШЁЛ НАРУШЕНИЯ — исправь ТОЛЬКО их, остальной текст и ритм сохрани:\n{vtext}"
@@ -404,7 +785,7 @@ async def _revise(writer: _Anthropic, tweet: str, brief: str, draft: str, violat
     return await writer.call(
         _drafter_system(niche, channel, length_rule),
         user,
-        2400,
+        2600,
         0.35,
         cached_context=ctx,
     )
@@ -418,58 +799,104 @@ async def generate_essay(
     channel: str,
     api_key: str | None = None,
     model: str | None = None,
+    strong_model: str | None = None,
+    critic_model: str | None = None,
     fast_model: str | None = None,
     max_questions: int = 4,
-    max_uses: int = 2,
+    max_uses: int = 2,  # сохранено для обратной совместимости сигнатуры
+    web_max_results: int | None = None,
+    web_engine: str | None = None,
     length: str = "short",
     run_critic: bool = True,
 ) -> EssayResult:
-    """Главная точка входа для HIL. Возвращает EssayResult (бриф, черновик, нарушения)."""
-    key = api_key or os.environ.get("ANTHROPIC_API_KEY")
+    """Главная точка входа для HIL. Возвращает EssayResult (бриф, черновик, нарушения, cost_usd)."""
+    del max_uses  # веб-поиск управляется плагином OpenRouter (web_max_results / web_engine)
+    key = api_key or os.environ.get("OPENROUTER_API_KEY")
     if not key:
-        return EssayResult(ok=False, error="нет ANTHROPIC_API_KEY")
-    model = model or os.environ.get("ANTHROPIC_MODEL", DEFAULT_MODEL)
-    fast = fast_model or os.environ.get("ANTHROPIC_MODEL_FAST", DEFAULT_FAST_MODEL)
+        return EssayResult(ok=False, error="нет OPENROUTER_API_KEY", infra_error=True)
+
+    fast = fast_model or os.environ.get("OPENROUTER_MODEL_FAST") or DEFAULT_MODEL_FAST
+    critic = critic_model or os.environ.get("OPENROUTER_MODEL_CRITIC") or DEFAULT_MODEL_CRITIC
+    strong = (
+        strong_model
+        or model
+        or os.environ.get("OPENROUTER_MODEL_STRONG")
+        or DEFAULT_MODEL_STRONG
+    )
+    if web_max_results is None:
+        raw_mr = os.environ.get("OPENROUTER_WEB_MAX_RESULTS", str(DEFAULT_WEB_MAX_RESULTS)).strip()
+        eff_max_results = int(raw_mr) if raw_mr.isdigit() and int(raw_mr) > 0 else DEFAULT_WEB_MAX_RESULTS
+    else:
+        eff_max_results = max(1, int(web_max_results))
+
     tweet = f"@{author}: {tweet_text}" if author else tweet_text
     length_rule = LENGTH_RULES.get(length, LENGTH_RULES["short"])
 
-    # Двухступенчатая маршрутизация (Рычаг 1):
-    # fast (Haiku) — план, пакетный поиск, синтез брифа, JSON-фактчекер;
-    # strong (Sonnet) — только авторский текст (_draft / _revise) с 90% Prompt Caching.
-    fast_client = _Anthropic(key, fast)
-    strong_client = _Anthropic(key, model)
+    # Трёхступенчатая маршрутизация через единый OpenRouter:
+    # fast — PLANNER и SEARCHER (+ plugins: [{"id": "web"}]);
+    # critic — SYNTHESIZER и строгий JSON-фактчек CRITIC;
+    # strong — авторский текст DRAFTER и REVISE.
+    fast_client = _OpenRouter(key, fast)
+    critic_client = _OpenRouter(key, critic)
+    strong_client = _OpenRouter(key, strong)
+    clients = (fast_client, critic_client, strong_client)
 
     def _res(**kw) -> EssayResult:
-        """EssayResult с авто-вшитыми токенами и статистикой кэша."""
-        kw.setdefault("tokens_in", fast_client.usage_in + strong_client.usage_in)
-        kw.setdefault("tokens_out", fast_client.usage_out + strong_client.usage_out)
-        kw.setdefault("cache_read_tokens", fast_client.cache_read_in + strong_client.cache_read_in)
-        kw.setdefault("cache_write_tokens", fast_client.cache_write_in + strong_client.cache_write_in)
+        """EssayResult с авто-вшитыми токенами, статистикой кэша и реальным cost_usd."""
+        kw.setdefault("tokens_in", sum(c.usage_in for c in clients))
+        kw.setdefault("tokens_out", sum(c.usage_out for c in clients))
+        kw.setdefault("cache_read_tokens", sum(c.cache_read_in for c in clients))
+        kw.setdefault("cache_write_tokens", sum(c.cache_write_in for c in clients))
+        kw.setdefault("cost_usd", round(sum(c.cost_usd for c in clients), 6))
         return EssayResult(**kw)
 
     questions = await _plan(fast_client, tweet, max_questions)
     if not questions:
         return _res(ok=False, error="планировщик не вернул вопросов", infra_error=True)
 
-    # Пакетный веб-поиск (Рычаг 3): 2 параллельных сгруппированных запроса вместо 4–6 одиночных
+    # Пакетный веб-поиск через штатный плагин OpenRouter (2 параллельных пакета)
     groups = _group_questions(questions, groups=2)
     sem = asyncio.Semaphore(2)
 
-    async def _guarded(qs: list[str]):
+    async def _guarded(qs: list[str]) -> tuple[str | None, list[WebSource]]:
         async with sem:
-            return await _search_batch(fast_client, qs, max_uses=max_uses)
+            return await _search_batch(
+                fast_client,
+                qs,
+                max_results=eff_max_results,
+                engine=web_engine,
+            )
 
     results = await asyncio.gather(*[_guarded(g) for g in groups])
-    total = sum(n for _, n in results)
-    if total == 0:
-        return _res(ok=False, error="веб-поиск не выполнился ни разу (предохранитель)", infra_error=True)
-    findings = [(" | ".join(g), a) for g, (a, _) in zip(groups, results) if a]
-    if not findings:
-        return _res(ok=False, error="поиск не вернул текста")
+    if all(ans is None for ans, _ in results):
+        return _res(ok=False, error="сбой API OpenRouter на шаге веб-поиска", infra_error=True)
 
-    brief = await _synthesize(fast_client, tweet, findings)
+    # ЖЁСТКИЙ ПРЕДОХРАНИТЕЛЬ: суммарно 0 реальных веб-источников/url_citation -> стоп без выдумки
+    unique_urls: set[str] = set()
+    total_citations = 0
+    findings: list[tuple[str, str]] = []
+    for g, (ans, srcs) in zip(groups, results):
+        total_citations += len(srcs)
+        for s in srcs:
+            unique_urls.add(s.url)
+        src_block = _format_sources_block(srcs)
+        combined_parts = [p for p in (ans, src_block) if p]
+        if combined_parts:
+            findings.append((" | ".join(g), "\n\n".join(combined_parts)))
+
+    total_sources = len(unique_urls)
+    if total_sources == 0 or total_citations == 0:
+        return _res(
+            ok=False,
+            error="веб-поиск не нашёл реальных источников (предохранитель: 0 url_citation)",
+            total_searches=0,
+        )
+    if not findings:
+        return _res(ok=False, error="поиск не вернул текста", total_searches=total_sources)
+
+    brief = await _synthesize(critic_client, tweet, findings)
     if not brief:
-        return _res(ok=False, error="синтез вернул пусто", total_searches=total, infra_error=True)
+        return _res(ok=False, error="синтез вернул пусто", total_searches=total_sources, infra_error=True)
     if brief.strip().upper().startswith("TOPIC_UNVERIFIED"):
         detail = brief.strip().split("\n", 1)
         why = detail[1].strip()[:300] if len(detail) > 1 else ""
@@ -481,7 +908,7 @@ async def generate_essay(
                 "не пишем. " + (f"Поиск: {why}" if why else "")
             ).strip(),
             brief=brief,
-            total_searches=total,
+            total_searches=total_sources,
         )
 
     partial = brief.strip().upper().startswith("TOPIC_PARTIAL")
@@ -490,15 +917,29 @@ async def generate_essay(
 
     draft = await _draft(strong_client, tweet, brief, channel, niche, length_rule, partial=partial)
     if not draft:
-        return _res(ok=False, error="генератор вернул пусто", brief=brief, total_searches=total, infra_error=True)
+        return _res(
+            ok=False,
+            error="генератор вернул пусто",
+            brief=brief,
+            total_searches=total_sources,
+            infra_error=True,
+        )
 
     violations: list[dict] = []
     if run_critic:
-        crit = await _critique(fast_client, tweet, brief, draft)
+        crit = await _critique(critic_client, tweet, brief, draft)
         violations = crit.get("violations", []) or []
         if violations and crit.get("verdict") == "revise":
             fixed = await _revise(
-                strong_client, tweet, brief, draft, violations, channel, niche, length_rule, partial=partial
+                strong_client,
+                tweet,
+                brief,
+                draft,
+                violations,
+                channel,
+                niche,
+                length_rule,
+                partial=partial,
             )
             if fixed:
                 draft = fixed
@@ -506,6 +947,14 @@ async def generate_essay(
     hit = find_teaser_admission(draft)
     if hit:
         violations = list(violations) + [{
-            "type": "low_substance", "quote": hit,
-            "why": "пустой тизер: текст признаёт, что подробностей нет (Substance Gate)"}]
-    return _res(ok=True, brief=brief, draft=draft, violations=violations, total_searches=total)
+            "type": "low_substance",
+            "quote": hit,
+            "why": "пустой тизер: текст признаёт, что подробностей нет (Substance Gate)",
+        }]
+    return _res(
+        ok=True,
+        brief=brief,
+        draft=draft,
+        violations=violations,
+        total_searches=total_sources,
+    )

@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS essay_costs (
     searches   INTEGER NOT NULL DEFAULT 0,
     tokens_in  INTEGER NOT NULL DEFAULT 0,
     tokens_out INTEGER NOT NULL DEFAULT 0,
+    cost_usd   REAL NOT NULL DEFAULT 0.0,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_costs_created ON essay_costs(created_at);
@@ -176,6 +177,10 @@ class Store:
         if "essays_used" not in ucols:
             await db.execute(
                 "ALTER TABLE essayist_users ADD COLUMN essays_used INTEGER NOT NULL DEFAULT 0")
+        cur = await db.execute("PRAGMA table_info(essay_costs)")
+        ccols = {r[1] for r in await cur.fetchall()}
+        if "cost_usd" not in ccols:
+            await db.execute("ALTER TABLE essay_costs ADD COLUMN cost_usd REAL DEFAULT 0.0")
 
     async def create_draft(self, *, channel_id, tweet_id, tweet_text, author, niche,
                            target_chat_id, title, brief, draft, violations,
@@ -382,24 +387,34 @@ class Store:
 
     # ------------------------------------------------ себестоимость (учёт)
     async def record_cost(self, channel_id: int, user_id: int, ok: bool,
-                          searches: int, tokens_in: int, tokens_out: int) -> None:
+                          searches: int, tokens_in: int, tokens_out: int,
+                          cost_usd: float = 0.0) -> None:
         """Одна строка на каждую генерацию (включая неудачные — они тоже стоят денег)."""
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute(
                 "INSERT INTO essay_costs(channel_id, user_id, ok, searches, "
-                "tokens_in, tokens_out, created_at) VALUES(?,?,?,?,?,?,?)",
+                "tokens_in, tokens_out, cost_usd, created_at) VALUES(?,?,?,?,?,?,?,?)",
                 (channel_id, user_id, 1 if ok else 0, searches,
-                 tokens_in, tokens_out, _now()))
+                 tokens_in, tokens_out, float(cost_usd or 0.0), _now()))
             await db.commit()
 
     async def costs_since(self, since_iso: str) -> list[dict]:
-        """Агрегат по каналам с момента since: генерации, успехи, поиски, токены."""
+        """Агрегат по каналам с момента since: генерации, успехи, поиски, токены, cost_usd.
+        Для старых строк (до миграции cost_usd, где cost_usd == 0) сохраняет legacy_*."""
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             rows = await (await db.execute(
                 "SELECT channel_id, COUNT(*) AS runs, SUM(ok) AS ok_runs, "
                 "SUM(searches) AS searches, SUM(tokens_in) AS tin, "
-                "SUM(tokens_out) AS tout FROM essay_costs "
+                "SUM(tokens_out) AS tout, "
+                "SUM(COALESCE(cost_usd, 0.0)) AS cost_usd, "
+                "SUM(CASE WHEN COALESCE(cost_usd, 0.0) > 0 THEN cost_usd ELSE 0.0 END) AS tracked_usd, "
+                "SUM(CASE WHEN COALESCE(cost_usd, 0.0) <= 0 THEN searches ELSE 0 END) AS legacy_searches, "
+                "SUM(CASE WHEN COALESCE(cost_usd, 0.0) <= 0 THEN tokens_in ELSE 0 END) AS legacy_tin, "
+                "SUM(CASE WHEN COALESCE(cost_usd, 0.0) <= 0 THEN tokens_out ELSE 0 END) AS legacy_tout, "
+                "SUM(CASE WHEN COALESCE(cost_usd, 0.0) <= 0 "
+                "AND (tokens_in > 0 OR tokens_out > 0 OR searches > 0) THEN 1 ELSE 0 END) AS legacy_runs "
+                "FROM essay_costs "
                 "WHERE created_at >= ? GROUP BY channel_id ORDER BY runs DESC",
                 (since_iso,))).fetchall()
         return [dict(r) for r in rows]
