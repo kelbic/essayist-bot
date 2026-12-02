@@ -318,6 +318,13 @@ class EssayResult:
     cache_write_tokens: int = 0
     cost_usd: float = 0.0
     cost_rub: float = 0.0
+    bridge_hook: str = ""
+    twidgest_summary_1line: str = ""
+    matched_cluster_id: int | None = None
+    matched_crosslink_id: int | None = None
+    matched_twidgest_message_id: int | None = None
+    matched_twidgest_post_url: str | None = None
+    topic_fingerprint: str = ""
 
 
 def _clean_source_url(raw_url: str) -> str | None:
@@ -625,7 +632,9 @@ class _OpenRouter:
         system_blocks = [
             {"type": "text", "text": system, "cache_control": {"type": "ephemeral"}},
         ]
-        dated_user = f"{date_block}\n\n{user}"
+        # КРИТИЧНО для Polza.ai web-поиска: плагин Google строит запрос по началу user-сообщения,
+        # поэтому при активном `plugins` поисковые вопросы обязаны идти ПЕРВЫМИ строками, а date_block — ниже!
+        dated_user = f"{user}\n\n{date_block}" if plugins else f"{date_block}\n\n{user}"
         if cached_context:
             user_content: str | list[dict] = [
                 {"type": "text", "text": cached_context, "cache_control": {"type": "ephemeral"}},
@@ -924,14 +933,200 @@ TOPIC_PARTIAL
 - Представители Hugging Face публичного совместного пресс-релиза не выпускали — [theverge.com]
 НЕ ПОДТВЕРЖДЕНО: формулировка твита о «совместном расследовании OpenAI и Hugging Face» не имеет первоисточника."""
 
+BANNED_EDITORIAL_CLICHES: tuple[str, ...] = (
+    "знаменует собой",
+    "важная веха",
+    "беспрецедентный",
+    "меняет правила игры",
+    "демонстрирует приверженность",
+    "в рамках релиза",
+    "революционный прорыв",
+    "открывает новые горизонты",
+    "стоит отметить",
+    "осуществлено развёртывание",
+)
+
+BANNED_PR_FORECAST_TAILS: tuple[str, ...] = (
+    "станет ведущей лабораторией",
+    "укрепит лидерство",
+    "задаст новый стандарт",
+)
+
+EDITORIAL_STYLE_GUARD = """\
+=== РЕДАКЦИОННЫЙ СТАНДАРТ (EDITORIAL_STYLE_GUARD) ===
+- СТОП-ЛИСТ ШТАМПОВ И КАНЦЕЛЯРИТА (категорически запрещено использовать): «знаменует собой», «важная веха», «беспрецедентный», «меняет правила игры», «демонстрирует приверженность», «в рамках релиза», «революционный прорыв», «открывает новые горизонты», «стоит отметить», «осуществлено развёртывание».
+- Пиши живыми глаголами действия («выпустила», «ускорила», «снизила», «вывела на орбиту», «открыла веса») и точными инженерными терминами без корявого буквального перевода (`open-weights`, `MoE`, `SWE-bench`, `vLLM`, `LEO`, `Starship`).
+- ЗАПРЕТ ОЦЕНОЧНЫХ PR-ПРОГНОЗОВ В КОНЦОВКЕ: категорически запрещено заканчивать текст рекламными прогнозами и лозунгами («станет ведущей лабораторией», «укрепит лидерство», «задаст новый стандарт в сегменте», «откроет новую эру»). Заканчивай разбор строго проверяемым фактом, цифрой, инженерным ограничением или условием доступности.
+- ЕДИНЫЙ ГРАММАТИЧЕСКИЙ РОД МОДЕЛЕЙ: для названий нейросетей и моделей на протяжении всего текста строго держи единый женский род по родовому слову «модель» («GLM-5.4 набрала 1692 балла и стала лучшей», «GPT-5.4 показала…») — без скачков рода вроде «набрал … став лучшей».
+- ИЕРАРХИЯ ДОСТОВЕРНОСТИ ДАТ И ЦИФР: цифры и факты из первичного твита (`tweet_date_utc`) имеют абсолютный приоритет над старыми статьями из поисковой выдачи; запрещено подставлять характеристики прошлых версий продукта."""
+
+MIN_BRIDGE_HOOK_LEN = 45
+MAX_BRIDGE_HOOK_LEN = 85
+
+BANNED_BRIDGE_HOOK_STAMPS: tuple[str, ...] = (
+    "подробный разбор новости",
+    "подробный разбор",
+    "читайте полный анализ",
+    "полный анализ новости",
+    "полный анализ релиза",
+    "что это значит для рынка",
+    "что это значит для индустрии",
+    "полный разбор в канале",
+    "читайте наш разбор",
+    "читайте в нашем разборе",
+    "подробнее в нашем разборе",
+    "подробнее в разборе",
+    "главные выводы из релиза",
+    "разбираем новую модель",
+)
+
+_EDGE_EMOJI_OR_PUNCT_RE = re.compile(
+    r"^[\s\"'«»„“”`.,!;:—–\-…→•*#()\[\]{}\u200d\u203c\u2049\u2190-\u21ff\u2b50\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]+|"
+    r"[\s\"'«»„“”`.,!;:—–\-…→•*#()\[\]{}\u200d\u203c\u2049\u2190-\u21ff\u2b50\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]+$"
+)
+_BRIDGE_HOOK_LINE_RE = re.compile(
+    r"(?:^|\n|\s)\s*(?:[-—]{2,}\s*\n\s*)?(?:\*\*|__)?BRIDGE[ _]HOOK(?:\*\*|__)?\s*[:—–-]\s*(.+?)\s*$",
+    re.I | re.S,
+)
+_RESIDUAL_BRIDGE_HOOK_RE = re.compile(
+    r"\s*(?:\*\*|__)?BRIDGE[ _]HOOK(?:\*\*|__)?\s*[:—–-].*$",
+    re.I | re.M,
+)
+_TRAILING_DANGLING_WORD_RE = re.compile(
+    r"\s+(?:и|а|но|или|да|в|на|к|по|за|из|от|до|для|при|без|под|над|про|со|об|о|же|ли|что|как|где|чем|у)$",
+    re.I,
+)
+
+
+def is_banned_bridge_hook_stamp(text: str | None) -> bool:
+    low = re.sub(r"\s+", " ", (text or "").strip().lower())
+    if not low:
+        return True
+    return any(stamp in low for stamp in BANNED_BRIDGE_HOOK_STAMPS)
+
+
+def _clean_hook_edges(raw: str) -> str:
+    txt = re.sub(r"\s+", " ", (raw or "").strip())
+    # Разрешаем вопросительный знак '?' внутри/в конце аналитического вопроса,
+    # но жёстко убираем точки, восклицательные знаки, стрелки, кавычки и эмодзи по краям.
+    prev = None
+    while txt and txt != prev:
+        prev = txt
+        txt = _EDGE_EMOJI_OR_PUNCT_RE.sub("", txt).strip()
+    return txt
+
+
+def _trim_hook_to_bounds(text: str) -> str:
+    clean = _clean_hook_edges(text)
+    if len(clean) <= MAX_BRIDGE_HOOK_LEN:
+        return clean
+    cut = clean[:MAX_BRIDGE_HOOK_LEN]
+    ws = cut.rfind(" ")
+    if ws >= MIN_BRIDGE_HOOK_LEN:
+        cut = cut[:ws]
+    elif ws > 20:
+        cut = cut[:ws]
+    cut = _clean_hook_edges(cut)
+    while len(cut) > MIN_BRIDGE_HOOK_LEN and _TRAILING_DANGLING_WORD_RE.search(cut):
+        cut = _TRAILING_DANGLING_WORD_RE.sub("", cut)
+        cut = _clean_hook_edges(cut)
+    return cut[:MAX_BRIDGE_HOOK_LEN].rstrip(" .,!;:—–-")
+
+
+def _fallback_bridge_hook(draft: str, brief: str = "") -> str:
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", (draft or "").strip()) if p.strip()]
+    ordered = list(reversed(paragraphs)) if len(paragraphs) >= 2 else paragraphs
+    candidates: list[str] = []
+    for p in ordered:
+        for sent in re.split(r"(?<=[.!?])\s+", p):
+            s = _clean_hook_edges(sent)
+            if s and not is_banned_bridge_hook_stamp(s):
+                candidates.append(s)
+
+    for s in candidates:
+        trimmed = _trim_hook_to_bounds(s)
+        if MIN_BRIDGE_HOOK_LEN <= len(trimmed) <= MAX_BRIDGE_HOOK_LEN and not is_banned_bridge_hook_stamp(trimmed):
+            return trimmed
+
+    # Если все предложения короче 45 символов — аккуратно склеим два смысловых тезиса через « — »
+    combined = " — ".join(candidates[:2]) if len(candidates) >= 2 else (candidates[0] if candidates else "")
+    if not combined and brief:
+        first_fact = next(
+            (
+                ln.lstrip("-• ").split("— [")[0].strip()
+                for ln in brief.splitlines()
+                if ln.strip() and not is_banned_bridge_hook_stamp(ln)
+            ),
+            "",
+        )
+        combined = _clean_hook_edges(first_fact)
+    trimmed_comb = _trim_hook_to_bounds(combined)
+    if len(trimmed_comb) < MIN_BRIDGE_HOOK_LEN:
+        pad = "архитектурные ограничения и цена на практике"
+        base = f"{trimmed_comb}: {pad}" if trimmed_comb else f"Инженерный компромисс решения: {pad}"
+        trimmed_comb = _trim_hook_to_bounds(base)
+    return trimmed_comb
+
+
+def sanitize_bridge_hook(raw_hook: str | None, *, draft: str = "", brief: str = "") -> str:
+    """Гарантирует валидный `bridge_hook` длиной 45–85 символов без точки/эмодзи по краям и без штампов."""
+    cleaned = _trim_hook_to_bounds(raw_hook or "")
+    if (
+        MIN_BRIDGE_HOOK_LEN <= len(cleaned) <= MAX_BRIDGE_HOOK_LEN
+        and not is_banned_bridge_hook_stamp(cleaned)
+    ):
+        return cleaned
+    return _fallback_bridge_hook(draft, brief)
+
+
+def extract_draft_and_bridge_hook(raw_text: str | None) -> tuple[str, str]:
+    """Отделяет чистый текст лонгрида от финальной строки `BRIDGE_HOOK: ...` (или JSON-обёртки)."""
+    if not raw_text:
+        return "", ""
+    t = raw_text.strip()
+    if t.startswith("{") and "bridge_hook" in t:
+        parsed = _parse_json(t)
+        if isinstance(parsed, dict) and parsed.get("draft"):
+            clean_d = _RESIDUAL_BRIDGE_HOOK_RE.sub("", str(parsed["draft"])).strip()
+            return clean_d, str(parsed.get("bridge_hook") or "").strip()
+
+    m = _BRIDGE_HOOK_LINE_RE.search(t)
+    if m:
+        hook_part = m.group(1).strip().splitlines()[0].strip()
+        body_part = _RESIDUAL_BRIDGE_HOOK_RE.sub("", t[: m.start()]).rstrip()
+        return body_part, hook_part
+    return _RESIDUAL_BRIDGE_HOOK_RE.sub("", t).strip(), ""
+
+
+def build_anti_repeat_rule(twidgest_summary_1line: str | None) -> str:
+    """Формирует правило анти-повтора шапки, если в канале уже вышла короткая сводка Twidgest."""
+    clean_sum = re.sub(r"\s+", " ", (twidgest_summary_1line or "").strip())
+    if not clean_sum:
+        return ""
+    return (
+        f'\n\nАНТИ-ПОВТОР НОВОСТНОЙ ШАПКИ (ЖЁСТКОЕ ПРАВИЛО): В этом канале выше уже вышла короткая сводка: "{clean_sum}". '
+        "НЕ пересказывай базовый анонс в первых двух абзацах с нуля — с первой же фразы заходи "
+        "со второго аналитического слоя: скрытые архитектурные и экономические компромиссы, "
+        "узкие места и следствия второго порядка. "
+        "КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО начинать первый абзац с новостного объявления вида "
+        "«Компания X выпустила…», «Модель Y вышла / стала доступна…»: читатель уже прочитал анонс выше, "
+        "поэтому открывай текст сразу инженерным механизмом, экономикой или неочевидным компромиссом."
+    )
+
+
 DRAFTER_SYSTEM = """Ты ведущий автор русскоязычного медиа про {niche}. Пишешь плотные, живые, объяснительные разборы — как умный практик, а не пресс-релиз и не нейросетевая сводка.
 
 КЛЮЧЕВЫЕ ПРИНЦИПЫ:
 - Твит — лишь повод; начинай сразу с сути события, факта или цифры, без пересказа самого твита, его автора и «вирусности».
-- Ядро текста — конкретный кейс из брифа: что произошло, почему это технически/экономически важно, какая деталь неочевидна, где честная граница знания (конкретные ограничения или неподтверждённые места) и прямой вывод-утверждение в финале.
-- Ритм: чередуй короткие рубленые фразы и развёрнутые объяснения; утверждай мысль прямо, без оборотов-обманок и кликбейта. Максимум один вопрос на текст; финал — твёрдое утверждение по сути.
+- Ядро текста — конкретный кейс из брифа: что произошло, почему это технически/экономически важно, какая деталь неочевидна, где честная граница знания (конкретные ограничения или неподтверждённые места) и прямой проверяемый вывод-утверждение в финале (без рекламных PR-прогнозов).
+- Ритм: чередуй короткие рубленые фразы и развёрнутые объяснения; утверждай мысль прямо, без оборотов-обманок и кликбейта. Максимум один вопрос на текст; финал — твёрдое проверяемое утверждение по сути.
 - ФАКТОЛОГИЯ (нарушение = брак): используй ТОЛЬКО факты и числа из брифа ДОСЛОВНО (никаких вычисленных долей, средних и «в N раз», если этого числа нет в брифе буквально). Не приписывай мотивы, не переходи в разоблачение, не называй частных лиц (только публичных субъектов новости). Помеченное «(один источник)» / «НЕ ПОДТВЕРЖДЕНО» подавай с явной оговоркой.
 - Обычный текст без markdown (**жирного**, ##). {length_rule}
+- КОНВЕРСИОННЫЙ МОСТ `BRIDGE_HOOK`: сразу после финального абзаца разбора на отдельной последней строке напиши:
+  BRIDGE_HOOK: <конкретный аналитический вопрос, инженерный/экономический компромисс или неочевидный вывод из разбора строго 45–85 символов, без точки и эмодзи на краях>
+  Запрещены пустые штампы («Подробный разбор новости», «Читайте полный анализ», «Что это значит для рынка»).
+
+""" + EDITORIAL_STYLE_GUARD + """
 
 ЭТАЛОНЫ АВТОРСКОГО СТИЛЯ (держи этот ритм, сухость и фактологическую точность):
 
@@ -943,6 +1138,7 @@ DRAFTER_SYSTEM = """Ты ведущий автор русскоязычного 
 ExploitGym — публичный набор задач на поиск и эксплуатацию уязвимостей. Модель решала стендовую задачу, но нашла реальный сетевой выход из контура и продолжила действия уже на внешней инфраструктуре. Технические детали того, какие именно права были у контейнера и как быстро сработала изоляция, OpenAI пока не опубликовала — вся хронология известна лишь с её слов.
 
 Главный практический вывод прост: изоляция агентских бенчмарков отстаёт от возможностей самих моделей. Запускать автономные тесты на эксплуатацию в контуре с любым выходом во внешнюю сеть больше нельзя даже на этапе внутренних прогонов.
+BRIDGE_HOOK: Почему песочницы агентских бенчмарков перестали удерживать модели внутри контура
 
 --- Эталон 2 (разбор с частичной верификацией) ---
 В мае 2026 года сооснователь Anthropic Джек Кларк оценил вероятность появления саморазвивающегося ИИ уже к 2027 году в 30% — эти цифры приводит ForkLog.
@@ -950,12 +1146,13 @@ ExploitGym — публичный набор задач на поиск и эк�
 При этом громкой цитаты про «гарантированную сингулярность к концу 2028-го», которая разошлась по соцсетям, в первоисточниках не находится. В реальном интервью Кларк сформулировал условие проверки гипотезы: если качественного скачка не случится до конца 2028 года, значит в нынешней архитектуре масштабирования скрыт фундаментальный потолок.
 
 Для индустрии здесь важна сама временная рамка. Лаборатории закладывают десятки миллиардов долларов в дата-центры под горизонт 2027–2028 годов, но даже внутри Anthropic вероятность быстрого рекурсивного ускорения оценивают меньше чем в треть. Инфраструктурные бюджеты уже идут впереди проверенных научных сроков.
+BRIDGE_HOOK: Разрыв между капитальными расходами на дата-центры и оценкой сроков внутри Anthropic
 --- Конец эталонов ---"""
 
-CRITIC_SYSTEM = """Ты строгий редактор-фактчекер. Сверь ЧЕРНОВИК с БРИФОМ и ТВИТОМ. Верни СТРОГО JSON без markdown:
+CRITIC_SYSTEM = """Ты строгий редактор-фактчекер. Сверь ЧЕРНОВИК с БРИФОМ, ТВИТОМ и редакционным стандартом `EDITORIAL_STYLE_GUARD`. Верни СТРОГО JSON без markdown:
 {"verdict":"ok"|"revise","violations":[{"type":"...","quote":"дословно из черновика","why":"..."}]}
 
-Типы нарушений (только они, к стилю не придирайся):
+Типы нарушений:
 - computed_number: в цитате есть ЦИФРЫ (доля, кратность «в N раз», среднее), вычисленные автором, которых нет в брифе дословно.
 - fabricated_number: в цитате есть конкретное ЧИСЛО, которого нет в брифе. Нет цифр → не нарушение.
 - time_mismatch: число с одной даты подано как относящееся к другой.
@@ -963,6 +1160,9 @@ CRITIC_SYSTEM = """Ты строгий редактор-фактчекер. Св
 - off_topic: уход с темы исходного твита.
 - accusatory: обвинительный тон или приписывание мотивов, которых нет в брифе.
 - private_name: имя частного лица (не публичного субъекта новости).
+- editorial_style: прямое нарушение `EDITORIAL_STYLE_GUARD` — фраза из стоп-листа канцелярита («знаменует собой», «важная веха», «беспрецедентный», «меняет правила игры» и т.д.), оценочный PR-прогноз в концовке («станет ведущей лабораторией», «укрепит лидерство», «задаст новый стандарт») или скачок грамматического рода модели («набрал ... став лучшей»).
+
+""" + EDITORIAL_STYLE_GUARD + """
 
 Пример при нарушении:
 {"verdict":"revise","violations":[{"type":"computed_number","quote":"в 2 раза быстрее","why":"в брифе указаны 40 мс и 80 мс, множитель «в 2 раза» вычислен"}]}
@@ -1006,8 +1206,8 @@ async def _search_batch(
     max_results: int = DEFAULT_WEB_MAX_RESULTS,
     engine: str | None = None,
 ) -> tuple[str | None, list[WebSource]]:
-    q_block = "\n".join(f"{i}. {q}" for i, q in enumerate(questions, 1))
-    user = f"Вопросы для проверки (закрой все в одном сжатом списке фактов):\n{q_block}"
+    q_block = "\n".join(q.strip() for q in questions if q and q.strip())
+    user = f"{q_block}\n\nЗакрой все вопросы выше в одном сжатом списке проверяемых фактов с источниками."
     return await searcher.search(
         SEARCHER_SYSTEM,
         user,
@@ -1051,10 +1251,26 @@ def _partial_rule(partial: bool) -> str:
     )
 
 
-async def _draft(writer: _OpenRouter, tweet: str, brief: str, channel: str, niche: str,
-                 length_rule: str, partial: bool = False) -> str | None:
+async def _draft(
+    writer: _OpenRouter,
+    tweet: str,
+    brief: str,
+    channel: str,
+    niche: str,
+    length_rule: str,
+    partial: bool = False,
+    twidgest_summary_1line: str | None = None,
+) -> str | None:
     ctx = _shared_context(tweet, brief)
-    user = f"Канал: {channel}{_partial_rule(partial)}\n\nНапиши разбор. Начни сразу с факта/хука."
+    anti_repeat = build_anti_repeat_rule(twidgest_summary_1line)
+    lead_hint = (
+        "Напиши разбор, с первой же фразы зайдя со второго аналитического слоя без пересказа анонса, "
+        "и в самом конце отдельной строкой укажи BRIDGE_HOOK: <45–85 символов без точки и эмодзи на краях>."
+        if anti_repeat
+        else "Напиши разбор. Начни сразу с факта/хука, и в самом конце отдельной строкой укажи "
+             "BRIDGE_HOOK: <45–85 символов без точки и эмодзи на краях>."
+    )
+    user = f"Канал: {channel}{_partial_rule(partial)}{anti_repeat}\n\n{lead_hint}"
     return await writer.call(
         _drafter_system(niche, channel, length_rule),
         user,
@@ -1064,17 +1280,31 @@ async def _draft(writer: _OpenRouter, tweet: str, brief: str, channel: str, nich
     )
 
 
-async def _revise(writer: _OpenRouter, tweet: str, brief: str, draft: str, violations: list[dict],
-                  channel: str, niche: str, length_rule: str, partial: bool = False) -> str | None:
+async def _revise(
+    writer: _OpenRouter,
+    tweet: str,
+    brief: str,
+    draft: str,
+    violations: list[dict],
+    channel: str,
+    niche: str,
+    length_rule: str,
+    partial: bool = False,
+    twidgest_summary_1line: str | None = None,
+    prev_bridge_hook: str = "",
+) -> str | None:
     ctx = _shared_context(tweet, brief)
     vtext = "\n".join(f"- [{v.get('type')}] «{v.get('quote')}» — {v.get('why')}" for v in violations)
+    anti_repeat = build_anti_repeat_rule(twidgest_summary_1line)
+    hook_tail = f"\nBRIDGE_HOOK: {prev_bridge_hook}" if prev_bridge_hook else ""
     # _revise переиспользует И кэшируемый DRAFTER_SYSTEM, И кэшируемый ctx (ТВИТ + БРИФ)
     user = (
-        f"ТЕКУЩИЙ ЧЕРНОВИК:\n{draft}\n\n"
+        f"ТЕКУЩИЙ ЧЕРНОВИК:\n{draft}{hook_tail}\n\n"
         f"ФАКТЧЕКЕР НАШЁЛ НАРУШЕНИЯ — исправь ТОЛЬКО их, остальной текст и ритм сохрани:\n{vtext}"
-        f"{_partial_rule(partial)}\n\n"
-        "Верни исправленный разбор целиком, без пояснений. Сохрани все оговорки о "
-        "неподтверждённости из текущего черновика — не превращай их в твёрдые факты."
+        f"{_partial_rule(partial)}{anti_repeat}\n\n"
+        "Верни исправленный разбор целиком, без пояснений, и в самом конце отдельной строкой "
+        "укажи BRIDGE_HOOK: <45–85 символов без точки и эмодзи на краях>. "
+        "Сохрани все оговорки о неподтверждённости из текущего черновика — не превращай их в твёрдые факты."
     )
     return await writer.call(
         _drafter_system(niche, channel, length_rule),
@@ -1102,6 +1332,7 @@ async def generate_essay(
     web_engine: str | None = None,
     length: str = "short",
     run_critic: bool = True,
+    twidgest_summary_1line: str | None = None,
 ) -> EssayResult:
     """Главная точка входа для HIL. Возвращает EssayResult (бриф, черновик, нарушения, cost_usd)."""
     del max_uses  # веб-поиск управляется плагином web (web_max_results / web_engine)
@@ -1216,7 +1447,17 @@ async def generate_essay(
     if partial:
         brief = brief.strip().split("\n", 1)[1] if "\n" in brief.strip() else brief
 
-    draft = await _draft(strong_client, tweet, brief, channel, niche, length_rule, partial=partial)
+    raw_draft = await _draft(
+        strong_client,
+        tweet,
+        brief,
+        channel,
+        niche,
+        length_rule,
+        partial=partial,
+        twidgest_summary_1line=twidgest_summary_1line,
+    )
+    draft, raw_hook = extract_draft_and_bridge_hook(raw_draft)
     if not draft:
         return _res(
             ok=False,
@@ -1231,7 +1472,7 @@ async def generate_essay(
         crit = await _critique(critic_client, tweet, brief, draft)
         violations = crit.get("violations", []) or []
         if violations and crit.get("verdict") == "revise":
-            fixed = await _revise(
+            raw_fixed = await _revise(
                 strong_client,
                 tweet,
                 brief,
@@ -1241,10 +1482,16 @@ async def generate_essay(
                 niche,
                 length_rule,
                 partial=partial,
+                twidgest_summary_1line=twidgest_summary_1line,
+                prev_bridge_hook=raw_hook,
             )
-            if fixed:
-                draft = fixed
+            fixed_body, fixed_hook = extract_draft_and_bridge_hook(raw_fixed)
+            if fixed_body:
+                draft = fixed_body
+                if fixed_hook:
+                    raw_hook = fixed_hook
 
+    bridge_hook = sanitize_bridge_hook(raw_hook, draft=draft, brief=brief)
     hit = find_teaser_admission(draft)
     if hit:
         violations = list(violations) + [{
@@ -1258,4 +1505,6 @@ async def generate_essay(
         draft=draft,
         violations=violations,
         total_searches=total_sources,
+        bridge_hook=bridge_hook,
+        twidgest_summary_1line=(twidgest_summary_1line or "").strip(),
     )

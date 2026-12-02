@@ -20,6 +20,7 @@ import time
 from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject
 from aiogram.types import (
     BotCommand,
@@ -29,11 +30,13 @@ from aiogram.types import (
     LabeledPrice,
     Message,
     PreCheckoutQuery,
+    ReplyParameters,
 )
 from dotenv import load_dotenv
 
 import auth
 import candidates
+import crosslinks
 import essayist as _essayist_mod
 import store
 from essayist import generate_essay
@@ -300,6 +303,14 @@ def _kb_reasons(did: int) -> InlineKeyboardMarkup:
 def _card(cand_title: str, author: str | None, niche: str, res) -> str:
     head = (f"📝 Разбор готов\nКанал: {cand_title} (ниша: {niche})\n"
             f"Источник: {('@' + author) if author else 'своя тема'}\nВеб-поисков: {res.total_searches}")
+    tw_url = getattr(res, "matched_twidgest_post_url", None)
+    tw_mid = getattr(res, "matched_twidgest_message_id", None)
+    if tw_url or tw_mid:
+        ref_lbl = tw_url if tw_url else f"msg #{tw_mid}"
+        head += f"\n🔗 Связь с постом Twidgest: {ref_lbl}"
+    hook = (getattr(res, "bridge_hook", "") or "").strip()
+    if hook:
+        head += f"\n🪝 Мост (bridge_hook): {hook} →"
     if res.violations:
         v = "\n".join(f"• [{x.get('type')}] {x.get('quote','')}" for x in res.violations)
         head += f"\n\n⚠️ Редактор отметил ({len(res.violations)}):\n{v}"
@@ -307,6 +318,80 @@ def _card(cand_title: str, author: str | None, niche: str, res) -> str:
         head += "\n\n✅ Редактор: замечаний нет"
     head += "\n\nЧерновик — выше. Решение:"
     return head[:TG_LIMIT]
+
+
+async def _generate_with_crosslink(
+    *,
+    channel_id: int,
+    target_chat_id: int | str | None,
+    tweet_id: str | None,
+    tweet_url: str | None,
+    tweet_text: str,
+    author: str | None,
+    niche: str,
+    channel_title: str,
+    preset_summary_1line: str | None = None,
+):
+    """Ищет утреннюю молнию Twidgest за 24ч в том же канале и запускает generate_essay с анти-повтором."""
+    key = _active_api_key()
+    match = None
+    if target_chat_id is not None:
+        match = await crosslinks.find_matching_twidgest_story(
+            TWIDGEST_DB,
+            telegram_chat_id=target_chat_id,
+            twidgest_channel_id=channel_id,
+            tweet_id=tweet_id,
+            tweet_url=tweet_url,
+            tweet_text=tweet_text,
+            author=author,
+            api_key=key,
+        )
+
+    eff_summary = (match.summary_1line if match else None) or preset_summary_1line
+    gen_kwargs: dict = dict(
+        tweet_text=tweet_text,
+        author=author,
+        niche=niche,
+        channel=channel_title,
+        api_key=key,
+    )
+    if eff_summary:
+        gen_kwargs["twidgest_summary_1line"] = eff_summary
+
+    res = await generate_essay(**gen_kwargs)
+    if match is not None:
+        res.matched_cluster_id = match.cluster_id
+        res.matched_crosslink_id = match.crosslink_id
+        res.matched_twidgest_message_id = match.twidgest_message_id
+        res.matched_twidgest_post_url = match.twidgest_post_url
+        res.twidgest_summary_1line = match.summary_1line
+        res.topic_fingerprint = match.topic_fingerprint
+        res.tokens_in = int(res.tokens_in or 0) + int(match.tokens_in or 0)
+        res.tokens_out = int(res.tokens_out or 0) + int(match.tokens_out or 0)
+        res.cost_usd = round(float(res.cost_usd or 0.0) + float(match.cost_usd or 0.0), 6)
+        res.cost_rub = round(float(res.cost_rub or 0.0) + float(match.cost_rub or 0.0), 4)
+    if res.ok and not (getattr(res, "bridge_hook", "") or "").strip():
+        res.bridge_hook = _essayist_mod.sanitize_bridge_hook(
+            "", draft=res.draft, brief=res.brief
+        )
+    if not getattr(res, "topic_fingerprint", ""):
+        res.topic_fingerprint = crosslinks.fallback_topic_fingerprint(tweet_text, author)
+    return res
+
+
+def _draft_crosslink_kwargs(res, tweet_text: str, author: str | None) -> dict:
+    return {
+        "bridge_hook": (getattr(res, "bridge_hook", "") or "").strip(),
+        "matched_cluster_id": getattr(res, "matched_cluster_id", None),
+        "matched_crosslink_id": getattr(res, "matched_crosslink_id", None),
+        "twidgest_message_id": getattr(res, "matched_twidgest_message_id", None),
+        "twidgest_post_url": getattr(res, "matched_twidgest_post_url", None),
+        "twidgest_summary_1line": (getattr(res, "twidgest_summary_1line", "") or "").strip() or None,
+        "topic_fingerprint": (
+            getattr(res, "topic_fingerprint", "")
+            or crosslinks.fallback_topic_fingerprint(tweet_text, author)
+        ),
+    }
 
 
 _DEEPLINK_PENDING_RE = re.compile(r"^essay_p(\d+)$")
@@ -379,12 +464,15 @@ async def _handle_deeplink_essay(
     await message.answer(
         f"🔎 Генерирую разбор по {author_lbl} (канал «{cand.title}», ниша: {cand.niche})… ~минуту."
     )
-    res = await generate_essay(
+    res = await _generate_with_crosslink(
+        channel_id=cand.channel_id,
+        target_chat_id=cand.target_chat_id,
+        tweet_id=cand.tweet_id,
+        tweet_url=cand.url,
         tweet_text=cand.text,
         author=cand.author or None,
         niche=cand.niche,
-        channel=cand.title,
-        api_key=_active_api_key(),
+        channel_title=cand.title,
     )
     await st.record_cost(
         cand.channel_id,
@@ -415,6 +503,7 @@ async def _handle_deeplink_essay(
         draft=res.draft,
         violations=res.violations,
         total_searches=res.total_searches,
+        **_draft_crosslink_kwargs(res, cand.text, cand.author or None),
     )
     for chunk in _chunks(res.draft):
         await message.answer(chunk)
@@ -727,8 +816,17 @@ async def cmd_essay(message: Message, command: CommandObject) -> None:
             await message.answer(deny, reply_markup=_buy_kb())
             return
         await message.answer(f"🔎 Генерирую разбор по своей теме (ниша: {ch.niche})… ~минуту.")
-        res = await generate_essay(tweet_text=custom, author=None, niche=ch.niche,
-                                   channel=ch.title, api_key=_active_api_key())
+        custom_tid = f"custom:{int(time.time())}"
+        res = await _generate_with_crosslink(
+            channel_id=channel_id,
+            target_chat_id=ch.target_chat_id,
+            tweet_id=custom_tid,
+            tweet_url=None,
+            tweet_text=custom,
+            author=None,
+            niche=ch.niche,
+            channel_title=ch.title,
+        )
         await st.record_cost(channel_id, uid, res.ok, res.total_searches,
                              res.tokens_in, res.tokens_out, cost_usd=res.cost_usd)
         if not res.ok:
@@ -739,10 +837,12 @@ async def cmd_essay(message: Message, command: CommandObject) -> None:
             return
         did = await st.create_draft(
             channel_id=channel_id, owner_user_id=owner,
-            tweet_id=f"custom:{int(time.time())}", tweet_text=custom,
+            tweet_id=custom_tid, tweet_text=custom,
             author=None, niche=ch.niche, target_chat_id=ch.target_chat_id, title=ch.title,
             brief=res.brief, draft=res.draft, violations=res.violations,
-            total_searches=res.total_searches)
+            total_searches=res.total_searches,
+            **_draft_crosslink_kwargs(res, custom, None),
+        )
         for chunk in _chunks(res.draft):
             await message.answer(chunk)
         await message.answer(_card(ch.title, None, ch.niche, res), reply_markup=_kb_main(did))
@@ -795,8 +895,16 @@ async def cb_pick(cq: CallbackQuery) -> None:
         return
     await cq.answer("Запускаю генерацию…")
     await cq.message.edit_text(f"🔎 Генерирую разбор по @{cand.author} (ниша: {cand.niche})… ~минуту.")
-    res = await generate_essay(tweet_text=cand.text, author=cand.author, niche=cand.niche,
-                               channel=cand.title, api_key=_active_api_key())
+    res = await _generate_with_crosslink(
+        channel_id=cand.channel_id,
+        target_chat_id=cand.target_chat_id,
+        tweet_id=cand.tweet_id,
+        tweet_url=cand.url,
+        tweet_text=cand.text,
+        author=cand.author,
+        niche=cand.niche,
+        channel_title=cand.title,
+    )
     await st.record_cost(cand.channel_id, cq.from_user.id, res.ok,
                          res.total_searches, res.tokens_in, res.tokens_out,
                          cost_usd=res.cost_usd)
@@ -810,7 +918,9 @@ async def cb_pick(cq: CallbackQuery) -> None:
         channel_id=cand.channel_id, owner_user_id=owner, tweet_id=cand.tweet_id,
         tweet_text=cand.text, author=cand.author, niche=cand.niche,
         target_chat_id=cand.target_chat_id, title=cand.title, brief=res.brief,
-        draft=res.draft, violations=res.violations, total_searches=res.total_searches)
+        draft=res.draft, violations=res.violations, total_searches=res.total_searches,
+        **_draft_crosslink_kwargs(res, cand.text, cand.author),
+    )
     for ch_text in _chunks(res.draft):
         await cq.message.answer(ch_text)
     await cq.message.answer(_card(cand.title, cand.author, cand.niche, res),
@@ -834,12 +944,108 @@ async def cb_pub(cq: CallbackQuery) -> None:
         except Exception:
             log.exception("attribution: канал %s не прочитан — публикую без подписи", d.channel_id)
             info = None
+
+        tw_msg_id = d.twidgest_message_id
+        tw_post_url = d.twidgest_post_url
+        matched_cl_id = d.matched_cluster_id
+        matched_xl_id = d.matched_crosslink_id
+        tw_summary = d.twidgest_summary_1line
+        topic_fp = d.topic_fingerprint
+        if tw_msg_id is None:
+            # На случай если новость Twidgest вышла, пока лонгрид ждал одобрения в предложке
+            late_match = await crosslinks.find_matching_twidgest_story(
+                TWIDGEST_DB,
+                telegram_chat_id=d.target_chat_id,
+                twidgest_channel_id=d.channel_id,
+                tweet_id=d.tweet_id,
+                tweet_text=d.tweet_text or "",
+                author=d.author,
+                allow_llm_fallback=False,
+            )
+            if late_match is not None:
+                tw_msg_id = late_match.twidgest_message_id
+                tw_post_url = late_match.twidgest_post_url or tw_post_url
+                matched_cl_id = late_match.cluster_id or matched_cl_id
+                matched_xl_id = late_match.crosslink_id or matched_xl_id
+                tw_summary = late_match.summary_1line or tw_summary
+                topic_fp = late_match.topic_fingerprint or topic_fp
+
         first_id = None
-        for ch, mode in _publish_parts(d.draft, _footer_html(d, info)):
-            m = await cq.bot.send_message(d.target_chat_id, ch, parse_mode=mode,
-                                          disable_web_page_preview=True)
-            first_id = first_id or m.message_id
+        first_msg = None
+        for idx, (ch, mode) in enumerate(_publish_parts(d.draft, _footer_html(d, info))):
+            send_kw: dict = {"parse_mode": mode, "disable_web_page_preview": True}
+            if idx == 0 and tw_msg_id:
+                try:
+                    m = await cq.bot.send_message(
+                        d.target_chat_id,
+                        ch,
+                        reply_parameters=ReplyParameters(
+                            message_id=int(tw_msg_id),
+                            allow_sending_without_reply=True,
+                        ),
+                        **send_kw,
+                    )
+                except (TelegramBadRequest, TypeError) as reply_exc:
+                    err_low = str(reply_exc).lower()
+                    if isinstance(reply_exc, TypeError) or any(
+                        tok in err_low
+                        for tok in (
+                            "messagetoberepliednotfound",
+                            "message to be replied not found",
+                            "replied message not found",
+                            "reply_message_id_invalid",
+                            "message not found",
+                        )
+                    ):
+                        log.warning(
+                            "publish draft %s: reply target msg %s unavailable (%s), sending without reply",
+                            did,
+                            tw_msg_id,
+                            reply_exc,
+                        )
+                        m = await cq.bot.send_message(d.target_chat_id, ch, **send_kw)
+                    else:
+                        raise
+            else:
+                m = await cq.bot.send_message(d.target_chat_id, ch, **send_kw)
+            if first_id is None:
+                first_id = m.message_id
+                first_msg = m
+
         await st.finalize_publish(did, first_id)
+
+        try:
+            chat_uname = getattr(getattr(first_msg, "chat", None), "username", None)
+            essayist_url = crosslinks.build_telegram_post_url(
+                d.target_chat_id,
+                first_id,
+                chat_username=chat_uname,
+                fallback_post_url=tw_post_url,
+            )
+            eff_hook = _essayist_mod.sanitize_bridge_hook(
+                d.bridge_hook, draft=d.draft, brief=d.brief
+            )
+            await crosslinks.record_essayist_published(
+                TWIDGEST_DB,
+                draft_id=did,
+                twidgest_channel_id=d.channel_id,
+                telegram_chat_id=d.target_chat_id,
+                essayist_message_id=first_id,
+                essayist_post_url=essayist_url,
+                bridge_hook=eff_hook,
+                tweet_id=d.tweet_id,
+                tweet_text=d.tweet_text or "",
+                author=d.author,
+                topic_fingerprint=topic_fp,
+                matched_cluster_id=matched_cl_id,
+                matched_crosslink_id=matched_xl_id,
+                twidgest_message_id=tw_msg_id,
+                twidgest_post_url=tw_post_url,
+                twidgest_summary_1line=tw_summary,
+            )
+        except Exception:
+            log.exception("crosslinks: не удалось записать связку для черновика %s", did)
+
         await cq.message.edit_reply_markup(reply_markup=None)
         await cq.message.answer(f"✅ Опубликовано в «{d.title}» (msg {first_id})")
         await cq.answer("Опубликовано")
@@ -865,8 +1071,21 @@ async def cb_angle(cq: CallbackQuery) -> None:
         await cq.answer("Лимит разборов исчерпан", show_alert=True)
         return await cq.message.answer(deny, reply_markup=_buy_kb())
     await cq.answer("Перегенерирую…")
-    res = await generate_essay(tweet_text=d.tweet_text, author=d.author, niche=d.niche,
-                               channel=d.title, api_key=_active_api_key())
+    res = await _generate_with_crosslink(
+        channel_id=d.channel_id,
+        target_chat_id=d.target_chat_id,
+        tweet_id=d.tweet_id,
+        tweet_url=None,
+        tweet_text=d.tweet_text or "",
+        author=d.author,
+        niche=d.niche,
+        channel_title=d.title,
+        preset_summary_1line=d.twidgest_summary_1line,
+    )
+    if d.twidgest_post_url and not res.matched_twidgest_post_url:
+        res.matched_twidgest_post_url = d.twidgest_post_url
+    if d.twidgest_message_id and not res.matched_twidgest_message_id:
+        res.matched_twidgest_message_id = d.twidgest_message_id
     await st.record_cost(d.channel_id, cq.from_user.id, res.ok,
                          res.total_searches, res.tokens_in, res.tokens_out,
                          cost_usd=res.cost_usd)
@@ -876,7 +1095,12 @@ async def cb_angle(cq: CallbackQuery) -> None:
         if res.infra_error:
             await _alert_admin_infra(cq.bot, res.error)
         return await cq.message.answer(f"⚠️ Перегенерация не вышла: {res.error}")
-    await st.apply_revision(did, res.draft, res.violations)
+    await st.apply_revision(
+        did,
+        res.draft,
+        res.violations,
+        **_draft_crosslink_kwargs(res, d.tweet_text or "", d.author),
+    )
     await cq.message.answer(f"🔁 Заход №{d.revision_count + 1}:")
     for ch in _chunks(res.draft):
         await cq.message.answer(ch)
@@ -1014,8 +1238,16 @@ async def _timer_send(bot: Bot, chat_id: int, cand, owner_user_id: int) -> bool:
         log.info("timer: квота владельца %d исчерпана — пропускаю «%s»",
                  owner_user_id, cand.title)
         return False, None
-    res = await generate_essay(tweet_text=cand.text, author=cand.author, niche=cand.niche,
-                               channel=cand.title, api_key=_active_api_key())
+    res = await _generate_with_crosslink(
+        channel_id=cand.channel_id,
+        target_chat_id=cand.target_chat_id,
+        tweet_id=cand.tweet_id,
+        tweet_url=cand.url,
+        tweet_text=cand.text,
+        author=cand.author,
+        niche=cand.niche,
+        channel_title=cand.title,
+    )
     await st.record_cost(cand.channel_id, owner_user_id, res.ok,
                          res.total_searches, res.tokens_in, res.tokens_out,
                          cost_usd=res.cost_usd)
@@ -1037,7 +1269,9 @@ async def _timer_send(bot: Bot, chat_id: int, cand, owner_user_id: int) -> bool:
         channel_id=cand.channel_id, owner_user_id=owner_user_id, tweet_id=cand.tweet_id,
         tweet_text=cand.text, author=cand.author, niche=cand.niche,
         target_chat_id=cand.target_chat_id, title=cand.title, brief=res.brief,
-        draft=res.draft, violations=res.violations, total_searches=res.total_searches)
+        draft=res.draft, violations=res.violations, total_searches=res.total_searches,
+        **_draft_crosslink_kwargs(res, cand.text, cand.author),
+    )
     await bot.send_message(chat_id, f"⏱ Автоподбор · «{cand.title}» · тема @{cand.author}")
     for ch in _chunks(res.draft):
         await bot.send_message(chat_id, ch)
@@ -1166,6 +1400,7 @@ async def main() -> None:
     if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN не задан в .env")
     await st.init()
+    await crosslinks.ensure_crosslinks_table(TWIDGEST_DB)
     bot = Bot(token)
     asyncio.create_task(timer_loop(bot))
     await bot.set_my_commands([

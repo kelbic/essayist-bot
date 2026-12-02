@@ -59,6 +59,13 @@ class Draft:
     revision_count: int
     reject_reason: str | None
     published_message_id: int | None
+    bridge_hook: str = ""
+    matched_cluster_id: int | None = None
+    matched_crosslink_id: int | None = None
+    twidgest_message_id: int | None = None
+    twidgest_post_url: str | None = None
+    twidgest_summary_1line: str | None = None
+    topic_fingerprint: str | None = None
 
 
 _SCHEMA = """
@@ -82,7 +89,14 @@ CREATE TABLE IF NOT EXISTS pending_drafts (
     published_message_id INTEGER,
     published_at TEXT,
     created_at TEXT,
-    decided_at TEXT
+    decided_at TEXT,
+    bridge_hook TEXT DEFAULT '',
+    matched_cluster_id INTEGER,
+    matched_crosslink_id INTEGER,
+    twidgest_message_id INTEGER,
+    twidgest_post_url TEXT,
+    twidgest_summary_1line TEXT,
+    topic_fingerprint TEXT
 );
 """
 
@@ -147,20 +161,34 @@ class Store:
         self.publish_log = publish_log
 
     async def init(self) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute("PRAGMA journal_mode=WAL")
+            await db.execute("PRAGMA synchronous=NORMAL")
             await db.executescript(_SCHEMA)
             await db.executescript(_SETTINGS_SCHEMA)
-            await self._migrate_pending(db)  # owner_user_id в старой pending_drafts
+            await self._migrate_pending(db)  # owner_user_id и crosslink-поля в старой pending_drafts
             await db.executescript(_TENANT_SCHEMA)
             await self._migrate_tenant(db)   # last_error в старой essay_config
             await db.commit()
 
     async def _migrate_pending(self, db) -> None:
-        """Идемпотентно: owner_user_id в уже существующей pending_drafts."""
+        """Идемпотентно: owner_user_id и поля кросс-линка в уже существующей pending_drafts."""
         cur = await db.execute("PRAGMA table_info(pending_drafts)")
         cols = {r[1] for r in await cur.fetchall()}
-        if "owner_user_id" not in cols:
-            await db.execute("ALTER TABLE pending_drafts ADD COLUMN owner_user_id INTEGER")
+        extra_cols = (
+            ("owner_user_id", "INTEGER"),
+            ("bridge_hook", "TEXT DEFAULT ''"),
+            ("matched_cluster_id", "INTEGER"),
+            ("matched_crosslink_id", "INTEGER"),
+            ("twidgest_message_id", "INTEGER"),
+            ("twidgest_post_url", "TEXT"),
+            ("twidgest_summary_1line", "TEXT"),
+            ("topic_fingerprint", "TEXT"),
+        )
+        for col_name, col_type in extra_cols:
+            if col_name not in cols:
+                await db.execute(f"ALTER TABLE pending_drafts ADD COLUMN {col_name} {col_type}")
 
     async def _migrate_tenant(self, db) -> None:
         """Идемпотентно: last_error в essay_config и expires_at в essayist_users."""
@@ -184,27 +212,40 @@ class Store:
 
     async def create_draft(self, *, channel_id, tweet_id, tweet_text, author, niche,
                            target_chat_id, title, brief, draft, violations,
-                           total_searches, owner_user_id=None) -> int:
-        async with aiosqlite.connect(self.db_path) as db:
+                           total_searches, owner_user_id=None,
+                           bridge_hook: str = "",
+                           matched_cluster_id: int | None = None,
+                           matched_crosslink_id: int | None = None,
+                           twidgest_message_id: int | None = None,
+                           twidgest_post_url: str | None = None,
+                           twidgest_summary_1line: str | None = None,
+                           topic_fingerprint: str | None = None) -> int:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
             cur = await db.execute(
                 "INSERT INTO pending_drafts (channel_id, owner_user_id, tweet_id, tweet_text, "
                 "author, niche, target_chat_id, title, brief, draft, violations_json, "
-                "total_searches, status, created_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?)",
+                "total_searches, status, created_at, bridge_hook, matched_cluster_id, "
+                "matched_crosslink_id, twidgest_message_id, twidgest_post_url, "
+                "twidgest_summary_1line, topic_fingerprint) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?, ?,?,?,?,?,?,?)",
                 (channel_id, owner_user_id, tweet_id, tweet_text, author, niche, target_chat_id,
                  title, brief, draft, json.dumps(violations, ensure_ascii=False),
-                 total_searches, _now()),
+                 total_searches, _now(), bridge_hook or "", matched_cluster_id,
+                 matched_crosslink_id, twidgest_message_id, twidgest_post_url,
+                 twidgest_summary_1line, topic_fingerprint),
             )
             await db.commit()
             return cur.lastrowid
 
     async def get(self, draft_id: int) -> Draft | None:
-        async with aiosqlite.connect(self.db_path) as db:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             db.row_factory = aiosqlite.Row
             row = await (await db.execute(
                 "SELECT * FROM pending_drafts WHERE id = ?", (draft_id,))).fetchone()
         if not row:
             return None
+        row_keys = set(row.keys())
         return Draft(
             id=row["id"], channel_id=row["channel_id"], owner_user_id=row["owner_user_id"],
             tweet_id=row["tweet_id"], tweet_text=row["tweet_text"], author=row["author"],
@@ -214,6 +255,13 @@ class Store:
             total_searches=row["total_searches"], status=row["status"],
             revision_count=row["revision_count"], reject_reason=row["reject_reason"],
             published_message_id=row["published_message_id"],
+            bridge_hook=(row["bridge_hook"] or "") if "bridge_hook" in row_keys else "",
+            matched_cluster_id=row["matched_cluster_id"] if "matched_cluster_id" in row_keys else None,
+            matched_crosslink_id=row["matched_crosslink_id"] if "matched_crosslink_id" in row_keys else None,
+            twidgest_message_id=row["twidgest_message_id"] if "twidgest_message_id" in row_keys else None,
+            twidgest_post_url=row["twidgest_post_url"] if "twidgest_post_url" in row_keys else None,
+            twidgest_summary_1line=row["twidgest_summary_1line"] if "twidgest_summary_1line" in row_keys else None,
+            topic_fingerprint=row["topic_fingerprint"] if "topic_fingerprint" in row_keys else None,
         )
 
     async def claim_for_publish(self, draft_id: int) -> bool:
@@ -268,12 +316,51 @@ class Store:
             await db.commit()
             return cur.rowcount == 1
 
-    async def apply_revision(self, draft_id, new_draft, new_violations) -> None:
-        async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
-                "UPDATE pending_drafts SET draft=?, violations_json=?, status='pending' "
-                "WHERE id=?",
-                (new_draft, json.dumps(new_violations, ensure_ascii=False), draft_id))
+    async def apply_revision(
+        self,
+        draft_id,
+        new_draft,
+        new_violations,
+        *,
+        bridge_hook: str | None = None,
+        matched_cluster_id: int | None = None,
+        matched_crosslink_id: int | None = None,
+        twidgest_message_id: int | None = None,
+        twidgest_post_url: str | None = None,
+        twidgest_summary_1line: str | None = None,
+        topic_fingerprint: str | None = None,
+    ) -> None:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            if bridge_hook is not None:
+                await db.execute(
+                    "UPDATE pending_drafts SET draft=?, violations_json=?, bridge_hook=?, "
+                    "matched_cluster_id=COALESCE(?, matched_cluster_id), "
+                    "matched_crosslink_id=COALESCE(?, matched_crosslink_id), "
+                    "twidgest_message_id=COALESCE(?, twidgest_message_id), "
+                    "twidgest_post_url=COALESCE(?, twidgest_post_url), "
+                    "twidgest_summary_1line=COALESCE(?, twidgest_summary_1line), "
+                    "topic_fingerprint=COALESCE(?, topic_fingerprint), "
+                    "status='pending' WHERE id=?",
+                    (
+                        new_draft,
+                        json.dumps(new_violations, ensure_ascii=False),
+                        bridge_hook,
+                        matched_cluster_id,
+                        matched_crosslink_id,
+                        twidgest_message_id,
+                        twidgest_post_url,
+                        twidgest_summary_1line,
+                        topic_fingerprint,
+                        draft_id,
+                    ),
+                )
+            else:
+                await db.execute(
+                    "UPDATE pending_drafts SET draft=?, violations_json=?, status='pending' "
+                    "WHERE id=?",
+                    (new_draft, json.dumps(new_violations, ensure_ascii=False), draft_id),
+                )
             await db.commit()
 
     async def get_setting(self, key: str, default: str | None = None) -> str | None:
