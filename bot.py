@@ -15,6 +15,7 @@ import asyncio
 import html
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 
@@ -33,6 +34,7 @@ from dotenv import load_dotenv
 
 import auth
 import candidates
+import essayist as _essayist_mod
 import store
 from essayist import generate_essay
 
@@ -61,8 +63,8 @@ async def _alert_admin_infra(bot, error: str) -> None:
             ADMIN,
             f"🚨 <b>Essayist: сбой генерации (инфраструктура)</b>\n\n"
             f"Ошибка: <code>{error}</code>\n\n"
-            f"Вероятная причина: модель в .env устарела/недоступна, или API down. "
-            f"Проверь <code>ANTHROPIC_MODEL</code> и логи "
+            f"Вероятная причина: модель в .env недоступна или сбой LLM-шлюза (Polza.ai / OpenRouter). "
+            f"Проверь <code>POLZA_API_KEY</code> / <code>OPENROUTER_API_KEY</code> (/setpolza в Twidgest) и логи "
             f"(<code>journalctl -u essayist-bot</code>). "
             f"Разборы не генерируются, пока не починено.\n\n"
             f"<i>(следующий такой алерт — не раньше чем через 10 мин)</i>",
@@ -72,7 +74,15 @@ async def _alert_admin_infra(bot, error: str) -> None:
         log.error("не смог отправить инфра-алерт админу: %s", exc)
 TWIDGEST_DB = os.environ.get("TWIDGEST_DB", os.path.expanduser("~/twidgest-bot/twidgest.db"))
 ESSBOT_DB = os.environ.get("ESSBOT_DB", "essayist.db")
-ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY")
+OPENROUTER_KEY = _essayist_mod.resolve_llm_api_key()
+
+
+def _active_api_key() -> str | None:
+    """Подхватывает актуальный ключ из .env (hot-reload по mtime) с поддержкой monkeypatch."""
+    global OPENROUTER_KEY
+    if _essayist_mod.maybe_reload_env():
+        OPENROUTER_KEY = _essayist_mod.resolve_llm_api_key()
+    return _essayist_mod.resolve_llm_api_key() or OPENROUTER_KEY
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("essayist-bot")
@@ -251,7 +261,7 @@ def _footer_html(d, info: dict | None) -> str:
         return ""
     link = f"https://t.me/{TWIDGEST_BOT}?start=src_c{int(d.channel_id)}"
     collected = f'<a href="{link}">Собрано @{TWIDGEST_BOT}</a>'
-    if d.author and d.tweet_id and not str(d.tweet_id).startswith("custom:"):
+    if d.author and d.tweet_id and not str(d.tweet_id).startswith(("custom:", "pending:")):
         src = f"https://x.com/{d.author}/status/{d.tweet_id}"
         return f'<a href="{html.escape(src)}">→ Источник</a> · {collected}'
     return collected
@@ -299,6 +309,121 @@ def _card(cand_title: str, author: str | None, niche: str, res) -> str:
     return head[:TG_LIMIT]
 
 
+_DEEPLINK_PENDING_RE = re.compile(r"^essay_p(\d+)$")
+_DEEPLINK_TWEET_RE = re.compile(r"^essay_(\d+)_([A-Za-z0-9_:-]+)$")
+
+
+def parse_essay_deeplink(arg: str | None) -> tuple[str, int, str | None] | None:
+    """Разбирает start-параметры из предложки Twidgest:
+    - 'essay_p<pending_post_id>' -> ('pending', pending_post_id, None)
+    - 'essay_<channel_id>_<tweet_id>' -> ('tweet', channel_id, tweet_id)
+    """
+    raw = (arg or "").strip()
+    if not raw:
+        return None
+    mp = _DEEPLINK_PENDING_RE.match(raw)
+    if mp:
+        return ("pending", int(mp.group(1)), None)
+    mt = _DEEPLINK_TWEET_RE.match(raw)
+    if mt:
+        return ("tweet", int(mt.group(1)), mt.group(2))
+    return None
+
+
+async def _handle_deeplink_essay(
+    message: Message,
+    uid: int,
+    deeplink: tuple[str, int, str | None],
+) -> None:
+    """Запускает генерацию разбора по переходу из карточки предложки Twidgest."""
+    if not await auth.is_entitled(st, uid, ADMIN):
+        await message.answer(NO_PRO, reply_markup=_buy_kb())
+        return
+
+    kind, first_id, tweet_id = deeplink
+    if kind == "pending":
+        cand = await candidates.get_by_pending_post(TWIDGEST_DB, first_id)
+        if not cand:
+            await message.answer("⚠️ Карточка предложки не найдена в базе Twidgest.")
+            return
+        ch, allowed = await _resolve_channel(uid, cand.channel_id)
+        if not ch or not ch.target_chat_id:
+            await message.answer("Канал не найден или без target_chat_id.")
+            return
+        if not allowed:
+            await message.answer(NO_ACCESS_CHANNEL)
+            return
+    else:
+        ch, allowed = await _resolve_channel(uid, first_id)
+        if not ch or not ch.target_chat_id:
+            await message.answer("Канал не найден или без target_chat_id.")
+            return
+        if not allowed:
+            await message.answer(NO_ACCESS_CHANNEL)
+            return
+        cand = await candidates.get_by_tweet(TWIDGEST_DB, first_id, tweet_id or "")
+        if not cand:
+            await message.answer("⚠️ Твит не найден в базе канала.")
+            return
+
+    if not cand.target_chat_id:
+        await message.answer("У канала нет target_chat_id.")
+        return
+
+    ok_q, deny = await _quota_take(uid)
+    if not ok_q:
+        await message.answer(deny, reply_markup=_buy_kb())
+        return
+
+    author_lbl = f"@{cand.author}" if cand.author else "источнику"
+    await message.answer(
+        f"🔎 Генерирую разбор по {author_lbl} (канал «{cand.title}», ниша: {cand.niche})… ~минуту."
+    )
+    res = await generate_essay(
+        tweet_text=cand.text,
+        author=cand.author or None,
+        niche=cand.niche,
+        channel=cand.title,
+        api_key=_active_api_key(),
+    )
+    await st.record_cost(
+        cand.channel_id,
+        uid,
+        res.ok,
+        res.total_searches,
+        res.tokens_in,
+        res.tokens_out,
+        cost_usd=res.cost_usd,
+    )
+    if not res.ok:
+        await st.refund_essay(uid)
+        await message.answer(f"⚠️ Не получилось: {res.error}")
+        if res.infra_error:
+            await _alert_admin_infra(message.bot, res.error)
+        return
+
+    did = await st.create_draft(
+        channel_id=cand.channel_id,
+        owner_user_id=ch.user_id,
+        tweet_id=cand.tweet_id,
+        tweet_text=cand.text,
+        author=cand.author or None,
+        niche=cand.niche,
+        target_chat_id=cand.target_chat_id,
+        title=cand.title,
+        brief=res.brief,
+        draft=res.draft,
+        violations=res.violations,
+        total_searches=res.total_searches,
+    )
+    for chunk in _chunks(res.draft):
+        await message.answer(chunk)
+    await message.answer(
+        _card(cand.title, cand.author or None, cand.niche, res),
+        reply_markup=_kb_main(did),
+    )
+
+
 @dp.message(Command("start"))
 async def cmd_start(message: Message, command: CommandObject) -> None:
     uid = message.from_user.id
@@ -306,6 +431,11 @@ async def cmd_start(message: Message, command: CommandObject) -> None:
     just_granted = False
     if not _is_admin(uid):
         just_granted = await st.ensure_trial(uid)  # авто-триал, ровно один раз
+
+    deeplink = parse_essay_deeplink(command.args if command else None)
+    if deeplink is not None:
+        await _handle_deeplink_essay(message, uid, deeplink)
+        return
     if await auth.is_entitled(st, uid, ADMIN):
         suffix = ""
         if just_granted:
@@ -368,17 +498,31 @@ async def on_paid(message: Message) -> None:
         f"Статус всегда в /start. Спасибо!")
 
 
-# Цены для оценки себестоимости (USD). СВЕРЯЙ с актуальным прайсом Anthropic:
-# токены считаем по основной модели (верхняя оценка: planner/searcher на fast дешевле).
-COST_IN_PER_MTOK = 3.0
-COST_OUT_PER_MTOK = 15.0
-COST_PER_1K_SEARCHES = 10.0
+# Расчётные константы ТОЛЬКО для старых записей essay_costs (до миграции cost_usd, где cost_usd == 0).
+# Все новые генерации через OpenRouter пишут фактический usage.cost (USD) напрямую в essay_costs.cost_usd.
+LEGACY_COST_IN_PER_MTOK = 3.0
+LEGACY_COST_OUT_PER_MTOK = 15.0
+LEGACY_COST_PER_1K_SEARCHES = 10.0
+
+
+def _row_cost_usd(r: dict) -> float:
+    """Точная стоимость канала в USD: фактический OpenRouter cost_usd + фолбэк для старых записей."""
+    tracked = float(r.get("tracked_usd") or 0.0)
+    legacy_usd = 0.0
+    if int(r.get("legacy_runs") or 0) > 0:
+        legacy_usd = (
+            float(r.get("legacy_tin") or 0) / 1e6 * LEGACY_COST_IN_PER_MTOK
+            + float(r.get("legacy_tout") or 0) / 1e6 * LEGACY_COST_OUT_PER_MTOK
+            + float(r.get("legacy_searches") or 0) / 1000 * LEGACY_COST_PER_1K_SEARCHES
+        )
+    return tracked + legacy_usd
 
 
 @dp.message(Command("costs"))
 async def cmd_costs(message: Message, command: CommandObject) -> None:
     if not _is_admin(message.from_user.id):
         return
+    _essayist_mod.maybe_reload_env()
     from datetime import datetime as _dt, timedelta as _td, timezone as _tz
     days = 7
     arg = (command.args or "").strip()
@@ -389,25 +533,67 @@ async def cmd_costs(message: Message, command: CommandObject) -> None:
     if not rows:
         await message.answer(f"За {days} дн. генераций не было.")
         return
-    lines = [f"💸 <b>Себестоимость Essayist за {days} дн.</b> (верхняя оценка)\n"]
-    t_runs = t_usd = 0.0
+
+    on_polza = _essayist_mod.is_polza_gateway()
+    rate = _essayist_mod.get_usd_rub_rate()
+    if on_polza:
+        lines = [
+            f"💸 <b>Себестоимость Essayist за {days} дн.</b> "
+            f"(Polza.ai · курс {rate:g} ₽/$)\n"
+        ]
+    else:
+        lines = [f"💸 <b>Себестоимость Essayist за {days} дн.</b> (OpenRouter USD)\n"]
+
+    t_runs = 0
+    t_usd = 0.0
+    t_legacy = 0
     for r in rows:
-        usd = (r["tin"] / 1e6 * COST_IN_PER_MTOK
-               + r["tout"] / 1e6 * COST_OUT_PER_MTOK
-               + r["searches"] / 1000 * COST_PER_1K_SEARCHES)
-        per = usd / r["runs"] if r["runs"] else 0
-        t_runs += r["runs"]; t_usd += usd
-        lines.append(
-            f"Канал {r['channel_id']}: {r['runs']} генераций "
-            f"(ок {r['ok_runs']}), поисков {r['searches']}, "
-            f"токены {r['tin']/1000:.0f}k/{r['tout']/1000:.0f}k → "
-            f"<b>${usd:.2f}</b> (${per:.3f}/шт)")
+        runs = int(r["runs"] or 0)
+        usd = _row_cost_usd(r)
+        per = usd / runs if runs else 0.0
+        t_runs += runs
+        t_usd += usd
+        t_legacy += int(r.get("legacy_runs") or 0)
+        if on_polza:
+            rub = usd * rate
+            per_rub = per * rate
+            lines.append(
+                f"Канал {r['channel_id']}: {runs} генераций "
+                f"(ок {r['ok_runs']}), источников {r['searches']}, "
+                f"токены {r['tin']/1000:.0f}k/{r['tout']/1000:.0f}k → "
+                f"<b>{rub:.2f} ₽</b> (${usd:.3f}; 1 лонгрид ≈ {per_rub:.2f} ₽ / ${per:.4f})"
+            )
+        else:
+            lines.append(
+                f"Канал {r['channel_id']}: {runs} генераций "
+                f"(ок {r['ok_runs']}), источников {r['searches']}, "
+                f"токены {r['tin']/1000:.0f}k/{r['tout']/1000:.0f}k → "
+                f"<b>${usd:.3f}</b> (${per:.4f}/шт)"
+            )
     if t_runs:
-        lines.append(
-            f"\nИтого: {int(t_runs)} генераций, <b>${t_usd:.2f}</b> "
-            f"(${t_usd/t_runs:.3f}/шт). Квота 20 разборов ≈ "
-            f"<b>${t_usd/t_runs*20:.2f}</b> себестоимости против 1490⭐.")
-    await message.answer("\n".join(lines))
+        avg = t_usd / t_runs
+        pack_usd = avg * PAID_QUOTA
+        if on_polza:
+            tot_rub = t_usd * rate
+            avg_rub = avg * rate
+            pack_rub = pack_usd * rate
+            lines.append(
+                f"\nИтого: {t_runs} генераций, <b>{tot_rub:.2f} ₽</b> (<b>${t_usd:.3f}</b>).\n"
+                f"• 1 лонгрид ≈ <b>{avg_rub:.2f} ₽</b> (${avg:.4f})\n"
+                f"• Пакет {PAID_QUOTA} разборов ≈ <b>{pack_rub:.2f} ₽</b> "
+                f"(<b>${pack_usd:.2f}</b>) себестоимости против {PRICE_STARS_ESSAY}⭐."
+            )
+        else:
+            lines.append(
+                f"\nИтого: {t_runs} генераций, <b>${t_usd:.3f}</b> "
+                f"(${avg:.4f}/шт). Пакет {PAID_QUOTA} разборов ≈ "
+                f"<b>${pack_usd:.2f}</b> себестоимости против {PRICE_STARS_ESSAY}⭐."
+            )
+        if t_legacy > 0:
+            lines.append(
+                f"<i>(включая {t_legacy} старых записей до миграции cost_usd по расчётному тарифу)</i>"
+            )
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 
 @dp.message(Command("grant"))
@@ -542,9 +728,9 @@ async def cmd_essay(message: Message, command: CommandObject) -> None:
             return
         await message.answer(f"🔎 Генерирую разбор по своей теме (ниша: {ch.niche})… ~минуту.")
         res = await generate_essay(tweet_text=custom, author=None, niche=ch.niche,
-                                   channel=ch.title, api_key=ANTHROPIC_KEY)
+                                   channel=ch.title, api_key=_active_api_key())
         await st.record_cost(channel_id, uid, res.ok, res.total_searches,
-                             res.tokens_in, res.tokens_out)
+                             res.tokens_in, res.tokens_out, cost_usd=res.cost_usd)
         if not res.ok:
             await st.refund_essay(uid)
             await message.answer(f"⚠️ Не получилось: {res.error}")
@@ -610,9 +796,10 @@ async def cb_pick(cq: CallbackQuery) -> None:
     await cq.answer("Запускаю генерацию…")
     await cq.message.edit_text(f"🔎 Генерирую разбор по @{cand.author} (ниша: {cand.niche})… ~минуту.")
     res = await generate_essay(tweet_text=cand.text, author=cand.author, niche=cand.niche,
-                               channel=cand.title, api_key=ANTHROPIC_KEY)
+                               channel=cand.title, api_key=_active_api_key())
     await st.record_cost(cand.channel_id, cq.from_user.id, res.ok,
-                         res.total_searches, res.tokens_in, res.tokens_out)
+                         res.total_searches, res.tokens_in, res.tokens_out,
+                         cost_usd=res.cost_usd)
     if not res.ok:
         await st.refund_essay(cq.from_user.id)
         await cq.message.answer(f"⚠️ Не получилось: {res.error}")
@@ -679,9 +866,10 @@ async def cb_angle(cq: CallbackQuery) -> None:
         return await cq.message.answer(deny, reply_markup=_buy_kb())
     await cq.answer("Перегенерирую…")
     res = await generate_essay(tweet_text=d.tweet_text, author=d.author, niche=d.niche,
-                               channel=d.title, api_key=ANTHROPIC_KEY)
+                               channel=d.title, api_key=_active_api_key())
     await st.record_cost(d.channel_id, cq.from_user.id, res.ok,
-                         res.total_searches, res.tokens_in, res.tokens_out)
+                         res.total_searches, res.tokens_in, res.tokens_out,
+                         cost_usd=res.cost_usd)
     if not res.ok:
         await st.refund_essay(cq.from_user.id)
         await st.apply_revision(did, d.draft, d.violations)
@@ -827,9 +1015,10 @@ async def _timer_send(bot: Bot, chat_id: int, cand, owner_user_id: int) -> bool:
                  owner_user_id, cand.title)
         return False, None
     res = await generate_essay(tweet_text=cand.text, author=cand.author, niche=cand.niche,
-                               channel=cand.title, api_key=ANTHROPIC_KEY)
+                               channel=cand.title, api_key=_active_api_key())
     await st.record_cost(cand.channel_id, owner_user_id, res.ok,
-                         res.total_searches, res.tokens_in, res.tokens_out)
+                         res.total_searches, res.tokens_in, res.tokens_out,
+                         cost_usd=res.cost_usd)
     if not res.ok:
         await st.refund_essay(owner_user_id)
         log.warning("timer: генерация не удалась «%s»: %s", cand.title, res.error)

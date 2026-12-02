@@ -40,6 +40,15 @@ async def _has_column(db, table: str, col: str) -> bool:
     return any(r[1] == col for r in rows)
 
 
+async def _has_table(db, table: str) -> bool:
+    """Таблица есть в базе twidgest? (например, pending_posts для режима предложки)."""
+    row = await (await db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        (table,),
+    )).fetchone()
+    return row is not None
+
+
 _SELECT = (
     "SELECT c.id, c.title, c.niche, c.target_chat_id, "
     "       q.tweet_id, q.twitter_username, q.text, q.url, q.likes, q.retweets "
@@ -120,10 +129,65 @@ async def top_candidate(db_path: str, channel_id: int,
 
 
 async def get_by_tweet(db_path: str, channel_id: int, tweet_id: str) -> Candidate | None:
-    """Конкретный твит по id — для генерации после выбора кнопкой."""
+    """Конкретный твит по id — для генерации после выбора кнопкой или deep-link'а.
+
+    Читает из digest_queue (включая строки с заполненным digested_at после мягкой
+    очистки сводки), а при отсутствии — пробует найти в pending_posts.
+    """
     sql = _SELECT + "WHERE q.channel_id = ? AND q.tweet_id = ? LIMIT 1"
     async with aiosqlite.connect(_ro_uri(db_path), uri=True) as db:
         row = await (await db.execute(sql, (channel_id, tweet_id))).fetchone()
+        if row:
+            return _row_to_candidate(row)
+        if await _has_table(db, "pending_posts"):
+            p_sql = (
+                "SELECT c.id, c.title, c.niche, c.target_chat_id, "
+                "       COALESCE(p.tweet_id, 'pending:' || p.id), "
+                "       COALESCE(p.twitter_username, ''), "
+                "       COALESCE(NULLIF(p.raw_tweet_text, ''), p.text_html), "
+                "       COALESCE(p.tweet_url, ''), 0, 0 "
+                "FROM pending_posts p JOIN channels c ON c.id = p.channel_id "
+                "WHERE p.channel_id = ? AND p.tweet_id = ? "
+                "ORDER BY p.id DESC LIMIT 1"
+            )
+            prow = await (await db.execute(p_sql, (channel_id, tweet_id))).fetchone()
+            if prow:
+                return _row_to_candidate(prow)
+    return None
+
+
+async def get_by_pending_post(db_path: str, pending_post_id: int) -> Candidate | None:
+    """Читает кандидата по id карточки предложки Twidgest (deep-link essay_p<id>)."""
+    async with aiosqlite.connect(_ro_uri(db_path), uri=True) as db:
+        if not await _has_table(db, "pending_posts"):
+            return None
+        has_q = await _has_table(db, "digest_queue")
+        if has_q:
+            sql = (
+                "SELECT c.id, c.title, c.niche, c.target_chat_id, "
+                "       COALESCE(p.tweet_id, 'pending:' || p.id), "
+                "       COALESCE(p.twitter_username, q.twitter_username, ''), "
+                "       COALESCE(NULLIF(p.raw_tweet_text, ''), q.text, p.text_html), "
+                "       COALESCE(p.tweet_url, q.url, ''), "
+                "       COALESCE(q.likes, 0), COALESCE(q.retweets, 0) "
+                "FROM pending_posts p "
+                "JOIN channels c ON c.id = p.channel_id "
+                "LEFT JOIN digest_queue q "
+                "  ON q.channel_id = p.channel_id AND q.tweet_id = p.tweet_id "
+                "WHERE p.id = ? LIMIT 1"
+            )
+        else:
+            sql = (
+                "SELECT c.id, c.title, c.niche, c.target_chat_id, "
+                "       COALESCE(p.tweet_id, 'pending:' || p.id), "
+                "       COALESCE(p.twitter_username, ''), "
+                "       COALESCE(NULLIF(p.raw_tweet_text, ''), p.text_html), "
+                "       COALESCE(p.tweet_url, ''), 0, 0 "
+                "FROM pending_posts p "
+                "JOIN channels c ON c.id = p.channel_id "
+                "WHERE p.id = ? LIMIT 1"
+            )
+        row = await (await db.execute(sql, (int(pending_post_id),))).fetchone()
     return _row_to_candidate(row) if row else None
 
 
