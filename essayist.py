@@ -23,8 +23,10 @@ import json
 import logging
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import aiohttp
@@ -32,6 +34,7 @@ import aiohttp
 logger = logging.getLogger("essayist")
 
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+POLZA_URL = "https://polza.ai/api/v1/chat/completions"
 RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504, 529}
 
 DEFAULT_MODEL_FAST = "google/gemini-2.5-flash-lite"
@@ -39,11 +42,190 @@ DEFAULT_MODEL_CRITIC = "google/gemini-2.5-flash"
 DEFAULT_MODEL_STRONG = "deepseek/deepseek-v3.2-exp"
 DEFAULT_MODEL_FALLBACK = "deepseek/deepseek-v3.2"
 
+POLZA_DEFAULT_MODEL_FAST = "google/gemini-2.5-flash-lite"
+POLZA_DEFAULT_MODEL_CRITIC = "deepseek/deepseek-v3.2"
+POLZA_DEFAULT_MODEL_STRONG = "deepseek/deepseek-v3.2"
+POLZA_DEFAULT_MODEL_FALLBACK = "google/gemini-2.5-flash-lite"
+
+DEFAULT_USD_RUB_RATE = 100.0
+ENV_RELOAD_INTERVAL_SEC = 5.0
+POLZA_ALLOWED_WEB_ENGINES = frozenset({"google", "yandex", "native", "exa"})
+
 # Алиасы обратной совместимости
 DEFAULT_FAST_MODEL = DEFAULT_MODEL_FAST
 DEFAULT_MODEL = DEFAULT_MODEL_STRONG
 
 DEFAULT_WEB_MAX_RESULTS = 5
+
+_DEFAULT_ENV_PATH = Path(__file__).resolve().parent / ".env"
+_RELOADABLE_ENV_KEYS = (
+    "POLZA_API_KEY",
+    "OPENROUTER_API_KEY",
+    "LLM_BASE_URL",
+    "OPENROUTER_BASE_URL",
+    "OPENROUTER_WEB_ENGINE",
+    "OPENROUTER_WEB_MAX_RESULTS",
+    "USD_RUB_RATE",
+    "OPENROUTER_MODEL_FAST",
+    "OPENROUTER_MODEL_CRITIC",
+    "OPENROUTER_MODEL_STRONG",
+    "OPENROUTER_MODEL_FALLBACK",
+    "OPENROUTER_PROVIDER_SORT",
+    "OPENROUTER_ALLOW_FALLBACKS",
+)
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _parse_dotenv_file(path: Path) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return parsed
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, val = line.split("=", 1)
+        k = key.strip()
+        if not k:
+            continue
+        v = val.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        parsed[k] = v
+    return parsed
+
+
+def _resolve_env_path(env_path: str | os.PathLike | None = None) -> Path:
+    if env_path is not None:
+        return Path(env_path)
+    override = (os.environ.get("ESSAYIST_ENV_PATH") or "").strip()
+    return Path(override) if override else _DEFAULT_ENV_PATH
+
+
+_init_env_target = _resolve_env_path()
+_env_watch_state: dict[str, object] = {
+    "path": _init_env_target,
+    "sig": _stat_sig(_init_env_target),
+    "last_check_mono": 0.0,
+    "loaded_keys": set(),
+}
+
+
+def maybe_reload_env(
+    *,
+    force: bool = False,
+    env_path: str | os.PathLike | None = None,
+) -> bool:
+    """Проверяет mtime .env (не чаще раза в 5 с) и перечитывает ключи/модели на лету."""
+    target = _resolve_env_path(env_path)
+    now_mono = time.monotonic()
+    same_path = target == _env_watch_state.get("path")
+    last_check = float(_env_watch_state.get("last_check_mono") or 0.0)
+    if not force and same_path and last_check > 0.0 and (now_mono - last_check) < ENV_RELOAD_INTERVAL_SEC:
+        return False
+
+    _env_watch_state["last_check_mono"] = now_mono
+    sig = _stat_sig(target)
+    if same_path and sig == _env_watch_state.get("sig"):
+        return False
+
+    _env_watch_state["path"] = target
+    _env_watch_state["sig"] = sig
+    if sig is None:
+        return False
+
+    kv = _parse_dotenv_file(target)
+    prev_loaded: set[str] = set(_env_watch_state.get("loaded_keys") or set())
+    for k in _RELOADABLE_ENV_KEYS:
+        if k in kv:
+            os.environ[k] = kv[k]
+        elif k in prev_loaded:
+            os.environ.pop(k, None)
+    for k, v in kv.items():
+        if k not in _RELOADABLE_ENV_KEYS:
+            os.environ[k] = v
+    _env_watch_state["loaded_keys"] = set(kv.keys())
+    logger.info(
+        "Hot-reloaded .env from %s (gateway=%s)",
+        target.name,
+        "polza.ai" if is_polza_gateway() else "openrouter",
+    )
+    return True
+
+
+def normalize_chat_completions_url(raw_url: str | None) -> str:
+    """Приводит базовый URL (https://polza.ai/api/v1) или полный URL к /chat/completions."""
+    u = (raw_url or "").strip().rstrip("/")
+    if not u:
+        return OPENROUTER_URL
+    low = u.lower()
+    if low.endswith("/chat/completions"):
+        return u
+    if low.endswith("/v1") or low.endswith("/api/v1"):
+        return f"{u}/chat/completions"
+    if "polza.ai" in low and "/api" not in low:
+        return f"{u}/api/v1/chat/completions"
+    return f"{u}/chat/completions"
+
+
+def resolve_llm_api_key(explicit_key: str | None = None) -> str | None:
+    """Приоритет ключа: явный аргумент -> непустой POLZA_API_KEY -> OPENROUTER_API_KEY."""
+    if explicit_key and explicit_key.strip():
+        return explicit_key.strip()
+    polza_key = (os.environ.get("POLZA_API_KEY") or "").strip()
+    if polza_key:
+        return polza_key
+    or_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    return or_key or None
+
+
+def resolve_llm_endpoint(explicit_base_url: str | None = None) -> str:
+    """Выбирает endpoint: при POLZA_API_KEY или LLM_BASE_URL/OPENROUTER_BASE_URL на polza.ai -> Polza.ai."""
+    if explicit_base_url and explicit_base_url.strip():
+        return normalize_chat_completions_url(explicit_base_url)
+    env_base = (
+        os.environ.get("LLM_BASE_URL")
+        or os.environ.get("OPENROUTER_BASE_URL")
+        or ""
+    ).strip()
+    polza_key = (os.environ.get("POLZA_API_KEY") or "").strip()
+    if polza_key:
+        if env_base and "openrouter.ai" not in env_base.lower():
+            return normalize_chat_completions_url(env_base)
+        return POLZA_URL
+    if env_base:
+        return normalize_chat_completions_url(env_base)
+    return OPENROUTER_URL
+
+
+def is_polza_gateway(endpoint_url: str | None = None) -> bool:
+    """True, если активный шлюз указывает на polza.ai."""
+    url = normalize_chat_completions_url(endpoint_url) if endpoint_url else resolve_llm_endpoint()
+    return "polza.ai" in url.lower()
+
+
+def get_usd_rub_rate() -> float:
+    """Курс конвертации RUB -> USD для usage.cost от Polza.ai (по умолчанию 100.0)."""
+    raw = (os.environ.get("USD_RUB_RATE") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_USD_RUB_RATE
 
 # Расчётные тарифы фолбэка (USD за 1M in / 1M out токенов), если провайдер не вернул usage.cost
 _FALLBACK_PRICING_PER_MTOK: tuple[tuple[str, float, float], ...] = (
@@ -135,6 +317,7 @@ class EssayResult:
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
     cost_usd: float = 0.0
+    cost_rub: float = 0.0
 
 
 def _clean_source_url(raw_url: str) -> str | None:
@@ -310,15 +493,63 @@ def build_provider_routing(
 def build_web_plugin(
     max_results: int = DEFAULT_WEB_MAX_RESULTS,
     engine: str | None = None,
+    *,
+    base_url: str | None = None,
 ) -> dict:
-    """Формирует конфигурацию штатного плагина веб-поиска OpenRouter."""
-    plugin: dict = {"id": "web", "max_results": max(1, int(max_results))}
+    """Формирует конфигурацию штатного плагина веб-поиска (Polza.ai / OpenRouter).
+
+    На Polza.ai запрещён OpenRouter-специфичный engine='parallel': поддерживаются
+    только 'google', 'yandex', 'native' (или дефолт Polza без поля engine за 0.50 ₽/поиск).
+    """
+    on_polza = is_polza_gateway(base_url)
     eff_engine = (
         engine if engine is not None else os.environ.get("OPENROUTER_WEB_ENGINE", "")
     ).strip()
+    if on_polza:
+        eng_low = eff_engine.lower()
+        if eng_low in POLZA_ALLOWED_WEB_ENGINES:
+            cap = 10 if eng_low == "google" else 20
+            return {
+                "id": "web",
+                "max_results": max(1, min(cap, int(max_results))),
+                "engine": eng_low,
+            }
+        return {"id": "web", "max_results": max(1, min(20, int(max_results)))}
+
+    plugin: dict = {"id": "web", "max_results": max(1, int(max_results))}
     if eff_engine and eff_engine.lower() not in ("auto", "default", "off", "none"):
         plugin["engine"] = eff_engine
     return plugin
+
+
+def _strip_optional_fields(payload: dict) -> dict | None:
+    """Убирает опциональные поля (provider, reasoning, cache_control) для фолбэка при HTTP 400."""
+    changed = False
+    clean: dict = {}
+    for k, v in payload.items():
+        if k in ("provider", "reasoning"):
+            changed = True
+            continue
+        if k == "messages" and isinstance(v, list):
+            new_msgs: list[dict] = []
+            for msg in v:
+                if not isinstance(msg, dict):
+                    new_msgs.append(msg)
+                    continue
+                content = msg.get("content")
+                if isinstance(content, list) and all(
+                    isinstance(b, dict) and b.get("type") == "text" for b in content
+                ):
+                    if any("cache_control" in b for b in content):
+                        changed = True
+                    flat = "\n\n".join(str(b.get("text") or "") for b in content if b.get("text"))
+                    new_msgs.append({**msg, "content": flat})
+                else:
+                    new_msgs.append(msg)
+            clean[k] = new_msgs
+        else:
+            clean[k] = v
+    return clean if changed else None
 
 
 class _OpenRouter:
@@ -336,20 +567,25 @@ class _OpenRouter:
         fallback_model: str | None = None,
     ) -> None:
         self.model = model
-        self.base_url = (
-            base_url or os.environ.get("OPENROUTER_BASE_URL") or OPENROUTER_URL
-        ).strip()
+        self._explicit_base_url = base_url.strip() if base_url else None
+        self.base_url = resolve_llm_endpoint(self._explicit_base_url)
         self.provider = build_provider_routing(provider_sort, allow_fallbacks)
+        default_fb = (
+            POLZA_DEFAULT_MODEL_FALLBACK
+            if is_polza_gateway(self.base_url)
+            else DEFAULT_MODEL_FALLBACK
+        )
         self.fallback_model = (
             fallback_model
             if fallback_model is not None
-            else os.environ.get("OPENROUTER_MODEL_FALLBACK", DEFAULT_MODEL_FALLBACK).strip()
+            else os.environ.get("OPENROUTER_MODEL_FALLBACK", default_fb).strip()
         )
         self.usage_in = 0
         self.usage_out = 0
         self.cache_read_in = 0
         self.cache_write_in = 0
         self.cost_usd = 0.0
+        self.cost_rub = 0.0
         self.max_attempts = max_attempts
         self.base_delay = base_delay
         self.timeout = timeout
@@ -359,6 +595,14 @@ class _OpenRouter:
             "HTTP-Referer": "https://github.com/essayist-bot",
             "X-Title": "EssayistBot",
         }
+
+    def _refresh_from_env(self) -> None:
+        if not self._explicit_base_url:
+            self.base_url = resolve_llm_endpoint()
+        new_key = resolve_llm_api_key()
+        if new_key:
+            self._headers["Authorization"] = f"Bearer {new_key}"
+        self.provider = build_provider_routing()
 
     def _payload(
         self,
@@ -399,56 +643,83 @@ class _OpenRouter:
                 {"role": "user", "content": user_content},
             ],
         }
-        if self.provider and "openrouter.ai" in self.base_url.lower():
+        base_low = self.base_url.lower()
+        if self.provider and ("openrouter.ai" in base_low or "polza.ai" in base_low):
             p["provider"] = dict(self.provider)
         if plugins:
             p["plugins"] = plugins
         return p
 
     async def _post(self, payload: dict) -> dict | None:
+        if maybe_reload_env():
+            self._refresh_from_env()
         last = "unknown"
         cur_payload = dict(payload)
         switched_dead_model = False
+        stripped_optional = False
         for attempt in range(1, self.max_attempts + 1):
             try:
                 async with aiohttp.ClientSession(headers=self._headers) as s:
                     async with s.post(self.base_url, json=cur_payload, timeout=self.timeout) as r:
                         body = await r.text()
+                        body_low = body.lower()
                         if r.status == 200:
                             data = json.loads(body)
                             if isinstance(data, dict) and "error" in data and not data.get("choices"):
                                 err = data.get("error") or {}
                                 code = int(err.get("code") or 0) if str(err.get("code") or "").isdigit() else 0
                                 if code in RETRYABLE_HTTP or code >= 500:
-                                    last = f"OpenRouter embedded error {code}: {str(err)[:200]}"
+                                    last = f"LLM API embedded error {code}: {str(err)[:200]}"
                                 else:
                                     logger.error(
-                                        "OpenRouter non-retryable embedded error: model=%s err=%s",
+                                        "LLM API non-retryable embedded error: model=%s err=%s",
                                         cur_payload.get("model"), str(err)[:300],
                                     )
                                     return None
                             else:
                                 return data
                         elif (
-                            r.status == 404
-                            and "no endpoints found" in body.lower()
+                            r.status in (400, 404)
+                            and (
+                                "no endpoints found" in body_low
+                                or "not a valid model" in body_low
+                                or "unknown model" in body_low
+                                or "noprovidersformodel" in body_low
+                            )
                             and not switched_dead_model
                             and self.fallback_model
                             and cur_payload.get("model") != self.fallback_model
                         ):
                             logger.warning(
-                                "OpenRouter model %s has no active endpoints (404), "
-                                "switching to fallback %s",
+                                "LLM model %s unavailable (%d), switching to fallback %s",
                                 cur_payload.get("model"),
+                                r.status,
                                 self.fallback_model,
                             )
                             switched_dead_model = True
                             self.model = self.fallback_model
                             cur_payload = {**cur_payload, "model": self.fallback_model}
                             continue
+                        elif r.status == 400 and not stripped_optional:
+                            clean_p = _strip_optional_fields(cur_payload)
+                            if clean_p is not None:
+                                logger.warning(
+                                    "LLM API returned HTTP 400 for model=%s; retrying without optional "
+                                    "provider/reasoning/cache_control fields (body=%s)",
+                                    cur_payload.get("model"),
+                                    body[:200],
+                                )
+                                stripped_optional = True
+                                cur_payload = clean_p
+                                continue
+                            logger.error(
+                                "LLM API non-retryable 400: model=%s body=%s",
+                                cur_payload.get("model"), body[:300],
+                            )
+                            return None
                         elif r.status not in RETRYABLE_HTTP:
                             logger.error(
-                                "OpenRouter API non-retryable error: model=%s status=%d body=%s",
+                                "LLM API non-retryable error: model=%s status=%d body=%s",
                                 cur_payload.get("model"), r.status, body[:300],
                             )
                             return None
@@ -459,7 +730,7 @@ class _OpenRouter:
             if attempt < self.max_attempts:
                 await asyncio.sleep(self.base_delay * (2 ** (attempt - 1)))
         logger.error(
-            "OpenRouter API failed after %d attempts: model=%s last=%s",
+            "LLM API failed after %d attempts: model=%s last=%s",
             self.max_attempts, cur_payload.get("model"), last,
         )
         return None
@@ -514,22 +785,45 @@ class _OpenRouter:
         self.cache_read_in += c_read
         self.cache_write_in += c_write
 
-        raw_cost = u.get("cost")
-        if raw_cost is None:
-            raw_cost = u.get("total_cost")
-        if raw_cost is not None:
-            try:
-                self.cost_usd += max(0.0, float(raw_cost))
-                return
-            except (TypeError, ValueError):
-                pass
-        self.cost_usd += estimate_fallback_cost_usd(
+        rate = get_usd_rub_rate()
+        on_polza = is_polza_gateway(self.base_url)
+        if on_polza:
+            # ВАЖНО: на Polza.ai usage.cost и usage.cost_rub возвращаются в РУБЛЯХ (₽)!
+            raw_rub = u.get("cost_rub")
+            if raw_rub is None:
+                raw_rub = u.get("cost")
+            if raw_rub is None:
+                raw_rub = u.get("total_cost")
+            if raw_rub is not None:
+                try:
+                    rub_val = max(0.0, float(raw_rub))
+                    self.cost_rub += rub_val
+                    self.cost_usd += rub_val / rate
+                    return
+                except (TypeError, ValueError):
+                    pass
+        else:
+            raw_usd = u.get("cost")
+            if raw_usd is None:
+                raw_usd = u.get("total_cost")
+            if raw_usd is not None:
+                try:
+                    usd_val = max(0.0, float(raw_usd))
+                    self.cost_usd += usd_val
+                    self.cost_rub += usd_val * rate
+                    return
+                except (TypeError, ValueError):
+                    pass
+
+        fb_usd = estimate_fallback_cost_usd(
             self.model,
             inp_total,
             out_total,
             cache_read_tokens=c_read,
             is_search=is_search,
         )
+        self.cost_usd += fb_usd
+        self.cost_rub += fb_usd * rate
 
     async def call(
         self,
@@ -559,7 +853,7 @@ class _OpenRouter:
         engine: str | None = None,
         temperature: float = 0.1,
     ) -> tuple[str | None, list[WebSource]]:
-        plugin = build_web_plugin(max_results=max_results, engine=engine)
+        plugin = build_web_plugin(max_results=max_results, engine=engine, base_url=self.base_url)
         payload = self._payload(system, user, max_tokens, temperature, plugins=[plugin])
         data = await self._post(payload)
         if data is None and "engine" in plugin:
@@ -567,7 +861,7 @@ class _OpenRouter:
             # повторяем один раз со штатным плагином {"id": "web", "max_results": ...} без engine.
             fallback_plugin = {"id": "web", "max_results": plugin["max_results"]}
             logger.warning(
-                "OpenRouter web plugin with engine=%r failed; retrying with default web plugin",
+                "Web search plugin with engine=%r failed; retrying with default web plugin",
                 plugin.get("engine"),
             )
             data = await self._post(
@@ -810,18 +1104,24 @@ async def generate_essay(
     run_critic: bool = True,
 ) -> EssayResult:
     """Главная точка входа для HIL. Возвращает EssayResult (бриф, черновик, нарушения, cost_usd)."""
-    del max_uses  # веб-поиск управляется плагином OpenRouter (web_max_results / web_engine)
-    key = api_key or os.environ.get("OPENROUTER_API_KEY")
+    del max_uses  # веб-поиск управляется плагином web (web_max_results / web_engine)
+    maybe_reload_env()
+    key = resolve_llm_api_key(api_key)
     if not key:
-        return EssayResult(ok=False, error="нет OPENROUTER_API_KEY", infra_error=True)
+        return EssayResult(ok=False, error="нет POLZA_API_KEY / OPENROUTER_API_KEY", infra_error=True)
 
-    fast = fast_model or os.environ.get("OPENROUTER_MODEL_FAST") or DEFAULT_MODEL_FAST
-    critic = critic_model or os.environ.get("OPENROUTER_MODEL_CRITIC") or DEFAULT_MODEL_CRITIC
+    on_polza = is_polza_gateway()
+    def_fast = POLZA_DEFAULT_MODEL_FAST if on_polza else DEFAULT_MODEL_FAST
+    def_critic = POLZA_DEFAULT_MODEL_CRITIC if on_polza else DEFAULT_MODEL_CRITIC
+    def_strong = POLZA_DEFAULT_MODEL_STRONG if on_polza else DEFAULT_MODEL_STRONG
+
+    fast = fast_model or os.environ.get("OPENROUTER_MODEL_FAST") or def_fast
+    critic = critic_model or os.environ.get("OPENROUTER_MODEL_CRITIC") or def_critic
     strong = (
         strong_model
         or model
         or os.environ.get("OPENROUTER_MODEL_STRONG")
-        or DEFAULT_MODEL_STRONG
+        or def_strong
     )
     if web_max_results is None:
         raw_mr = os.environ.get("OPENROUTER_WEB_MAX_RESULTS", str(DEFAULT_WEB_MAX_RESULTS)).strip()
@@ -832,7 +1132,7 @@ async def generate_essay(
     tweet = f"@{author}: {tweet_text}" if author else tweet_text
     length_rule = LENGTH_RULES.get(length, LENGTH_RULES["short"])
 
-    # Трёхступенчатая маршрутизация через единый OpenRouter:
+    # Трёхступенчатая маршрутизация через единый шлюз (Polza.ai / OpenRouter):
     # fast — PLANNER и SEARCHER (+ plugins: [{"id": "web"}]);
     # critic — SYNTHESIZER и строгий JSON-фактчек CRITIC;
     # strong — авторский текст DRAFTER и REVISE.
@@ -842,12 +1142,13 @@ async def generate_essay(
     clients = (fast_client, critic_client, strong_client)
 
     def _res(**kw) -> EssayResult:
-        """EssayResult с авто-вшитыми токенами, статистикой кэша и реальным cost_usd."""
+        """EssayResult с авто-вшитыми токенами, статистикой кэша и реальным cost_usd / cost_rub."""
         kw.setdefault("tokens_in", sum(c.usage_in for c in clients))
         kw.setdefault("tokens_out", sum(c.usage_out for c in clients))
         kw.setdefault("cache_read_tokens", sum(c.cache_read_in for c in clients))
         kw.setdefault("cache_write_tokens", sum(c.cache_write_in for c in clients))
         kw.setdefault("cost_usd", round(sum(c.cost_usd for c in clients), 6))
+        kw.setdefault("cost_rub", round(sum(c.cost_rub for c in clients), 4))
         return EssayResult(**kw)
 
     questions = await _plan(fast_client, tweet, max_questions)
