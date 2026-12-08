@@ -1301,3 +1301,149 @@ async def test_smart_osint_gate_skips_jokes_and_keeps_news_anchors(tmp_path: Pat
     # 4. Проверяем гигиену OSINT-промпта в bot.py (запрет случайных журналистов/блогеров)
     bot_src = (Path(__file__).resolve().parent.parent / "bot.py").read_text("utf-8")
     assert "второстепенных журналистов" in bot_src and "авторов обзорных статей" in bot_src
+
+
+@pytest.mark.asyncio
+async def test_default_flux_disabled_and_script_3_hook_variants_instant_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flux отключён по умолчанию (`$0.00`), а кнопки `1️⃣/2️⃣/3️⃣` мгновенно переключают вариант хука без Opus."""
+    # 1. _is_live_flux_enabled() -> False по умолчанию даже вне pytest, True только при VIDEO_LIVE_FLUX=1
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("VIDEO_LIVE_FLUX", raising=False)
+    assert vf._is_live_flux_enabled() is False
+    monkeypatch.setenv("VIDEO_LIVE_FLUX", "1")
+    assert vf._is_live_flux_enabled() is True
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "restored")
+    assert vf._is_live_flux_enabled() is False
+
+    st = store.Store(str(tmp_path / "var.db"))
+    await st.init()
+    runner_calls: list[dict] = []
+
+    class _NoopRunner:
+        async def launch(self, **kw):
+            runner_calls.append(kw)
+            raise AssertionError("vid:var must NOT launch any worker subprocess!")
+
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=_NoopRunner(),  # type: ignore[arg-type]
+        jobs_dir=tmp_path / "jobs",
+        use_opus=False,
+    )
+    assert ctx.enable_flux is False
+
+    script3 = {
+        "schema": "canvas_story_script_v2",
+        "voiceover_ru": "Первый острый хук про конфликт и сбой памяти.",
+        "word_count": 8,
+        "hud_title": "VOYAGER // КОНФЛИКТ",
+        "hud_tag": "NASA",
+        "visual_fit": "high",
+        "media_queries": ["voyager spacecraft"],
+        "beats": [
+            {"index": 1, "title": "СБОЙ", "scene_module": "terminal_stream", "visual": "терминал", "sfx_hint": "glitch"}
+        ],
+        "subtitle_cues_plan": [{"text": "СБОЙ ПАМЯТИ", "accent": "СБОЙ", "anchor_phrase": "Первый острый"}],
+        "active_variant": 0,
+        "variants": [
+            {
+                "id": 1, "angle_label": "КОНФЛИКТ", "hook_preview": "Первый острый хук про конфликт.",
+                "voiceover_ru": "Первый острый хук про конфликт и сбой памяти.",
+                "hud_title": "VOYAGER // КОНФЛИКТ", "hud_tag": "NASA",
+                "media_queries": ["voyager spacecraft"],
+                "beats": [{"index": 1, "title": "СБОЙ", "scene_module": "terminal_stream", "visual": "терминал", "sfx_hint": "glitch"}],
+                "subtitle_cues_plan": [{"text": "СБОЙ ПАМЯТИ", "accent": "СБОЙ", "anchor_phrase": "Первый острый"}],
+            },
+            {
+                "id": 2, "angle_label": "МАСШТАБ", "hook_preview": "Двадцать шесть миллиардов километров до зонда.",
+                "voiceover_ru": "Двадцать шесть миллиардов километров до зонда и сорок пять часов задержки.",
+                "hud_title": "26 МЛРД КМ // СИГНАЛ", "hud_tag": "JPL",
+                "media_queries": [],
+                "beats": [{"index": 1, "title": "ОРБИТА", "scene_module": "orbital_system", "visual": "траектория", "sfx_hint": "whoosh"}],
+                "subtitle_cues_plan": [{"text": "26 МЛРД КМ", "accent": "26 МЛРД", "anchor_phrase": "Двадцать шесть"}],
+            },
+            {
+                "id": 3, "angle_label": "АБСУРД", "hook_preview": "Бумажные схемы из семьдесят седьмого года.",
+                "voiceover_ru": "Бумажные схемы из семьдесят седьмого года спасли зонд в космосе.",
+                "hud_title": "АРХИВ 1977", "hud_tag": "FDS",
+                "media_queries": ["voyager golden record"],
+                "beats": [{"index": 1, "title": "СХЕМА", "scene_module": "doc_highlighter", "visual": "документ", "sfx_hint": "chime"}],
+                "subtitle_cues_plan": [{"text": "СХЕМЫ 1977", "accent": "1977", "anchor_phrase": "Бумажные схемы"}],
+            },
+        ],
+    }
+
+    wd = tmp_path / "jobs" / "job_1"
+    wd.mkdir(parents=True, exist_ok=True)
+    jid = await st.create_video_job(
+        user_id=ADMIN_ID,
+        source_text="Voyager memory fix",
+        state="script_edit",
+    )
+    await st.update_video_job(
+        jid,
+        work_dir=str(wd),
+        script_json=json.dumps(script3, ensure_ascii=False),
+    )
+
+    # 2. Клавиатура и карточка показывают 3 кнопки `vid:var:<jid>:0..2` (<= 64 байт) и превью всех 3 хуков
+    kb = vf._kb_script_edit(jid, script=script3)
+    var_row = kb.inline_keyboard[0]
+    assert len(var_row) == 3
+    assert [b.callback_data for b in var_row] == [f"vid:var:{jid}:0", f"vid:var:{jid}:1", f"vid:var:{jid}:2"]
+    assert all(len((b.callback_data or "").encode("utf-8")) <= 64 for b in var_row)
+    assert "✅" in var_row[0].text and "✅" not in var_row[1].text
+
+    card_txt = vf._format_script_card(jid, script3)
+    assert "Вариант 1/3 · КОНФЛИКТ" in card_txt
+    assert "terminal_stream" in card_txt
+    assert "voyager spacecraft" in card_txt
+    assert "МАСШТАБ" in card_txt and "АБСУРД" in card_txt
+
+    # 3. Реальный callback router `vid:var:<jid>:1` -> мгновенная замена в SQLite + script.json за $0.00
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+    edited: list[tuple[str, object]] = []
+    answers: list[str] = []
+
+    class _FakeMsg:
+        chat = type("C", (), {"id": ADMIN_ID})()
+        photo = None
+        audio = None
+        video = None
+
+        async def edit_text(self, text: str, reply_markup=None, **_kw):
+            edited.append((text, reply_markup))
+
+    class _FakeCQ:
+        def __init__(self, uid: int, data: str):
+            self.from_user = type("U", (), {"id": uid})()
+            self.data = data
+            self.message = _FakeMsg()
+            self.bot = AsyncMock()
+
+        async def answer(self, text: str = "", **_kw):
+            answers.append(text)
+
+    await cb_handler(_FakeCQ(ADMIN_ID, f"vid:var:{jid}:1"))
+    assert runner_calls == []
+    job_after = await st.get_video_job(jid)
+    assert job_after is not None
+    sc_after = job_after.script_dict()
+    assert sc_after is not None and sc_after["active_variant"] == 1
+    assert "Двадцать шесть миллиардов" in sc_after["voiceover_ru"]
+    assert sc_after["hud_title"] == "26 МЛРД КМ // СИГНАЛ"
+    assert json.loads((wd / "script.json").read_text("utf-8"))["active_variant"] == 1
+    assert edited and "Вариант 2/3 · МАСШТАБ" in edited[-1][0]
+    assert "✅" in edited[-1][1].inline_keyboard[0][1].text
+    assert any("$0.00" in a for a in answers)
+
+    # Не-админ игнорируется
+    await cb_handler(_FakeCQ(999999, f"vid:var:{jid}:2"))
+    job_still = await st.get_video_job(jid)
+    assert job_still is not None and job_still.script_dict()["active_variant"] == 1

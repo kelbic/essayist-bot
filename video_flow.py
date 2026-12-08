@@ -218,9 +218,19 @@ def _is_live_tts_enabled() -> bool:
 
 
 def _is_live_flux_enabled() -> bool:
+    """Flux (`fal-ai/flux/schnell`) отключён по умолчанию; включается только явным opt-in `VIDEO_LIVE_FLUX=1`."""
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return False
-    return os.environ.get("VIDEO_LIVE_FLUX", "1").strip().lower() not in ("0", "false", "no", "off")
+    return os.environ.get("VIDEO_LIVE_FLUX", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _apply_script_variant(script: dict[str, Any], variant_index: int) -> dict[str, Any]:
+    """Мгновенно (`$0.00`, без вызова Opus) переключает активный вариант хука/ракурса в `script_json`."""
+    root_s = str(TWIDGEST_ROOT)
+    if root_s not in sys.path:
+        sys.path.insert(0, root_s)
+    from core.canvas_story_engine import apply_script_variant  # type: ignore[import-not-found]
+    return apply_script_variant(script, variant_index)
 
 
 def _parse_stress_fix(reply_text: str, voiceover_ru: str) -> tuple[str, str, str] | None:
@@ -422,9 +432,31 @@ def _kb_choose_format(job_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def _kb_script_edit(job_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+_VARIANT_NUM_EMOJI: tuple[str, ...] = ("1️⃣", "2️⃣", "3️⃣")
+
+
+def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    variants = (script.get("variants") if isinstance(script, dict) else None) or []
+    if isinstance(variants, list) and len(variants) >= 2:
+        try:
+            active_idx = int((script or {}).get("active_variant") or 0)
+        except (TypeError, ValueError):
+            active_idx = 0
+        var_row: list[InlineKeyboardButton] = []
+        for idx, v in enumerate(variants[:3]):
+            if not isinstance(v, dict):
+                continue
+            num_em = _VARIANT_NUM_EMOJI[idx] if idx < len(_VARIANT_NUM_EMOJI) else f"{idx + 1}."
+            raw_lbl = str(v.get("angle_label") or f"Угол {idx + 1}").strip()
+            short_lbl = raw_lbl[:11].capitalize() if raw_lbl.isupper() else raw_lbl[:11]
+            mark = "✅ " if idx == active_idx else ""
+            cb_data = f"vid:var:{job_id}:{idx}"
+            var_row.append(InlineKeyboardButton(text=f"{mark}{num_em} {short_lbl}", callback_data=cb_data))
+        if len(var_row) >= 2:
+            rows.append(var_row)
+    rows.extend(
+        [
             [InlineKeyboardButton(text="🎙 Озвучка + 12 кадров (~$0.04)", callback_data=f"vid:prev:{job_id}")],
             [
                 InlineKeyboardButton(text="🔄 Другой угол", callback_data=f"vid:angle:{job_id}"),
@@ -433,6 +465,7 @@ def _kb_script_edit(job_id: int) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _kb_preview_ready(job_id: int) -> InlineKeyboardMarkup:
@@ -498,12 +531,41 @@ def _format_script_card(
         bt = html.escape(str(b.get("title") or "")[:36])
         bv = html.escape(str(b.get("visual") or "")[:110])
         sfx = html.escape(str(b.get("sfx_hint") or "whoosh")[:20])
-        beat_lines.append(f"{idx}. <b>{bt}</b> ({sfx}) — {bv}")
+        smod = str(b.get("scene_module") or "").strip()[:22]
+        mod_tag = f" [<code>{html.escape(smod)}</code>]" if smod else ""
+        beat_lines.append(f"{idx}. <b>{bt}</b>{mod_tag} ({sfx}) — {bv}")
     assets_note = f" · 🖼 фото: {assets_count}" if assets_count else ""
     sp = script.get("stage_plan") if isinstance(script.get("stage_plan"), dict) else {}
     arch = str(sp.get("archetype") or "").strip()
     arch_note = f" · 🎥 <code>{html.escape(arch[:20])}</code>" if arch else ""
     osint_note = " · 🔎 OSINT" if osint_enriched else ""
+    media_queries = [str(q).strip() for q in (script.get("media_queries") or []) if str(q or "").strip()][:2]
+    mq_line = (
+        f"\n🖼 Авто-фото ($0.00): <code>{html.escape(', '.join(media_queries)[:120])}</code>"
+        if media_queries else ""
+    )
+    variants = script.get("variants") if isinstance(script.get("variants"), list) else []
+    active_var_badge = ""
+    variants_block = ""
+    if len(variants) >= 2:
+        try:
+            a_idx = max(0, min(len(variants) - 1, int(script.get("active_variant") or 0)))
+        except (TypeError, ValueError):
+            a_idx = 0
+        act_lbl = str((variants[a_idx] or {}).get("angle_label") or f"УГОЛ {a_idx + 1}").strip()[:22]
+        active_var_badge = f" · <b>Вариант {a_idx + 1}/{len(variants)} · {html.escape(act_lbl)}</b>"
+        hook_rows: list[str] = []
+        for vi, vv in enumerate(variants[:3]):
+            if not isinstance(vv, dict):
+                continue
+            em = _VARIANT_NUM_EMOJI[vi] if vi < len(_VARIANT_NUM_EMOJI) else f"{vi + 1}."
+            vlbl = html.escape(str(vv.get("angle_label") or f"УГОЛ {vi + 1}").strip()[:18])
+            prev_raw = str(vv.get("hook_preview") or vv.get("voiceover_ru") or "").strip()
+            prev_s = html.escape((prev_raw[:82].rstrip() + "…") if len(prev_raw) > 82 else prev_raw)
+            cur_mark = " <b>(выбран)</b>" if vi == a_idx else ""
+            hook_rows.append(f"{em} <b>{vlbl}</b>{cur_mark}: <i>{prev_s}</i>")
+        if hook_rows:
+            variants_block = "\n\n<b>3 варианта хука ($0.00 переключение):</b>\n" + "\n".join(hook_rows)
     unf_line = f"\n🔗 Источник: <i>{html.escape(unfurl_summary[:140])}</i>" if unfurl_summary else ""
     cliches = [str(c) for c in (script.get("cliche_warnings") or []) if c]
     cliche_line = (
@@ -522,12 +584,13 @@ def _format_script_card(
         )
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
-        f"🎬 <b>Видео #{job_id} · Шаг 1/3 — Сценарий</b>\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{assets_note}{arch_note}{vfit_badge}{osint_note}{unf_line}{vfit_warn}\n\n"
+        f"🎬 <b>Видео #{job_id} · Шаг 1/3 — Сценарий</b>{active_var_badge}\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{vfit_warn}\n\n"
         f"<b>Озвучка (<code>clone_clean · v2</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
         f"<b>План сцен ({len(beat_lines)}):</b>\n"
         + "\n".join(beat_lines)
+        + variants_block
         + cliche_line
         + "\n\n<i>Ответь текстом на это сообщение, чтобы поправить угол/смысл, "
           "или напиши <code>Текст: ...</code> для дословной замены.</i>"
@@ -572,7 +635,7 @@ class VideoFlowContext:
     jobs_dir: Path = field(default_factory=lambda: VIDEO_JOBS_DIR)
     debounce_s: float = MEDIA_GROUP_DEBOUNCE_S
     use_opus: bool = True
-    enable_flux: bool = True
+    enable_flux: bool = False
     enable_vlm_qc: bool = True
     overrides_path: Path | None = None
     twidgest_db: str = ""
@@ -906,7 +969,7 @@ class VideoFlowContext:
                     osint_enriched=bool(res.get("osint_enriched")),
                 ),
                 parse_mode="HTML",
-                reply_markup=_kb_script_edit(job_id),
+                reply_markup=_kb_script_edit(job_id, script=script),
             )
             await self.st.update_video_job_if_state(job_id, ("script_edit",), card_msg_id=sent.message_id)
         except Exception as exc:
@@ -949,11 +1012,17 @@ class VideoFlowContext:
         sp = script.get("stage_plan") if isinstance(script.get("stage_plan"), dict) else {}
         zone_cnt = max(4, min(5, len(sp.get("zones") or [])))
         est_flux = zone_cnt if self.enable_flux else 0
-        flux_note = f" + до {est_flux} Flux-сцен" if (self.enable_flux and est_flux > 0) else ""
+        mq_cnt = len([q for q in (script.get("media_queries") or []) if str(q or "").strip()])
+        if self.enable_flux and est_flux > 0:
+            visual_note = f" + до {est_flux} Flux-сцен"
+        elif mq_cnt > 0:
+            visual_note = " + 🖼 реальные фото ($0.00)"
+        else:
+            visual_note = " + 🖼 Voyager+Vox ($0.00)"
         await bot.send_message(
             chat_id,
             f"🎙 Видео #{job_id}: синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
-            f"{'' if live else ' [MOCK $0]'}{flux_note}, строю Art-First 2.5D-сцену и контакт-лист 12 кадров…",
+            f"{'' if live else ' [MOCK $0]'}{visual_note}, строю живую 2.5D-сцену и контакт-лист 12 кадров…",
             parse_mode="HTML",
         )
         payload = {
@@ -965,6 +1034,8 @@ class VideoFlowContext:
             "job_overrides": job.job_overrides(),
             "use_opus": self.use_opus,
             "enable_flux": self.enable_flux,
+            "fetch_real_media": True,
+            "max_real_media": 2,
             "max_flux_calls": est_flux,
             "overrides_path": str(self.overrides_path) if self.overrides_path else None,
         }
@@ -1563,9 +1634,14 @@ class VideoFlowContext:
         )
         flux_gen = int(meta.get("flux_generated") or 0)
         ev_cnt = int(meta.get("evidence_count") or 0)
+        rm_cnt = int(meta.get("real_media_count") or 0)
         plate_parts: list[str] = []
         if ev_cnt > 0:
             plate_parts.append(f"🖼 {ev_cnt}")
+        if rm_cnt > 0:
+            srcs = [str(s).upper() for s in (meta.get("real_media_sources") or []) if s]
+            src_s = f" ({'/'.join(dict.fromkeys(srcs))})" if srcs else ""
+            plate_parts.append(f"📷 архив {rm_cnt}{src_s}")
         if flux_gen > 0:
             plate_parts.append(f"🎨 Flux {flux_gen}")
         plates_s = f" · {' / '.join(plate_parts)}" if plate_parts else ""
@@ -2505,7 +2581,7 @@ class VideoFlowContext:
                 elif new_state == "scene_failed":
                     kb = _kb_scene_failed(job.id)
                 elif new_state == "script_edit":
-                    kb = _kb_script_edit(job.id)
+                    kb = _kb_script_edit(job.id, script=job.script_dict())
                 elif new_state == "done":
                     kb = _kb_done(job.id, has_en=bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file()))
                 else:
@@ -2558,6 +2634,8 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
     @router.callback_query(F.from_user.id == ctx.admin_id, F.data.startswith("vid:"))
     async def cb_video(cq: CallbackQuery) -> None:
+        if not cq.from_user or cq.from_user.id != ctx.admin_id:
+            return
         parts = (cq.data or "").split(":")
         if len(parts) < 3:
             await cq.answer("Некорректная кнопка", show_alert=True)
@@ -2624,6 +2702,51 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 await ctx.run_essay_cb(cq.message, ctx.admin_id, ch_id, job.source_text)
             return
 
+        if action == "var" and len(parts) >= 4:
+            if job.state not in ("script_edit", "preview_ready", "scene_failed"):
+                await cq.answer(f"Переключение недоступно ({job.state})", show_alert=True)
+                return
+            try:
+                var_idx = int(parts[3])
+            except ValueError:
+                await cq.answer("Неверный вариант", show_alert=True)
+                return
+            cur_script = job.script_dict()
+            if not cur_script:
+                await cq.answer("Сценарий не найден", show_alert=True)
+                return
+            try:
+                new_script = _apply_script_variant(cur_script, var_idx)
+            except (ValueError, IndexError):
+                await cq.answer("Вариант недоступен", show_alert=True)
+                return
+            saved = await ctx.st.update_video_job_if_state(
+                job_id,
+                ("script_edit", "preview_ready", "scene_failed"),
+                script_json=json.dumps(new_script, ensure_ascii=False),
+            )
+            if not saved:
+                await cq.answer("Задача занята, попробуй позже", show_alert=True)
+                return
+            if job.work_dir:
+                wd_p = Path(job.work_dir)
+                if wd_p.is_dir():
+                    try:
+                        tmp_sp = wd_p / "script.json.tmp"
+                        tmp_sp.write_text(json.dumps(new_script, ensure_ascii=False, indent=2), encoding="utf-8")
+                        os.replace(tmp_sp, wd_p / "script.json")
+                    except OSError:
+                        pass
+            v_list = new_script.get("variants") or []
+            v_lbl = str((v_list[var_idx] or {}).get("angle_label") or f"#{var_idx + 1}") if var_idx < len(v_list) else f"#{var_idx + 1}"
+            await cq.answer(f"Вариант {var_idx + 1}: {v_lbl} ($0.00)")
+            await _safe_edit_markup(
+                cq.message,
+                _format_script_card(job_id, new_script, assets_count=len(job.media_paths())),
+                kb=_kb_script_edit(job_id, script=new_script),
+            )
+            return
+
         if action == "angle":
             await cq.answer("Меняю угол…")
             if await ctx.start_script_step(
@@ -2672,7 +2795,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     chat_id,
                     _format_script_card(job_id, script, assets_count=len(job.media_paths())),
                     parse_mode="HTML",
-                    reply_markup=_kb_script_edit(job_id),
+                    reply_markup=_kb_script_edit(job_id, script=script),
                 )
                 await ctx.st.update_video_job_if_state(job_id, ("script_edit",), card_msg_id=sent.message_id)
             else:
