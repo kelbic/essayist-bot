@@ -69,7 +69,7 @@ class Draft:
 
 
 VIDEO_BUSY_STATES = ("scripting", "previewing", "revoicing", "rendering")
-VIDEO_EDITABLE_STATES = ("script_edit", "preview_ready")
+VIDEO_EDITABLE_STATES = ("script_edit", "preview_ready", "needs_source_text")
 
 
 @dataclass

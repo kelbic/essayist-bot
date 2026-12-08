@@ -299,7 +299,24 @@ def _kb_preview_ready(job_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def _format_script_card(job_id: int, script: dict[str, Any], *, assets_count: int = 0) -> str:
+def _kb_retry_step(job_id: int, step: str, *, label: str = "🔄 Повторить шаг") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=label, callback_data=f"vid:retry:{job_id}:{step}"),
+                InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
+            ]
+        ]
+    )
+
+
+def _format_script_card(
+    job_id: int,
+    script: dict[str, Any],
+    *,
+    assets_count: int = 0,
+    unfurl_summary: str = "",
+) -> str:
     vo = str(script.get("voiceover_ru") or "").strip()[:1400]
     wc = len(vo.split())
     hud = str(script.get("hud_title") or "CANVAS V2").strip()[:60]
@@ -312,10 +329,11 @@ def _format_script_card(job_id: int, script: dict[str, Any], *, assets_count: in
         sfx = html.escape(str(b.get("sfx_hint") or "whoosh")[:20])
         beat_lines.append(f"{idx}. <b>{bt}</b> ({sfx}) — {bv}")
     assets_note = f" · 🖼 фото: {assets_count}" if assets_count else ""
+    unf_line = f"\n🔗 Источник: <i>{html.escape(unfurl_summary[:140])}</i>" if unfurl_summary else ""
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
         f"🎬 <b>Видео #{job_id} · Шаг 1/3 — Сценарий</b>\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{assets_note}\n\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{assets_note}{unf_line}\n\n"
         f"<b>Озвучка (<code>clone_clean · v2</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
         f"<b>План сцен ({len(beat_lines)}):</b>\n"
@@ -364,6 +382,7 @@ class VideoFlowContext:
     debounce_s: float = MEDIA_GROUP_DEBOUNCE_S
     use_opus: bool = True
     overrides_path: Path | None = None
+    twidgest_db: str = ""
     _mg_buffers: dict[str, _MediaGroupBuffer] = field(default_factory=dict)
 
     def make_work_dir(self, job_id: int) -> Path:
@@ -431,10 +450,11 @@ class VideoFlowContext:
         chat_id: int,
         job_id: int,
         *,
-        allowed_from: tuple[str, ...] = ("choose_format", "script_edit", "preview_ready", "failed"),
+        allowed_from: tuple[str, ...] = ("choose_format", "needs_source_text", "script_edit", "preview_ready", "failed"),
         angle_hint: str = "",
         edit_instruction: str = "",
         literal_text: str = "",
+        force_unfurl: bool = False,
     ) -> bool:
         async def _notify(txt: str) -> None:
             await bot.send_message(chat_id, txt)
@@ -448,16 +468,30 @@ class VideoFlowContext:
         job = await self.st.get_video_job(job_id)
         assert job is not None
         wd = Path(job.work_dir)
-        mode_lbl = "применяю дословный текст" if literal_text else ("подбираю другой угол" if angle_hint else ("правлю сценарий" if edit_instruction else "пишу сценарий и план 5–6 сцен"))
+        has_url = bool(re.search(r"https?://", job.source_text or ""))
+        if literal_text:
+            mode_lbl = "применяю дословный текст"
+        elif angle_hint:
+            mode_lbl = "подбираю другой угол"
+        elif edit_instruction:
+            mode_lbl = "правлю сценарий"
+        elif has_url:
+            mode_lbl = "распаковываю ссылку и пишу сценарий (5–6 сцен)"
+        else:
+            mode_lbl = "пишу сценарий и план 5–6 сцен"
         await bot.send_message(chat_id, f"✍️ Видео #{job_id}: {mode_lbl}…")
 
+        media_paths = job.media_paths()
         payload = {
             "source_text": job.source_text,
             "angle_hint": angle_hint,
             "edit_instruction": edit_instruction,
             "current_script": job.script_dict(),
             "literal_text": literal_text,
-            "assets_count": len(job.media_paths()),
+            "media_paths": media_paths,
+            "assets_count": len(media_paths),
+            "twidgest_db": self.twidgest_db or None,
+            "force_unfurl": bool(force_unfurl),
             "use_opus": self.use_opus and not bool(literal_text),
         }
         try:
@@ -475,7 +509,12 @@ class VideoFlowContext:
         except Exception as exc:
             prev = "script_edit" if job.script_dict() else "choose_format"
             await self.st.update_video_job(job_id, state=prev, unit_name="", error_text=str(exc)[:350])
-            await bot.send_message(chat_id, f"⚠️ Не удалось запустить генерацию сценария #{job_id}: {exc}")
+            sent = await bot.send_message(
+                chat_id,
+                f"⚠️ Не удалось запустить генерацию сценария #{job_id}: {str(exc)[:220]}",
+                reply_markup=_kb_retry_step(job_id, "script"),
+            )
+            await self.st.update_video_job(job_id, card_msg_id=sent.message_id)
             return False
 
         _track_task(self._await_script(bot, chat_id, job_id, unit_name, res_path))
@@ -487,28 +526,72 @@ class VideoFlowContext:
             job = await self.st.get_video_job(job_id)
             if not job or job.state != "scripting":
                 return
+            if res.get("status") == "needs_source_text":
+                unf = res.get("unfurl") or {}
+                failed = unf.get("failed_urls") or []
+                reason_hint = ""
+                if failed and isinstance(failed[0], dict) and failed[0].get("reason"):
+                    reason_hint = f"\n<i>Причина: {html.escape(str(failed[0]['reason'])[:140])}</i>"
+                err = str(res.get("error") or "Не удалось вытащить текст по ссылке")[:350]
+                if await self.st.update_video_job_if_state(
+                    job_id, ("scripting",), state="needs_source_text", unit_name="", error_text=err
+                ):
+                    sent = await bot.send_message(
+                        chat_id,
+                        f"🔒 <b>Видео #{job_id}: не удалось вытащить текст по ссылке</b> "
+                        f"(пост удалён, закрыт или недоступен). Пришли текст/скриншот ответом "
+                        f"на это сообщение — и сразу соберём сценарий.{reason_hint}",
+                        parse_mode="HTML",
+                        reply_markup=_kb_retry_step(job_id, "script", label="🔄 Повторить"),
+                    )
+                    await self.st.update_video_job_if_state(
+                        job_id, ("needs_source_text",), card_msg_id=sent.message_id
+                    )
+                return
+
             if not res.get("ok") or not isinstance(res.get("script"), dict):
                 err = str(res.get("error") or "Неизвестная ошибка генерации сценария")[:350]
                 fallback_state = "script_edit" if job.script_dict() else "choose_format"
                 if await self.st.update_video_job_if_state(
                     job_id, ("scripting",), state=fallback_state, unit_name="", error_text=err
                 ):
-                    await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: сбой сценария — {err}")
+                    sent = await bot.send_message(
+                        chat_id,
+                        f"⚠️ Видео #{job_id}: сбой сценария — {err}",
+                        reply_markup=_kb_retry_step(job_id, "script"),
+                    )
+                    await self.st.update_video_job_if_state(
+                        job_id, (fallback_state,), card_msg_id=sent.message_id
+                    )
                 return
 
             script = res["script"]
-            if not await self.st.update_video_job_if_state(
-                job_id,
-                ("scripting",),
-                state="script_edit",
-                script_json=json.dumps(script, ensure_ascii=False),
-                unit_name="",
-                error_text="",
-            ):
+            merged_media = job.media_paths()
+            auto_assets = [str(p) for p in (res.get("downloaded_assets") or []) if p]
+            if not merged_media and auto_assets:
+                merged_media = auto_assets[:MAX_ASSETS_PER_JOB]
+
+            update_fields: dict[str, Any] = {
+                "state": "script_edit",
+                "script_json": json.dumps(script, ensure_ascii=False),
+                "unit_name": "",
+                "error_text": "",
+            }
+            if merged_media != job.media_paths():
+                update_fields["media_json"] = json.dumps(merged_media, ensure_ascii=False)
+
+            if not await self.st.update_video_job_if_state(job_id, ("scripting",), **update_fields):
                 return
+            unf_meta = res.get("unfurl") if isinstance(res.get("unfurl"), dict) else {}
+            unf_summary = str(unf_meta.get("summary") or "") if unf_meta.get("unfurled_count") else ""
             sent = await bot.send_message(
                 chat_id,
-                _format_script_card(job_id, script, assets_count=len(job.media_paths())),
+                _format_script_card(
+                    job_id,
+                    script,
+                    assets_count=len(merged_media),
+                    unfurl_summary=unf_summary,
+                ),
                 parse_mode="HTML",
                 reply_markup=_kb_script_edit(job_id),
             )
@@ -521,7 +604,11 @@ class VideoFlowContext:
                 job_id, ("scripting",), state=fb, unit_name="", error_text=str(exc)[:350]
             )
             try:
-                await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: внутренний сбой сценария — {str(exc)[:200]}")
+                await bot.send_message(
+                    chat_id,
+                    f"⚠️ Видео #{job_id}: внутренний сбой сценария — {str(exc)[:200]}",
+                    reply_markup=_kb_retry_step(job_id, "script"),
+                )
             except Exception:
                 pass
 
@@ -576,7 +663,11 @@ class VideoFlowContext:
                 )
         except Exception as exc:
             await self.st.update_video_job(job_id, state="script_edit", unit_name="", error_text=str(exc)[:350])
-            await bot.send_message(chat_id, f"⚠️ Не удалось запустить preview-gen #{job_id}: {exc}")
+            await bot.send_message(
+                chat_id,
+                f"⚠️ Не удалось запустить preview-gen #{job_id}: {str(exc)[:220]}",
+                reply_markup=_kb_retry_step(job_id, "preview"),
+            )
             return False
 
         _track_task(self._await_preview_pipeline(bot, chat_id, job_id, att, unit_name, res_path, stage="pgen"))
@@ -624,7 +715,11 @@ class VideoFlowContext:
                     if await self.st.update_video_job_if_state(
                         job_id, ("previewing",), state="script_edit", unit_name="", error_text=err
                     ):
-                        await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: сбой озвучки/сцены — {err}")
+                        await bot.send_message(
+                            chat_id,
+                            f"⚠️ Видео #{job_id}: сбой озвучки/сцены — {err}",
+                            reply_markup=_kb_retry_step(job_id, "preview"),
+                        )
                     return
 
                 meta = gen_res
@@ -656,7 +751,11 @@ class VideoFlowContext:
                     await self.st.update_video_job_if_state(
                         job_id, ("previewing",), state="script_edit", unit_name="", error_text=str(exc)[:350]
                     )
-                    await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: сбой запуска префлайта — {exc}")
+                    await bot.send_message(
+                        chat_id,
+                        f"⚠️ Видео #{job_id}: сбой запуска префлайта — {str(exc)[:220]}",
+                        reply_markup=_kb_retry_step(job_id, "preview"),
+                    )
                     return
                 stage = "sheet"
 
@@ -771,7 +870,11 @@ class VideoFlowContext:
                     if await self.st.update_video_job_if_state(
                         job_id, ("previewing",), state="script_edit", unit_name="", error_text=err[:350]
                     ):
-                        await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: префлайт не пройден даже после self-repair — {err[:280]}")
+                        await bot.send_message(
+                            chat_id,
+                            f"⚠️ Видео #{job_id}: префлайт не пройден даже после self-repair — {err[:280]}",
+                            reply_markup=_kb_retry_step(job_id, "preview"),
+                        )
                     return
 
                 if not await self.st.update_video_job_if_state(
@@ -790,7 +893,11 @@ class VideoFlowContext:
                 job_id, ("previewing",), state="script_edit", unit_name="", error_text=str(exc)[:350]
             )
             try:
-                await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: внутренний сбой превью — {str(exc)[:200]}")
+                await bot.send_message(
+                    chat_id,
+                    f"⚠️ Видео #{job_id}: внутренний сбой превью — {str(exc)[:200]}",
+                    reply_markup=_kb_retry_step(job_id, "preview"),
+                )
             except Exception:
                 pass
 
@@ -1204,6 +1311,15 @@ class VideoFlowContext:
         reply_to = primary.reply_to_message
         if reply_to is not None:
             replied_job = await self.st.get_video_job_by_card_msg(uid, reply_to.message_id)
+            if replied_job is not None and replied_job.state == "needs_source_text":
+                if raw_text and not has_photos and _ACK_NOISE_RE.match(raw_text):
+                    await primary.answer(
+                        f"🔒 Пришли текст поста или скриншот для задачи <b>#{replied_job.id}</b>.",
+                        parse_mode="HTML",
+                    )
+                    return
+                await self._supply_missing_source_and_retry(primary, messages, replied_job, raw_text, has_photos)
+                return
             if replied_job is not None and replied_job.state in ("script_edit", "preview_ready"):
                 if _ACK_NOISE_RE.match(raw_text):
                     await primary.answer(
@@ -1214,23 +1330,76 @@ class VideoFlowContext:
                 await self._apply_text_edit_to_job(primary, replied_job, raw_text)
                 return
 
-        # 4. Обычный текст БЕЗ reply (и без новых фото): правит активную задачу (< 30 мин),
-        #    если текст не является коротким подтверждением («ок», «да», «👍»).
-        if raw_text and not has_photos:
-            active_job = await self.st.get_latest_active_video_job(uid, max_age_minutes=ACTIVE_EDIT_WINDOW_MIN)
-            if active_job is not None:
-                if _ACK_NOISE_RE.match(raw_text):
-                    await primary.answer(
-                        f"👍 Активная задача <b>#{active_job.id}</b> ({active_job.state}) ждёт кнопку "
-                        f"или правку. Для новой темы — перешли пост или напиши <code>/v ...</code>.",
-                        parse_mode="HTML",
-                    )
-                    return
-                await self._apply_text_edit_to_job(primary, active_job, raw_text)
+        # 4. Обычное сообщение БЕЗ reply (< 30 мин): дополняет `needs_source_text` (в т.ч. фото)
+        #    или правит активную задачу `script_edit` / `preview_ready` (только текст без фото).
+        active_job = await self.st.get_latest_active_video_job(uid, max_age_minutes=ACTIVE_EDIT_WINDOW_MIN)
+        if active_job is not None and active_job.state == "needs_source_text":
+            if raw_text and not has_photos and _ACK_NOISE_RE.match(raw_text):
+                await primary.answer(
+                    f"🔒 Задача <b>#{active_job.id}</b> ждёт текст/скриншот (или нажми ✖ Отмена).",
+                    parse_mode="HTML",
+                    reply_markup=_kb_retry_step(active_job.id, "script", label="🔄 Повторить"),
+                )
                 return
+            await self._supply_missing_source_and_retry(primary, messages, active_job, raw_text, has_photos)
+            return
+        if raw_text and not has_photos and active_job is not None:
+            if _ACK_NOISE_RE.match(raw_text):
+                await primary.answer(
+                    f"👍 Активная задача <b>#{active_job.id}</b> ({active_job.state}) ждёт кнопку "
+                    f"или правку. Для новой темы — перешли пост или напиши <code>/v ...</code>.",
+                    parse_mode="HTML",
+                )
+                return
+            await self._apply_text_edit_to_job(primary, active_job, raw_text)
+            return
 
         # 5. Иначе новая задача -> выбор формата ($0.00)
         await self._create_choose_format_job(primary, messages, uid, raw_text, has_photos)
+
+    async def _supply_missing_source_and_retry(
+        self,
+        primary: Message,
+        messages: list[Message],
+        job: store.VideoJob,
+        raw_text: str,
+        has_photos: bool,
+    ) -> None:
+        wd = Path(job.work_dir) if job.work_dir else self.make_work_dir(job.id)
+        existing_media = job.media_paths()
+        if has_photos:
+            added = await self.download_photos(primary.bot, messages, wd)
+            for p in added:
+                if p not in existing_media and len(existing_media) < MAX_ASSETS_PER_JOB:
+                    existing_media.append(p)
+        new_source = job.source_text
+        if raw_text:
+            new_source = f"{raw_text}\n\n{job.source_text}".strip() if job.source_text else raw_text
+        await self.st.update_video_job(
+            job.id,
+            work_dir=str(wd),
+            source_text=new_source,
+            media_json=json.dumps(existing_media, ensure_ascii=False),
+        )
+        if has_photos and not raw_text:
+            sent = await primary.answer(
+                f"🖼 Скриншот сохранён в <code>ASSETS[]</code> для задачи <b>#{job.id}</b> "
+                f"(всего фото: {len(existing_media)}). Пришли ещё 1–2 предложения текста/сути "
+                f"ответом — и сразу соберём сценарий (сценарист не выдумывает факты с нуля).",
+                parse_mode="HTML",
+                reply_markup=_kb_retry_step(job.id, "script", label="🔄 Повторить"),
+            )
+            await self.st.update_video_job_if_state(job.id, ("needs_source_text",), card_msg_id=sent.message_id)
+            return
+        m_lit = _LITERAL_TEXT_RE.match(raw_text or "")
+        await self.start_script_step(
+            primary.bot,
+            primary.chat.id,
+            job.id,
+            allowed_from=("needs_source_text", "choose_format", "failed"),
+            literal_text=m_lit.group(1).strip() if m_lit else "",
+            force_unfurl=True,
+        )
 
     async def _create_choose_format_job(
         self,
@@ -1508,6 +1677,30 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if await ctx.start_render_step(cq.bot, chat_id, job_id):
                 await _safe_edit_markup(cq.message, kb=None)
             return
+
+        if action == "retry" and len(parts) >= 4:
+            step_name = parts[3]
+            if step_name == "script":
+                await cq.answer("Повторяю шаг сценария…")
+                if await ctx.start_script_step(
+                    cq.bot,
+                    chat_id,
+                    job_id,
+                    allowed_from=("choose_format", "needs_source_text", "script_edit", "failed"),
+                    force_unfurl=True,
+                ):
+                    await _safe_edit_markup(cq.message, kb=None)
+                return
+            if step_name == "preview":
+                await cq.answer("Повторяю шаг превью…")
+                if await ctx.start_preview_step(cq.bot, chat_id, job_id):
+                    await _safe_edit_markup(cq.message, kb=None)
+                return
+            if step_name == "render":
+                await cq.answer("Повторяю финальный рендер…")
+                if await ctx.start_render_step(cq.bot, chat_id, job_id):
+                    await _safe_edit_markup(cq.message, kb=None)
+                return
 
         await cq.answer("Неизвестное действие", show_alert=True)
 

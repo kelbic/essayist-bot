@@ -507,3 +507,145 @@ async def test_atomic_double_click_guard_and_restart_recovery(tmp_path: Path) ->
     assert (await st.get_video_job(j2)).state == "done"
     assert (await st.get_video_job(j3)).state == "done"
     assert len(bot.sent_videos) == 2
+
+
+@pytest.mark.asyncio
+async def test_needs_source_text_ux_auto_assets_and_retry_buttons(tmp_path: Path) -> None:
+    st = store.Store(str(tmp_path / "eb.db"))
+    await st.init()
+    bot = FakeBot()
+
+    auto_img = tmp_path / "auto_0.jpg"
+    auto_img.write_bytes(b"\xff\xd8\xff\xe0AUTO")
+    script_attempt = {"n": 0}
+
+    def _on_launch(kw):
+        step = kw["step"]
+        if step == "script":
+            script_attempt["n"] += 1
+            if script_attempt["n"] == 1:
+                return {
+                    "ok": False,
+                    "status": "needs_source_text",
+                    "step": "script",
+                    "error": "Не удалось вытащить текст по ссылке",
+                    "unfurl": {"failed_urls": [{"url": "https://x.com/a/status/1", "reason": "fxtwitter:HTTP 404"}]},
+                }
+            if script_attempt["n"] == 2:
+                return {"ok": False, "step": "script", "error": "temporary timeout"}
+            return {
+                "ok": True,
+                "status": "ok",
+                "step": "script",
+                "script": {"voiceover_ru": "Текст собран после ответа.", "hud_title": "X // OK", "beats": []},
+                "unfurl": {"unfurled_count": 1, "summary": "@alice (fxtwitter) · 420 симв. · 🖼 1 фото"},
+                "downloaded_assets": [str(auto_img)],
+            }
+        if step == "preview-gen":
+            return {"ok": False, "step": "preview-gen", "error": "tts blip"}
+        return {"ok": True}
+
+    runner = FakeRunner(_on_launch)
+    ctx = vf.VideoFlowContext(
+        st=st, admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=runner,
+        jobs_dir=tmp_path / "vjobs",
+        use_opus=False,
+    )
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    # 1. `/v <закрытая ссылка>` -> state='needs_source_text', 🔒 сообщение + кнопка vid:retry:1:script
+    await ctx.handle_grouped_input([make_message(bot, text="/v https://x.com/a/status/1", mid=1)])
+    await _drain_bg()
+    j1 = await st.get_video_job(1)
+    assert j1 is not None and j1.state == "needs_source_text"
+    last_msg = bot.sent_messages[-1]
+    assert "🔒" in last_msg["text"]
+    cb_datas = [b.callback_data for row in last_msg["reply_markup"].inline_keyboard for b in row]
+    assert "vid:retry:1:script" in cb_datas
+
+    # 2. Голый скриншот без текста -> сохраняет фото в ASSETS[], остаётся в needs_source_text и просит 1-2 фразы
+    await ctx.handle_grouped_input([make_message(bot, has_photo=True, mid=2, reply_mid=j1.card_msg_id)])
+    j1_img = await st.get_video_job(1)
+    assert j1_img is not None and j1_img.state == "needs_source_text" and len(j1_img.media_paths()) == 1
+
+    # 3. Обычная ошибка script (attempt 2) -> кнопка 🔄 Повторить шаг (vid:retry:1:script)
+    await ctx.handle_grouped_input([make_message(bot, text="Полный текст поста вручную.", mid=3, reply_mid=j1_img.card_msg_id)])
+    await _drain_bg()
+    err_msg = bot.sent_messages[-1]
+    assert "temporary timeout" in err_msg["text"]
+    assert any(b.callback_data == "vid:retry:1:script" for row in err_msg["reply_markup"].inline_keyboard for b in row)
+
+    # 4. Нажатие `vid:retry:1:script` -> успех (attempt 3) и подпись unfurl
+    # (для проверки auto_assets очистим media_json перед retry)
+    await st.update_video_job(1, media_json="[]")
+    fake_cq = SimpleNamespace(
+        data="vid:retry:1:script",
+        from_user=SimpleNamespace(id=ADMIN_ID),
+        bot=bot,
+        message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID)),
+        answer=AsyncMock(),
+    )
+    await cb_handler(fake_cq)
+    await _drain_bg()
+    j1_ok = await st.get_video_job(1)
+    assert j1_ok is not None and j1_ok.state == "script_edit"
+    assert j1_ok.media_paths() == [str(auto_img)]
+    assert "@alice" in bot.sent_messages[-1]["text"]
+
+    # 5. Сбой preview -> оставляет кнопку vid:retry:1:preview
+    assert await ctx.start_preview_step(bot, ADMIN_ID, 1) is True
+    await _drain_bg()
+    perr = bot.sent_messages[-1]
+    assert any(b.callback_data == "vid:retry:1:preview" for row in perr["reply_markup"].inline_keyboard for b in row)
+
+
+@pytest.mark.asyncio
+async def test_essay_branch_unfurls_url_and_preserves_quota_on_dead_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    import bot as eb_bot
+
+    fake_ch = SimpleNamespace(channel_id=10, title="AI", niche="ai", target_chat_id=-1001, user_id=ADMIN_ID)
+    monkeypatch.setattr(eb_bot, "_resolve_channel", AsyncMock(return_value=(fake_ch, True)))
+    quota_mock = AsyncMock(return_value=(True, ""))
+    monkeypatch.setattr(eb_bot, "_quota_take", quota_mock)
+    gen_mock = AsyncMock()
+    monkeypatch.setattr(eb_bot, "_generate_with_crosslink", gen_mock)
+
+    bot_fake = FakeBot()
+    msg_dead = make_message(bot_fake, text="/e https://x.com/dead/status/1")
+    dead_unf = SimpleNamespace(needs_source_text=True, items=[], enriched_text="", primary_author="", primary_url="", summary="")
+    monkeypatch.setattr(eb_bot, "_unfurl_source_sync", lambda raw, db: dead_unf)
+
+    await eb_bot._run_custom_essay_for_channel(msg_dead, ADMIN_ID, 10, "https://x.com/dead/status/1")
+    assert quota_mock.await_count == 0
+    assert gen_mock.await_count == 0
+    assert "🔒" in msg_dead._answers[-1]["text"]
+
+    # Успешная распаковка -> в _generate_with_crosslink уходит enriched_text и author
+    ok_unf = SimpleNamespace(
+        needs_source_text=False,
+        items=[SimpleNamespace(provider="fxtwitter")],
+        enriched_text="[ПОСТ В X] Полный текст твита про ИИ.",
+        primary_author="gavinlweinberg",
+        primary_url="https://x.com/gavinlweinberg/status/2130010968424157291",
+        summary="@gavinlweinberg (fxtwitter) · 2885 симв.",
+    )
+    monkeypatch.setattr(eb_bot, "_unfurl_source_sync", lambda raw, db: ok_unf)
+    monkeypatch.setattr(
+        eb_bot,
+        "_generate_with_crosslink",
+        AsyncMock(return_value=SimpleNamespace(ok=False, error="stop_after_check", infra_error=False, total_searches=0, tokens_in=0, tokens_out=0, cost_usd=0.0)),
+    )
+    monkeypatch.setattr(eb_bot.st, "record_cost", AsyncMock())
+    monkeypatch.setattr(eb_bot.st, "refund_essay", AsyncMock())
+    msg_ok = make_message(bot_fake, text="/e https://x.com/gavinlweinberg/status/2130010968424157291")
+    await eb_bot._run_custom_essay_for_channel(msg_ok, ADMIN_ID, 10, "https://x.com/gavinlweinberg/status/2130010968424157291")
+    kw = eb_bot._generate_with_crosslink.await_args.kwargs
+    assert kw["tweet_text"] == "[ПОСТ В X] Полный текст твита про ИИ."
+    assert kw["author"] == "gavinlweinberg"
+    assert quota_mock.await_count == 1
+
+

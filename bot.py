@@ -1417,6 +1417,16 @@ async def timer_loop(bot: Bot) -> None:
             log.exception("timer tick failed")
 
 
+def _unfurl_source_sync(raw_text: str, twidgest_db: str):
+    """$0.00 распаковка ссылок (`x.com` / `t.me` / `https://`) для ветки `/e` и `📝 Разбор-эссе`."""
+    import sys as _sys
+    tw_root = str(video_flow.TWIDGEST_ROOT)
+    if tw_root not in _sys.path:
+        _sys.path.insert(0, tw_root)
+    from core.source_unfurler import unfurl_source_urls  # type: ignore[import-not-found]
+    return unfurl_source_urls(raw_text, twidgest_db=twidgest_db, download_media=False)
+
+
 async def _run_custom_essay_for_channel(
     message: Message, uid: int, channel_id: int, custom: str
 ) -> None:
@@ -1428,19 +1438,46 @@ async def _run_custom_essay_for_channel(
     if not allowed:
         await message.answer(NO_ACCESS_CHANNEL)
         return
+
+    eff_text = custom
+    eff_author: str | None = None
+    eff_url: str | None = None
+    unf_note = ""
+    if re.search(r"https?://", custom or ""):
+        try:
+            unf = await asyncio.to_thread(_unfurl_source_sync, custom, TWIDGEST_DB)
+            if unf.needs_source_text:
+                await message.answer(
+                    "🔒 Не удалось вытащить текст по ссылке (пост удалён, закрыт или недоступен). "
+                    "Пришли текст поста командой <code>/e &lt;текст&gt;</code> или перешли сообщение сюда — "
+                    "квота не списана.",
+                    parse_mode="HTML",
+                )
+                return
+            if unf.items:
+                eff_text = unf.enriched_text
+                eff_author = (unf.primary_author or "").lstrip("@") or None
+                eff_url = unf.primary_url or None
+                if unf.summary:
+                    unf_note = f"\n🔗 Распаковано: {unf.summary}"
+        except Exception as exc:
+            log.warning("unfurl для разбора-эссе не удался (%s); продолжаю с исходным текстом", exc)
+
     ok_q, deny = await _quota_take(uid)
     if not ok_q:
         await message.answer(deny, reply_markup=_buy_kb())
         return
-    await message.answer(f"🔎 Генерирую разбор по своей теме (канал «{ch.title}», ниша: {ch.niche})… ~минуту.")
+    await message.answer(
+        f"🔎 Генерирую разбор по своей теме (канал «{ch.title}», ниша: {ch.niche})… ~минуту.{unf_note}"
+    )
     custom_tid = f"custom:{int(time.time())}"
     res = await _generate_with_crosslink(
         channel_id=channel_id,
         target_chat_id=ch.target_chat_id,
         tweet_id=custom_tid,
-        tweet_url=None,
-        tweet_text=custom,
-        author=None,
+        tweet_url=eff_url,
+        tweet_text=eff_text,
+        author=eff_author,
         niche=ch.niche,
         channel_title=ch.title,
     )
@@ -1456,15 +1493,15 @@ async def _run_custom_essay_for_channel(
         return
     did = await st.create_draft(
         channel_id=channel_id, owner_user_id=ch.user_id,
-        tweet_id=custom_tid, tweet_text=custom,
-        author=None, niche=ch.niche, target_chat_id=ch.target_chat_id, title=ch.title,
+        tweet_id=custom_tid, tweet_text=eff_text,
+        author=eff_author, niche=ch.niche, target_chat_id=ch.target_chat_id, title=ch.title,
         brief=res.brief, draft=res.draft, violations=res.violations,
         total_searches=res.total_searches,
-        **_draft_crosslink_kwargs(res, custom, None),
+        **_draft_crosslink_kwargs(res, eff_text, eff_author),
     )
     for chunk in _chunks(res.draft):
         await message.answer(chunk)
-    await message.answer(_card(ch.title, None, ch.niche, res), reply_markup=_kb_main(did))
+    await message.answer(_card(ch.title, eff_author, ch.niche, res), reply_markup=_kb_main(did))
 
 
 _video_ctx: video_flow.VideoFlowContext | None = None
@@ -1482,6 +1519,7 @@ def _ensure_video_router() -> video_flow.VideoFlowContext | None:
         admin_id=ADMIN,
         list_channels_cb=lambda uid: auth.visible_channels(st, TWIDGEST_DB, uid, ADMIN),
         run_essay_cb=_run_custom_essay_for_channel,
+        twidgest_db=TWIDGEST_DB,
     )
     dp.include_router(video_flow.create_video_router(_video_ctx))
     return _video_ctx
