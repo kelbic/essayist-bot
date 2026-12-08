@@ -39,6 +39,7 @@ import candidates
 import crosslinks
 import essayist as _essayist_mod
 import store
+import video_flow
 from essayist import generate_essay
 
 load_dotenv()
@@ -619,7 +620,9 @@ async def cmd_costs(message: Message, command: CommandObject) -> None:
         days = max(1, min(90, int(arg)))
     since = (_dt.now(_tz.utc) - _td(days=days)).isoformat()
     rows = await st.costs_since(since)
-    if not rows:
+    vcost = await st.video_costs_since(since)
+    v_runs = int(vcost.get("runs") or 0)
+    if not rows and v_runs == 0:
         await message.answer(f"За {days} дн. генераций не было.")
         return
 
@@ -681,6 +684,23 @@ async def cmd_costs(message: Message, command: CommandObject) -> None:
         if t_legacy > 0:
             lines.append(
                 f"<i>(включая {t_legacy} старых записей до миграции cost_usd по расчётному тарифу)</i>"
+            )
+    if v_runs > 0:
+        v_usd = float(vcost.get("cost_usd") or 0.0)
+        v_chars = int(vcost.get("chars") or 0)
+        v_ok = int(vcost.get("ok_runs") or 0)
+        grand_usd = t_usd + v_usd
+        if on_polza:
+            lines.append(
+                f"\n🎬 Видео TTS (ElevenLabs): {v_runs} запусков (ок {v_ok}), "
+                f"{v_chars} симв. → <b>{v_usd * rate:.2f} ₽</b> (${v_usd:.4f})\n"
+                f"Всего (эссе + видео): <b>{grand_usd * rate:.2f} ₽</b> (<b>${grand_usd:.4f}</b>)."
+            )
+        else:
+            lines.append(
+                f"\n🎬 Видео TTS (ElevenLabs): {v_runs} запусков (ок {v_ok}), "
+                f"{v_chars} симв. → <b>${v_usd:.4f}</b>\n"
+                f"Всего (эссе + видео): <b>${grand_usd:.4f}</b>."
             )
     await message.answer("\n".join(lines), parse_mode="HTML")
 
@@ -771,7 +791,11 @@ async def cmd_help(message: Message, command: CommandObject) -> None:
             "\n\nАдмин:\n"
             f"• /grant <user_id> [дни|forever] [заметка] — выдать доступ (по умолчанию {TRIAL_DAYS} дн.)\n"
             "• /revoke <user_id> — снять доступ\n"
-            "• /grants — список допусков со сроками")
+            "• /grants — список допусков со сроками\n"
+            "• /costs [дни] — расходы (эссе + видео TTS)\n"
+            "• /v <текст> — сразу в ветку 🎬 Видеоролик (Canvas v2)\n"
+            "• /e <текст> — сразу в ветку 📝 Разбор-эссе\n"
+            "• Любое пересланное сообщение/фото в ЛС — развилка 🎬 | 📝 ($0.00)")
     await message.answer(base)
 
 
@@ -1393,6 +1417,76 @@ async def timer_loop(bot: Bot) -> None:
             log.exception("timer tick failed")
 
 
+async def _run_custom_essay_for_channel(
+    message: Message, uid: int, channel_id: int, custom: str
+) -> None:
+    """Общий запуск разбора по своей/пересланной теме для `/essay` и ветки `📝 Разбор-эссе`."""
+    ch, allowed = await _resolve_channel(uid, channel_id)
+    if not ch or not ch.target_chat_id:
+        await message.answer("Канал не найден или без target_chat_id.")
+        return
+    if not allowed:
+        await message.answer(NO_ACCESS_CHANNEL)
+        return
+    ok_q, deny = await _quota_take(uid)
+    if not ok_q:
+        await message.answer(deny, reply_markup=_buy_kb())
+        return
+    await message.answer(f"🔎 Генерирую разбор по своей теме (канал «{ch.title}», ниша: {ch.niche})… ~минуту.")
+    custom_tid = f"custom:{int(time.time())}"
+    res = await _generate_with_crosslink(
+        channel_id=channel_id,
+        target_chat_id=ch.target_chat_id,
+        tweet_id=custom_tid,
+        tweet_url=None,
+        tweet_text=custom,
+        author=None,
+        niche=ch.niche,
+        channel_title=ch.title,
+    )
+    await st.record_cost(
+        channel_id, uid, res.ok, res.total_searches,
+        res.tokens_in, res.tokens_out, cost_usd=res.cost_usd,
+    )
+    if not res.ok:
+        await st.refund_essay(uid)
+        await message.answer(f"⚠️ Не получилось: {res.error}")
+        if res.infra_error:
+            await _alert_admin_infra(message.bot, res.error)
+        return
+    did = await st.create_draft(
+        channel_id=channel_id, owner_user_id=ch.user_id,
+        tweet_id=custom_tid, tweet_text=custom,
+        author=None, niche=ch.niche, target_chat_id=ch.target_chat_id, title=ch.title,
+        brief=res.brief, draft=res.draft, violations=res.violations,
+        total_searches=res.total_searches,
+        **_draft_crosslink_kwargs(res, custom, None),
+    )
+    for chunk in _chunks(res.draft):
+        await message.answer(chunk)
+    await message.answer(_card(ch.title, None, ch.niche, res), reply_markup=_kb_main(did))
+
+
+_video_ctx: video_flow.VideoFlowContext | None = None
+
+
+def _ensure_video_router() -> video_flow.VideoFlowContext | None:
+    """Подключает admin-only `video_flow` роутер ПОСЛЕ всех штатных хэндлеров `bot.py`."""
+    global _video_ctx
+    if _video_ctx is not None:
+        return _video_ctx
+    if ADMIN <= 0:
+        return None
+    _video_ctx = video_flow.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN,
+        list_channels_cb=lambda uid: auth.visible_channels(st, TWIDGEST_DB, uid, ADMIN),
+        run_essay_cb=_run_custom_essay_for_channel,
+    )
+    dp.include_router(video_flow.create_video_router(_video_ctx))
+    return _video_ctx
+
+
 async def main() -> None:
     if ADMIN == 0:
         raise SystemExit("ADMIN_USER_ID не задан в .env")
@@ -1401,7 +1495,12 @@ async def main() -> None:
         raise SystemExit("TELEGRAM_BOT_TOKEN не задан в .env")
     await st.init()
     await crosslinks.ensure_crosslinks_table(TWIDGEST_DB)
+    vctx = _ensure_video_router()
     bot = Bot(token)
+    if vctx is not None:
+        rec = await vctx.recover_inflight_jobs(bot)
+        if rec:
+            log.info("video_flow recovery: %s", rec)
     asyncio.create_task(timer_loop(bot))
     await bot.set_my_commands([
         BotCommand(command="start", description="Начать / зарегистрироваться у бота"),

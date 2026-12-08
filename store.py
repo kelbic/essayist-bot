@@ -68,6 +68,86 @@ class Draft:
     topic_fingerprint: str | None = None
 
 
+VIDEO_BUSY_STATES = ("scripting", "previewing", "revoicing", "rendering")
+VIDEO_EDITABLE_STATES = ("script_edit", "preview_ready")
+
+
+@dataclass
+class VideoJob:
+    id: int
+    user_id: int
+    source_msg_id: int | None
+    channel_id: int | None
+    source_text: str
+    media_json: str
+    state: str
+    script_json: str
+    work_dir: str
+    tts_path: str
+    align_path: str
+    sheet_path: str
+    mp4_path: str
+    cost_usd: float
+    unit_name: str
+    error_text: str
+    created_at: str
+    updated_at: str
+    card_msg_id: int | None = None
+    attempt: int = 0
+    result_path: str = ""
+    job_overrides_json: str = "{}"
+    preview_mp3_path: str = ""
+    scene_source: str = ""
+    tts_model: str = "eleven_multilingual_v2"
+
+    def media_paths(self) -> list[str]:
+        try:
+            v = json.loads(self.media_json or "[]")
+            return [str(x) for x in v] if isinstance(v, list) else []
+        except Exception:
+            return []
+
+    def script_dict(self) -> dict | None:
+        try:
+            v = json.loads(self.script_json or "")
+            return v if isinstance(v, dict) else None
+        except Exception:
+            return None
+
+    def job_overrides(self) -> dict[str, str]:
+        try:
+            v = json.loads(self.job_overrides_json or "{}")
+            return {str(k): str(val) for k, val in v.items()} if isinstance(v, dict) else {}
+        except Exception:
+            return {}
+
+
+_VIDEO_JOB_UPDATABLE_COLS = frozenset(
+    {
+        "channel_id",
+        "source_text",
+        "media_json",
+        "state",
+        "script_json",
+        "work_dir",
+        "tts_path",
+        "align_path",
+        "sheet_path",
+        "mp4_path",
+        "cost_usd",
+        "unit_name",
+        "error_text",
+        "card_msg_id",
+        "attempt",
+        "result_path",
+        "job_overrides_json",
+        "preview_mp3_path",
+        "scene_source",
+        "tts_model",
+    }
+)
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS pending_drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,6 +232,38 @@ CREATE INDEX IF NOT EXISTS idx_essay_config_user ON essay_config(user_id);
 CREATE INDEX IF NOT EXISTS idx_pending_owner ON pending_drafts(owner_user_id, status);
 """
 
+_VIDEO_SCHEMA = """
+CREATE TABLE IF NOT EXISTS video_jobs (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id            INTEGER NOT NULL,
+    source_msg_id      INTEGER,
+    channel_id         INTEGER,
+    source_text        TEXT NOT NULL DEFAULT '',
+    media_json         TEXT NOT NULL DEFAULT '[]',
+    state              TEXT NOT NULL DEFAULT 'choose_format',
+    script_json        TEXT NOT NULL DEFAULT '',
+    work_dir           TEXT NOT NULL DEFAULT '',
+    tts_path           TEXT NOT NULL DEFAULT '',
+    align_path         TEXT NOT NULL DEFAULT '',
+    sheet_path         TEXT NOT NULL DEFAULT '',
+    mp4_path           TEXT NOT NULL DEFAULT '',
+    cost_usd           REAL NOT NULL DEFAULT 0.0,
+    unit_name          TEXT NOT NULL DEFAULT '',
+    error_text         TEXT NOT NULL DEFAULT '',
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    card_msg_id        INTEGER,
+    attempt            INTEGER NOT NULL DEFAULT 0,
+    result_path        TEXT NOT NULL DEFAULT '',
+    job_overrides_json TEXT NOT NULL DEFAULT '{}',
+    preview_mp3_path   TEXT NOT NULL DEFAULT '',
+    scene_source       TEXT NOT NULL DEFAULT '',
+    tts_model          TEXT NOT NULL DEFAULT 'eleven_multilingual_v2'
+);
+CREATE INDEX IF NOT EXISTS idx_video_jobs_user_state ON video_jobs(user_id, state, updated_at);
+CREATE INDEX IF NOT EXISTS idx_video_jobs_card ON video_jobs(user_id, card_msg_id);
+"""
+
 
 class Store:
     """status: pending | publishing | published | rejected | regenerating"""
@@ -169,7 +281,9 @@ class Store:
             await db.executescript(_SETTINGS_SCHEMA)
             await self._migrate_pending(db)  # owner_user_id и crosslink-поля в старой pending_drafts
             await db.executescript(_TENANT_SCHEMA)
-            await self._migrate_tenant(db)   # last_error в старой essay_config
+            await self._migrate_tenant(db)   # last_error в старой essay_config + kind/chars в essay_costs
+            await db.executescript(_VIDEO_SCHEMA)
+            await self._migrate_video(db)
             await db.commit()
 
     async def _migrate_pending(self, db) -> None:
@@ -209,6 +323,27 @@ class Store:
         ccols = {r[1] for r in await cur.fetchall()}
         if "cost_usd" not in ccols:
             await db.execute("ALTER TABLE essay_costs ADD COLUMN cost_usd REAL DEFAULT 0.0")
+        if "kind" not in ccols:
+            await db.execute("ALTER TABLE essay_costs ADD COLUMN kind TEXT DEFAULT 'essay'")
+        if "chars" not in ccols:
+            await db.execute("ALTER TABLE essay_costs ADD COLUMN chars INTEGER NOT NULL DEFAULT 0")
+
+    async def _migrate_video(self, db) -> None:
+        """Идемпотентная миграция доп. колонок `video_jobs`."""
+        cur = await db.execute("PRAGMA table_info(video_jobs)")
+        vcols = {r[1] for r in await cur.fetchall()}
+        extra = (
+            ("card_msg_id", "INTEGER"),
+            ("attempt", "INTEGER NOT NULL DEFAULT 0"),
+            ("result_path", "TEXT NOT NULL DEFAULT ''"),
+            ("job_overrides_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("preview_mp3_path", "TEXT NOT NULL DEFAULT ''"),
+            ("scene_source", "TEXT NOT NULL DEFAULT ''"),
+            ("tts_model", "TEXT NOT NULL DEFAULT 'eleven_multilingual_v2'"),
+        )
+        for col, ctype in extra:
+            if col not in vcols:
+                await db.execute(f"ALTER TABLE video_jobs ADD COLUMN {col} {ctype}")
 
     async def create_draft(self, *, channel_id, tweet_id, tweet_text, author, niche,
                            target_chat_id, title, brief, draft, violations,
@@ -475,20 +610,25 @@ class Store:
     # ------------------------------------------------ себестоимость (учёт)
     async def record_cost(self, channel_id: int, user_id: int, ok: bool,
                           searches: int, tokens_in: int, tokens_out: int,
-                          cost_usd: float = 0.0) -> None:
-        """Одна строка на каждую генерацию (включая неудачные — они тоже стоят денег)."""
-        async with aiosqlite.connect(self.db_path) as db:
+                          cost_usd: float = 0.0, *, kind: str = "essay",
+                          chars: int = 0) -> None:
+        """Одна строка на каждую генерацию (включая неудачные и video_tts)."""
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
             await db.execute(
                 "INSERT INTO essay_costs(channel_id, user_id, ok, searches, "
-                "tokens_in, tokens_out, cost_usd, created_at) VALUES(?,?,?,?,?,?,?,?)",
-                (channel_id, user_id, 1 if ok else 0, searches,
-                 tokens_in, tokens_out, float(cost_usd or 0.0), _now()))
+                "tokens_in, tokens_out, cost_usd, kind, chars, created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (int(channel_id or 0), int(user_id), 1 if ok else 0,
+                 int(searches or 0), int(tokens_in or 0), int(tokens_out or 0),
+                 float(cost_usd or 0.0), str(kind or "essay"), int(chars or 0), _now()))
             await db.commit()
 
     async def costs_since(self, since_iso: str) -> list[dict]:
-        """Агрегат по каналам с момента since: генерации, успехи, поиски, токены, cost_usd.
+        """Агрегат по каналам для эссе (`kind='essay'`) с момента since.
         Для старых строк (до миграции cost_usd, где cost_usd == 0) сохраняет legacy_*."""
-        async with aiosqlite.connect(self.db_path) as db:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
             db.row_factory = aiosqlite.Row
             rows = await (await db.execute(
                 "SELECT channel_id, COUNT(*) AS runs, SUM(ok) AS ok_runs, "
@@ -502,9 +642,24 @@ class Store:
                 "SUM(CASE WHEN COALESCE(cost_usd, 0.0) <= 0 "
                 "AND (tokens_in > 0 OR tokens_out > 0 OR searches > 0) THEN 1 ELSE 0 END) AS legacy_runs "
                 "FROM essay_costs "
-                "WHERE created_at >= ? GROUP BY channel_id ORDER BY runs DESC",
+                "WHERE created_at >= ? AND COALESCE(kind, 'essay') = 'essay' "
+                "GROUP BY channel_id ORDER BY runs DESC",
                 (since_iso,))).fetchall()
         return [dict(r) for r in rows]
+
+    async def video_costs_since(self, since_iso: str) -> dict:
+        """Агрегат расходов на видео-озвучку (`kind='video_tts'`) с момента since."""
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            row = await (await db.execute(
+                "SELECT COUNT(*) AS runs, COALESCE(SUM(ok), 0) AS ok_runs, "
+                "COALESCE(SUM(chars), 0) AS chars, "
+                "COALESCE(SUM(COALESCE(cost_usd, 0.0)), 0.0) AS cost_usd "
+                "FROM essay_costs "
+                "WHERE created_at >= ? AND kind = 'video_tts'",
+                (since_iso,))).fetchone()
+        return dict(row) if row else {"runs": 0, "ok_runs": 0, "chars": 0, "cost_usd": 0.0}
 
     async def refund_essay(self, user_id: int) -> None:
         """Возврат списания (генерация не удалась). Безопасно для любых планов."""
@@ -658,3 +813,210 @@ class Store:
                 "SELECT 1 FROM skipped_topics WHERE channel_id=? AND tweet_id=? LIMIT 1",
                 (channel_id, tweet_id))).fetchone()
         return row is not None
+
+    # ------------------------------------------------ Canvas v2 video_jobs
+    @staticmethod
+    def _row_to_video_job(row: aiosqlite.Row) -> VideoJob:
+        d = dict(row)
+        return VideoJob(
+            id=int(d["id"]),
+            user_id=int(d["user_id"]),
+            source_msg_id=d.get("source_msg_id"),
+            channel_id=d.get("channel_id"),
+            source_text=str(d.get("source_text") or ""),
+            media_json=str(d.get("media_json") or "[]"),
+            state=str(d.get("state") or "choose_format"),
+            script_json=str(d.get("script_json") or ""),
+            work_dir=str(d.get("work_dir") or ""),
+            tts_path=str(d.get("tts_path") or ""),
+            align_path=str(d.get("align_path") or ""),
+            sheet_path=str(d.get("sheet_path") or ""),
+            mp4_path=str(d.get("mp4_path") or ""),
+            cost_usd=float(d.get("cost_usd") or 0.0),
+            unit_name=str(d.get("unit_name") or ""),
+            error_text=str(d.get("error_text") or ""),
+            created_at=str(d.get("created_at") or ""),
+            updated_at=str(d.get("updated_at") or ""),
+            card_msg_id=d.get("card_msg_id"),
+            attempt=int(d.get("attempt") or 0),
+            result_path=str(d.get("result_path") or ""),
+            job_overrides_json=str(d.get("job_overrides_json") or "{}"),
+            preview_mp3_path=str(d.get("preview_mp3_path") or ""),
+            scene_source=str(d.get("scene_source") or ""),
+            tts_model=str(d.get("tts_model") or "eleven_multilingual_v2"),
+        )
+
+    async def create_video_job(
+        self,
+        *,
+        user_id: int,
+        source_text: str,
+        source_msg_id: int | None = None,
+        channel_id: int | None = None,
+        media_paths: list[str] | None = None,
+        state: str = "choose_format",
+        work_dir: str = "",
+        tts_model: str = "eleven_multilingual_v2",
+    ) -> int:
+        now = _now()
+        media_json = json.dumps(list(media_paths or []), ensure_ascii=False)
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            cur = await db.execute(
+                "INSERT INTO video_jobs("
+                "user_id, source_msg_id, channel_id, source_text, media_json, "
+                "state, work_dir, tts_model, created_at, updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (int(user_id), source_msg_id, channel_id, source_text or "",
+                 media_json, state, work_dir, tts_model, now, now),
+            )
+            await db.commit()
+            return int(cur.lastrowid)
+
+    async def get_video_job(self, job_id: int) -> VideoJob | None:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            row = await (await db.execute(
+                "SELECT * FROM video_jobs WHERE id=?", (int(job_id),)
+            )).fetchone()
+        return self._row_to_video_job(row) if row else None
+
+    async def get_video_job_by_card_msg(self, user_id: int, card_msg_id: int) -> VideoJob | None:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            row = await (await db.execute(
+                "SELECT * FROM video_jobs WHERE user_id=? AND card_msg_id=? "
+                "ORDER BY id DESC LIMIT 1",
+                (int(user_id), int(card_msg_id)),
+            )).fetchone()
+        return self._row_to_video_job(row) if row else None
+
+    async def get_latest_active_video_job(
+        self, user_id: int, *, max_age_minutes: int = 30
+    ) -> VideoJob | None:
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=max_age_minutes)).isoformat()
+        placeholders = ",".join("?" for _ in VIDEO_EDITABLE_STATES)
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            row = await (await db.execute(
+                f"SELECT * FROM video_jobs "
+                f"WHERE user_id=? AND state IN ({placeholders}) AND updated_at >= ? "
+                f"ORDER BY updated_at DESC, id DESC LIMIT 1",
+                (int(user_id), *VIDEO_EDITABLE_STATES, cutoff),
+            )).fetchone()
+        return self._row_to_video_job(row) if row else None
+
+    async def list_busy_video_jobs(self) -> list[VideoJob]:
+        placeholders = ",".join("?" for _ in VIDEO_BUSY_STATES)
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                f"SELECT * FROM video_jobs WHERE state IN ({placeholders}) ORDER BY id ASC",
+                VIDEO_BUSY_STATES,
+            )).fetchall()
+        return [self._row_to_video_job(r) for r in rows]
+
+    async def claim_video_job_transition(
+        self,
+        job_id: int,
+        allowed_from: tuple[str, ...] | list[str],
+        new_state: str,
+        *,
+        check_global_busy: bool = True,
+        unit_name: str = "",
+        result_path: str = "",
+        bump_attempt: bool = True,
+    ) -> tuple[bool, int, str]:
+        """Атомарный переход `state` под `BEGIN IMMEDIATE` (защита от двойного клика и OOM-гонок).
+
+        Возвращает `(claimed, new_attempt, reason)` где `reason` in `('ok', 'not_found',
+        'bad_state:<cur>', 'busy:<other_id>')`.
+        """
+        async with aiosqlite.connect(self.db_path, timeout=8.0, isolation_level=None) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur_row = await (await db.execute(
+                    "SELECT state, attempt FROM video_jobs WHERE id=?", (int(job_id),)
+                )).fetchone()
+                if not cur_row:
+                    await db.execute("ROLLBACK")
+                    return False, 0, "not_found"
+                cur_state, cur_att = str(cur_row[0]), int(cur_row[1] or 0)
+                if cur_state not in allowed_from:
+                    await db.execute("ROLLBACK")
+                    return False, cur_att, f"bad_state:{cur_state}"
+                if check_global_busy:
+                    ph = ",".join("?" for _ in VIDEO_BUSY_STATES)
+                    busy_row = await (await db.execute(
+                        f"SELECT id FROM video_jobs WHERE state IN ({ph}) AND id != ? LIMIT 1",
+                        (*VIDEO_BUSY_STATES, int(job_id)),
+                    )).fetchone()
+                    if busy_row:
+                        await db.execute("ROLLBACK")
+                        return False, cur_att, f"busy:{busy_row[0]}"
+                next_att = cur_att + 1 if bump_attempt else cur_att
+                await db.execute(
+                    "UPDATE video_jobs SET state=?, attempt=?, unit_name=?, result_path=?, "
+                    "error_text='', updated_at=? WHERE id=? AND state=?",
+                    (new_state, next_att, unit_name, result_path, _now(), int(job_id), cur_state),
+                )
+                await db.execute("COMMIT")
+                return True, next_att, "ok"
+            except Exception:
+                await db.execute("ROLLBACK")
+                raise
+
+    async def update_video_job(self, job_id: int, **fields) -> None:
+        if not fields:
+            return
+        bad = set(fields.keys()) - _VIDEO_JOB_UPDATABLE_COLS
+        if bad:
+            raise ValueError(f"Non-updatable video_jobs columns: {sorted(bad)}")
+        cols = list(fields.keys())
+        sets = ", ".join(f"{c}=?" for c in cols) + ", updated_at=?"
+        vals = [fields[c] for c in cols] + [_now(), int(job_id)]
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute(f"UPDATE video_jobs SET {sets} WHERE id=?", vals)
+            await db.commit()
+
+    async def update_video_job_if_state(
+        self,
+        job_id: int,
+        allowed_states: tuple[str, ...] | list[str],
+        **fields,
+    ) -> bool:
+        """CAS-обновление: применяет поля только если `state IN allowed_states` (защита от cancel-гонки)."""
+        if not fields or not allowed_states:
+            return False
+        bad = set(fields.keys()) - _VIDEO_JOB_UPDATABLE_COLS
+        if bad:
+            raise ValueError(f"Non-updatable video_jobs columns: {sorted(bad)}")
+        cols = list(fields.keys())
+        sets = ", ".join(f"{c}=?" for c in cols) + ", updated_at=?"
+        ph = ",".join("?" for _ in allowed_states)
+        vals = [fields[c] for c in cols] + [_now(), int(job_id), *allowed_states]
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            cur = await db.execute(
+                f"UPDATE video_jobs SET {sets} WHERE id=? AND state IN ({ph})",
+                vals,
+            )
+            await db.commit()
+            return cur.rowcount > 0
+
+    async def add_video_job_cost(self, job_id: int, delta_usd: float) -> None:
+        if not delta_usd:
+            return
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute(
+                "UPDATE video_jobs SET cost_usd = COALESCE(cost_usd, 0.0) + ?, updated_at=? WHERE id=?",
+                (float(delta_usd), _now(), int(job_id)),
+            )
+            await db.commit()

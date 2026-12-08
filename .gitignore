@@ -41,8 +41,11 @@ backups/
 phase0_essayist.py
 
 # SQLite database and WAL files (runtime artifacts)
+*.db-shm
+*.db-wal
 twidgest.db
 twidgest.db-shm
 twidgest.db-wal
 publish_log.jsonl
 *.jsonl
+video_jobs/
