@@ -1115,7 +1115,7 @@ class VideoFlowContext:
                 verdict = str(vlm_obj.get("verdict") or "SKIPPED").upper()
                 if verdict == "PASS":
                     meta["vlm_status"] = (
-                        f"PASS ({vlm_obj.get('passed_count', 4)}/{vlm_obj.get('total_checks', 4)}, "
+                        f"PASS ({vlm_obj.get('passed_count', 5)}/{vlm_obj.get('total_checks', 5)}, "
                         f"{float(vlm_obj.get('elapsed_s') or 0):.0f}с)"
                     )
                 elif verdict == "FAIL":
@@ -1258,7 +1258,7 @@ class VideoFlowContext:
                         verdict = str(vlm_obj.get("verdict") or "").upper()
                         if verdict == "PASS":
                             meta["vlm_status"] = (
-                                f"PASS ({vlm_obj.get('passed_count', 4)}/{vlm_obj.get('total_checks', 4)}, "
+                                f"PASS ({vlm_obj.get('passed_count', 5)}/{vlm_obj.get('total_checks', 5)}, "
                                 f"{float(vlm_obj.get('elapsed_s') or 0):.0f}с)"
                             )
                         elif verdict == "SKIPPED":
