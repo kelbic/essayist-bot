@@ -852,4 +852,175 @@ async def test_scene_failed_rebuild_reroll_and_short_osint(tmp_path: Path) -> No
     assert "ru_stress_overrides.yaml" not in last_audio["caption"]
 
 
+@pytest.mark.asyncio
+async def test_vlm_systemd_isolation_flux_costs_and_vlm_repair_flow(tmp_path: Path) -> None:
+    # 1. Изоляция systemd-run для vlm-critique (БЕЗ EnvironmentFile, WITH InaccessiblePaths + PrivateTmp)
+    cmd_vlm = vf.build_systemd_run_cmd(
+        unit_name="essvid-9-vlm-1",
+        step="vlm-critique",
+        work_dir=tmp_path,
+        request_path=tmp_path / "req.json",
+        result_path=tmp_path / "res.json",
+        private_network=False,
+    )
+    joined_vlm = " ".join(cmd_vlm)
+    assert "EnvironmentFile=" not in joined_vlm
+    assert "PrivateTmp=yes" in joined_vlm
+    assert "NoNewPrivileges=yes" in joined_vlm
+    assert "ProtectSystem=full" in joined_vlm
+    assert "/etc/essayist-video.env" in joined_vlm and "InaccessiblePaths=" in joined_vlm
+
+    # --live-flux заблокирован под PYTEST_CURRENT_TEST
+    cmd_pg = vf.build_systemd_run_cmd(
+        unit_name="essvid-9-pgen-1",
+        step="preview-gen",
+        work_dir=tmp_path,
+        request_path=tmp_path / "req.json",
+        result_path=tmp_path / "res.json",
+        private_network=False,
+        live_tts=True,
+        live_flux=True,
+    )
+    assert "--live-tts" not in cmd_pg
+    assert "--live-flux" not in cmd_pg
+
+    # 2. Полный прогон: video_flux cost + VLM FAIL -> 1 repair-scene (backup_pre_vlm=True) -> REPAIRED
+    db_path = str(tmp_path / "essayist.db")
+    st = store.Store(db_path)
+    await st.init()
+    bot = FakeBot()
+    steps_called: list[dict] = []
+
+    class VlmRunner:
+        def __init__(self, *, fail_vlm_repair: bool = False) -> None:
+            self.fail_vlm_repair = fail_vlm_repair
+            self._res: dict[str, dict] = {}
+
+        async def launch(self, **kw) -> None:
+            step = kw["step"]
+            unit = kw["unit_name"]
+            wd: Path = kw["work_dir"]
+            payload = kw["request_payload"]
+            steps_called.append({"step": step, "unit": unit, "payload": payload})
+            wd.mkdir(parents=True, exist_ok=True)
+            if step == "preview-gen":
+                (wd / "voice_clean_48k.wav").write_bytes(b"RIFF")
+                mp3 = wd / "preview_audio.mp3"
+                mp3.write_bytes(b"ID3")
+                res = {
+                    "ok": True,
+                    "step": "preview-gen",
+                    "cost_usd": 0.04,
+                    "tts_chars": 360,
+                    "flux_cost_usd": 0.03,
+                    "flux_calls": 1,
+                    "flux_ok": 1,
+                    "flux_generated": 1,
+                    "evidence_count": 1,
+                    "duration_s": 22.0,
+                    "preview_mp3": str(mp3),
+                    "scene_source": "opus",
+                }
+            elif step == "preflight-sheet":
+                sh = wd / "contact_sheet_12.jpg"
+                sh.write_bytes(b"\xff\xd8\xff")
+                res = {
+                    "ok": True,
+                    "step": "preflight-sheet",
+                    "sheet_path": str(sh),
+                    "preflight": {
+                        "ok": True, "errors": [], "max_subs": 1,
+                        "beat_mad": [{"mad": 3.5}],
+                        "camera_telemetry": {"min_zoom": 0.68, "max_zoom": 1.42},
+                    },
+                }
+            elif step == "vlm-critique":
+                res = {
+                    "ok": True,
+                    "step": "vlm-critique",
+                    "vlm": {
+                        "ok": True, "verdict": "FAIL", "passed_count": 3, "total_checks": 4,
+                        "elapsed_s": 8.4, "issues": ["t=1.20s: counter overlap"],
+                    },
+                }
+            elif step == "repair-scene":
+                if payload.get("revert_pre_vlm"):
+                    res = {"ok": True, "reverted": True}
+                elif self.fail_vlm_repair:
+                    (wd / "world.pre_vlm_repair.js").write_text("// backup", encoding="utf-8")
+                    res = {"ok": False, "status": "scene_failed", "error": "bad repair"}
+                else:
+                    res = {"ok": True, "scene_source": "opus_vlm_repaired"}
+            else:
+                res = {"ok": True}
+            self._res[unit] = res
+            kw["result_path"].write_text(json.dumps(res), encoding="utf-8")
+
+        async def wait_result(self, unit_name: str, result_path: Path, *, max_wait_s: float = 640.0) -> dict:
+            return self._res[unit_name]
+
+        async def is_active(self, unit_name: str) -> bool:
+            return False
+
+        async def stop(self, unit_name: str) -> None:
+            pass
+
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=VlmRunner(fail_vlm_repair=False),  # type: ignore[arg-type]
+        jobs_dir=tmp_path / "jobs",
+        use_opus=True,
+        enable_vlm_qc=True,
+    )
+    jid = await st.create_video_job(
+        user_id=ADMIN_ID,
+        source_text="Perseus wave",
+        state="script_edit",
+    )
+    await st.update_video_job(jid, script_json=json.dumps({"voiceover_ru": "Тест", "hud_title": "PERSEUS", "beats": []}))
+    assert await ctx.start_preview_step(bot, ADMIN_ID, jid) is True
+    await _drain_bg()
+
+    j_done = await st.get_video_job(jid)
+    assert j_done is not None and j_done.state == "preview_ready"
+    assert j_done.scene_source == "opus_vlm_repaired"
+    assert abs(j_done.cost_usd - 0.07) < 1e-6
+    vc = await st.video_costs_since("2020-01-01T00:00:00+00:00")
+    assert vc["runs"] == 1 and abs(vc["cost_usd"] - 0.04) < 1e-6
+    assert vc["flux_runs"] == 1 and vc["flux_ok_runs"] == 1 and abs(vc["flux_usd"] - 0.03) < 1e-6
+    assert abs(vc["total_cost_usd"] - 0.07) < 1e-6
+    assert await st.costs_since("2020-01-01T00:00:00+00:00") == []
+
+    # Ровно 1 repair-scene с backup_pre_vlm=True (никаких бесконечных циклов!)
+    rep_calls = [s for s in steps_called if s["step"] == "repair-scene"]
+    assert len(rep_calls) == 1 and rep_calls[0]["payload"].get("backup_pre_vlm") is True
+    cap = bot.sent_photos[-1]["caption"]
+    assert "VLM QC" in cap and "REPAIRED" in cap and "Flux 1" in cap and "0.68–1.42×" in cap
+
+    # 3. При сбое VLM-репейра — безопасный откат к рабочей сцене до репейра (не scene_failed!)
+    steps_called.clear()
+    ctx2 = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=VlmRunner(fail_vlm_repair=True),  # type: ignore[arg-type]
+        jobs_dir=tmp_path / "jobs2",
+        use_opus=True,
+        enable_vlm_qc=True,
+    )
+    jid2 = await st.create_video_job(user_id=ADMIN_ID, source_text="Perseus 2", state="script_edit")
+    await st.update_video_job(jid2, script_json=json.dumps({"voiceover_ru": "Тест", "hud_title": "P2", "beats": []}))
+    assert await ctx2.start_preview_step(bot, ADMIN_ID, jid2) is True
+    await _drain_bg()
+    j2 = await st.get_video_job(jid2)
+    assert j2 is not None and j2.state == "preview_ready"
+    assert any(s["step"] == "repair-scene" and s["payload"].get("revert_pre_vlm") for s in steps_called)
+    assert "откат" in bot.sent_photos[-1]["caption"]
+
+
+
 

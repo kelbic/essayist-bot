@@ -648,7 +648,7 @@ class Store:
         return [dict(r) for r in rows]
 
     async def video_costs_since(self, since_iso: str) -> dict:
-        """Агрегат расходов на видео (`video_tts` + `video_search`) с момента since."""
+        """Агрегат расходов на видео (`video_tts` + `video_flux` + `video_search`) с момента since."""
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")
             db.row_factory = aiosqlite.Row
@@ -658,16 +658,21 @@ class Store:
                 "COALESCE(SUM(CASE WHEN kind = 'video_tts' THEN ok ELSE 0 END), 0) AS ok_runs, "
                 "COALESCE(SUM(CASE WHEN kind = 'video_tts' THEN chars ELSE 0 END), 0) AS chars, "
                 "COALESCE(SUM(CASE WHEN kind = 'video_tts' THEN COALESCE(cost_usd, 0.0) ELSE 0.0 END), 0.0) AS cost_usd, "
+                "COALESCE(SUM(CASE WHEN kind = 'video_flux' THEN 1 ELSE 0 END), 0) AS flux_runs, "
+                "COALESCE(SUM(CASE WHEN kind = 'video_flux' THEN ok ELSE 0 END), 0) AS flux_ok_runs, "
+                "COALESCE(SUM(CASE WHEN kind = 'video_flux' THEN COALESCE(cost_usd, 0.0) ELSE 0.0 END), 0.0) AS flux_usd, "
                 "COALESCE(SUM(CASE WHEN kind = 'video_search' THEN 1 ELSE 0 END), 0) AS search_runs, "
                 "COALESCE(SUM(CASE WHEN kind = 'video_search' THEN ok ELSE 0 END), 0) AS search_ok_runs, "
                 "COALESCE(SUM(CASE WHEN kind = 'video_search' THEN COALESCE(cost_usd, 0.0) ELSE 0.0 END), 0.0) AS search_usd, "
                 "COALESCE(SUM(COALESCE(cost_usd, 0.0)), 0.0) AS total_cost_usd "
                 "FROM essay_costs "
-                "WHERE created_at >= ? AND kind IN ('video_tts', 'video_search')",
+                "WHERE created_at >= ? AND kind IN ('video_tts', 'video_flux', 'video_search')",
                 (since_iso,))).fetchone()
         return dict(row) if row else {
             "runs": 0, "ok_runs": 0, "chars": 0, "cost_usd": 0.0,
-            "search_runs": 0, "search_ok_runs": 0, "search_usd": 0.0, "total_cost_usd": 0.0,
+            "flux_runs": 0, "flux_ok_runs": 0, "flux_usd": 0.0,
+            "search_runs": 0, "search_ok_runs": 0, "search_usd": 0.0,
+            "total_cost_usd": 0.0,
         }
 
     async def refund_essay(self, user_id: int) -> None:

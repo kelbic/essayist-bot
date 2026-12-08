@@ -623,8 +623,9 @@ async def cmd_costs(message: Message, command: CommandObject) -> None:
     rows = await st.costs_since(since)
     vcost = await st.video_costs_since(since)
     v_runs = int(vcost.get("runs") or 0)
+    vf_runs = int(vcost.get("flux_runs") or 0)
     vs_runs = int(vcost.get("search_runs") or 0)
-    if not rows and v_runs == 0 and vs_runs == 0:
+    if not rows and v_runs == 0 and vf_runs == 0 and vs_runs == 0:
         await message.answer(f"За {days} дн. генераций не было.")
         return
 
@@ -687,13 +688,15 @@ async def cmd_costs(message: Message, command: CommandObject) -> None:
             lines.append(
                 f"<i>(включая {t_legacy} старых записей до миграции cost_usd по расчётному тарифу)</i>"
             )
-    if v_runs > 0 or vs_runs > 0:
+    if v_runs > 0 or vf_runs > 0 or vs_runs > 0:
         v_usd = float(vcost.get("cost_usd") or 0.0)
         v_chars = int(vcost.get("chars") or 0)
         v_ok = int(vcost.get("ok_runs") or 0)
+        vf_usd = float(vcost.get("flux_usd") or 0.0)
+        vf_ok = int(vcost.get("flux_ok_runs") or 0)
         vs_usd = float(vcost.get("search_usd") or 0.0)
         vs_ok = int(vcost.get("search_ok_runs") or 0)
-        v_tot_usd = float(vcost.get("total_cost_usd") if vcost.get("total_cost_usd") is not None else (v_usd + vs_usd))
+        v_tot_usd = float(vcost.get("total_cost_usd") if vcost.get("total_cost_usd") is not None else (v_usd + vf_usd + vs_usd))
         grand_usd = t_usd + v_tot_usd
         v_parts: list[str] = []
         if v_runs > 0:
@@ -706,6 +709,16 @@ async def cmd_costs(message: Message, command: CommandObject) -> None:
                 v_parts.append(
                     f"🎬 Видео TTS (ElevenLabs): {v_runs} запусков (ок {v_ok}), "
                     f"{v_chars} симв. → <b>${v_usd:.4f}</b>"
+                )
+        if vf_runs > 0:
+            if on_polza:
+                v_parts.append(
+                    f"🎨 Видео Flux (fal.ai): {vf_runs} пластин (ок {vf_ok}) → "
+                    f"<b>{vf_usd * rate:.2f} ₽</b> (${vf_usd:.4f})"
+                )
+            else:
+                v_parts.append(
+                    f"🎨 Видео Flux (fal.ai): {vf_runs} пластин (ок {vf_ok}) → <b>${vf_usd:.4f}</b>"
                 )
         if vs_runs > 0:
             if on_polza:
