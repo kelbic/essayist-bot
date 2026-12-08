@@ -315,8 +315,9 @@ def _kb_script_edit(job_id: int) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="🎙 Озвучка + 12 кадров (~$0.04)", callback_data=f"vid:prev:{job_id}")],
             [
                 InlineKeyboardButton(text="🔄 Другой угол", callback_data=f"vid:angle:{job_id}"),
-                InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
+                InlineKeyboardButton(text="📝 Конвертировать в эссе", callback_data=f"vid:essay:{job_id}"),
             ],
+            [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
         ]
     )
 
@@ -387,10 +388,20 @@ def _format_script_card(
         f"\n⚠️ <i>Замечены штампы ({html.escape(', '.join(cliches[:2])[:100])}) — можно нажать «🔄 Другой угол» или поправить ответом.</i>"
         if cliches else ""
     )
+    vfit = str(script.get("visual_fit") or "medium").strip().lower()
+    vfit_note = str(script.get("visual_fit_note") or "").strip()[:120]
+    vfit_badge = {"high": " · 🟢 fit:high", "medium": " · 🟡 fit:med", "low": " · 🔴 fit:low"}.get(vfit, "")
+    vfit_warn = ""
+    if vfit == "low":
+        reason_part = f" ({html.escape(vfit_note)})" if vfit_note else ""
+        vfit_warn = (
+            "\n\n⚠️ <b>Тема-мнение без визуального действия</b> (риск скучных текстовых слайдов)"
+            f"{reason_part} — лучше увести в <b>📝 Эссе</b> либо развернуть через физический масштаб/механизм."
+        )
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
         f"🎬 <b>Видео #{job_id} · Шаг 1/3 — Сценарий</b>\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{assets_note}{arch_note}{osint_note}{unf_line}\n\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{assets_note}{arch_note}{vfit_badge}{osint_note}{unf_line}{vfit_warn}\n\n"
         f"<b>Озвучка (<code>clone_clean · v2</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
         f"<b>План сцен ({len(beat_lines)}):</b>\n"
@@ -2179,7 +2190,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         if action == "essay":
             ok, _, reason = await ctx.st.claim_video_job_transition(
-                job_id, ("choose_format",), "choose_essay_channel",
+                job_id, ("choose_format", "script_edit"), "choose_essay_channel",
                 check_global_busy=False, bump_attempt=False,
             )
             if not ok:

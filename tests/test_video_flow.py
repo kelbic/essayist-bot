@@ -1022,5 +1022,78 @@ async def test_vlm_systemd_isolation_flux_costs_and_vlm_repair_flow(tmp_path: Pa
     assert "откат" in bot.sent_photos[-1]["caption"]
 
 
+@pytest.mark.asyncio
+async def test_visual_fit_low_warning_and_convert_to_essay_from_script_edit(tmp_path: Path) -> None:
+    st = store.Store(tmp_path / "essayist_vf.db")
+    await st.init()
+    orig_news = "Джек Кларк опубликовал прогноз о возможном темпе развития ИИ к 2028 году."
+    jid = await st.create_video_job(user_id=ADMIN_ID, source_text=orig_news, state="script_edit")
+    sc_low = {
+        "voiceover_ru": "Короткий видеосценарий про прогноз.",
+        "hud_title": "FORECAST // 2028",
+        "visual_fit": "low",
+        "visual_fit_note": "Голое мнение без физического объекта",
+        "beats": [{"index": 1, "title": "ТЕЗИС", "visual": "сигнал", "sfx_hint": "whoosh"}],
+    }
+    card_low = vf._format_script_card(jid, sc_low, assets_count=0)
+    assert "Тема-мнение без визуального действия" in card_low
+    assert "Голое мнение без физического объекта" in card_low
+    assert "fit:low" in card_low
+
+    card_hi = vf._format_script_card(jid, {**sc_low, "visual_fit": "high"}, assets_count=1)
+    assert "Тема-мнение" not in card_hi and "fit:high" in card_hi
+
+    kb = vf._kb_script_edit(jid)
+    btns = [b for row in kb.inline_keyboard for b in row]
+    essay_btns = [b for b in btns if b.callback_data == f"vid:essay:{jid}"]
+    assert len(essay_btns) == 1
+    assert "Конвертировать в эссе" in essay_btns[0].text
+    assert len(essay_btns[0].callback_data.encode("utf-8")) <= 64
+
+    # CAS-переход script_edit -> choose_essay_channel -> routed_essay передаёт ИСХОДНУЮ новость (не voiceover_ru!)
+    essays_started: list[tuple[int, int, str]] = []
+
+    async def _run_essay(_msg, uid: int, ch_id: int, src_text: str) -> None:
+        essays_started.append((uid, ch_id, src_text))
+
+    class _Chan:
+        channel_id = 77
+        title = "AI/Космос"
+        niche = "ai"
+
+    async def _list_ch(_uid: int):
+        return [_Chan()]
+
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=_list_ch,
+        run_essay_cb=_run_essay,
+        jobs_dir=tmp_path / "jobs",
+        use_opus=False,
+    )
+    ok, _, _ = await st.claim_video_job_transition(
+        jid, ("choose_format", "script_edit"), "choose_essay_channel",
+        check_global_busy=False, bump_attempt=False,
+    )
+    assert ok is True
+    # Повторный клик (double-click) отклоняется CAS!
+    ok_dup, _, _ = await st.claim_video_job_transition(
+        jid, ("choose_format", "script_edit"), "choose_essay_channel",
+        check_global_busy=False, bump_attempt=False,
+    )
+    assert ok_dup is False
+
+    class _DummyMsg:
+        async def answer(self, *_a, **_kw):
+            return None
+
+    await ctx.start_essay_branch(_DummyMsg(), ADMIN_ID, jid)  # type: ignore[arg-type]
+    j_after = await st.get_video_job(jid)
+    assert j_after is not None and j_after.state == "routed_essay"
+    assert essays_started == [(ADMIN_ID, 77, orig_news)]
+
+
+
 
 
