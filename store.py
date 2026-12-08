@@ -68,7 +68,7 @@ class Draft:
     topic_fingerprint: str | None = None
 
 
-VIDEO_BUSY_STATES = ("scripting", "previewing", "revoicing", "rendering")
+VIDEO_BUSY_STATES = ("scripting", "previewing", "revoicing", "rendering", "dubbing_en")
 VIDEO_EDITABLE_STATES = ("script_edit", "preview_ready", "needs_source_text")
 
 

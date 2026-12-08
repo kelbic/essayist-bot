@@ -1097,3 +1097,122 @@ async def test_visual_fit_low_warning_and_convert_to_essay_from_script_edit(tmp_
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_dub_en_button_cas_cache_and_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    st = store.Store(str(tmp_path / "e.db"))
+    await st.init()
+    wd = tmp_path / "jobs" / "job_1"
+    wd.mkdir(parents=True, exist_ok=True)
+    ru_mp4 = wd / "final_story_ru.mp4"
+    ru_mp4.write_bytes(b"RU_MP4" * 2500)
+
+    jid = await st.create_video_job(
+        user_id=ADMIN_ID,
+        source_text="Binance moved $15B BTC into 8 SegWit addresses.",
+        media_paths=[],
+    )
+    await st.update_video_job(jid, state="done", work_dir=str(wd), mp4_path=str(ru_mp4))
+
+    # 1. Кнопка 🇬🇧 EN-дубль на карточке state='done'
+    kb = vf._kb_done(jid, has_en=False)
+    btn = kb.inline_keyboard[0][0]
+    assert btn.callback_data == f"vid:duben:{jid}"
+    assert "EN-дубль" in btn.text
+
+    # 2. Предохранитель --live-tts под PYTEST_CURRENT_TEST (и разрешение dub-en вне pytest)
+    cmd_test = vf.build_systemd_run_cmd(
+        unit_name="u1", step="dub-en", work_dir=wd,
+        request_path=wd / "r.json", result_path=wd / "o.json",
+        private_network=False, live_tts=True,
+    )
+    assert "--live-tts" not in cmd_test
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    cmd_live = vf.build_systemd_run_cmd(
+        unit_name="u2", step="dub-en", work_dir=wd,
+        request_path=wd / "r.json", result_path=wd / "o.json",
+        private_network=False, live_tts=True,
+    )
+    assert "--live-tts" in cmd_live
+
+    # 3. Полный прогон start_dub_en_step с мок-раннером: dub-en (net) -> preflight-sheet (offline en/) -> render (offline en/)
+    launched: list[dict] = []
+
+    class _MockRunner:
+        async def launch(self, **kw):
+            launched.append(kw)
+            res_p = Path(kw["result_path"])
+            res_p.parent.mkdir(parents=True, exist_ok=True)
+            step = kw["step"]
+            if step == "dub-en":
+                (wd / "en").mkdir(parents=True, exist_ok=True)
+                res_p.write_text(json.dumps({
+                    "ok": True, "step": "dub-en", "cost_usd": 0.0412, "tts_chars": 340,
+                    "tts_cached": False, "flux_cost_usd": 0.0, "duration_s": 22.4,
+                    "x_caption_en": "$15B BTC moved to 8 SegWit addresses.",
+                }), encoding="utf-8")
+            elif step == "preflight-sheet":
+                res_p.write_text(json.dumps({"ok": True, "preflight": {"errors": []}}), encoding="utf-8")
+            elif step == "render":
+                out_p = Path(kw["request_payload"]["out_mp4"])
+                out_p.write_bytes(b"EN_MP4_DATA" * 2000)
+                res_p.write_text(json.dumps({
+                    "ok": True, "mp4_path": str(out_p),
+                    "render": {"duration_s": 22.4, "fps": 30, "loudness": {"integrated_lufs": -14.1, "true_peak_dbfs": -1.5}},
+                }), encoding="utf-8")
+
+        async def wait_result(self, _unit: str, res_path: Path, max_wait_s: float = 10.0):
+            return json.loads(Path(res_path).read_text("utf-8"))
+
+        async def is_active(self, _unit: str) -> bool:
+            return False
+
+    sent_videos: list[dict] = []
+    sent_msgs: list[str] = []
+
+    class _DummyBot:
+        async def send_message(self, _cid: int, text: str, **_kw):
+            sent_msgs.append(text)
+
+        async def send_video(self, _cid: int, **kw):
+            sent_videos.append(kw)
+
+    async def _noop_list(_u: int):
+        return []
+
+    async def _noop_essay(*_a, **_kw):
+        return None
+
+    ctx = vf.VideoFlowContext(
+        st=st, admin_id=ADMIN_ID, list_channels_cb=_noop_list, run_essay_cb=_noop_essay,
+        jobs_dir=tmp_path / "jobs", runner=_MockRunner(), use_opus=False,  # type: ignore[arg-type]
+    )
+    bot = _DummyBot()
+    ok = await ctx.start_dub_en_step(bot, ADMIN_ID, jid)  # type: ignore[arg-type]
+    assert ok is True
+    # Ждём фоновую asyncio-задачу _await_dub_en
+    pending = list(vf._BG_TASKS)
+    if pending:
+        await asyncio.gather(*pending)
+
+    assert [x["step"] for x in launched] == ["dub-en", "preflight-sheet", "render"]
+    assert launched[0]["private_network"] is False
+    assert launched[1]["private_network"] is True and Path(launched[1]["work_dir"]) == wd / "en"
+    assert launched[2]["private_network"] is True and Path(launched[2]["work_dir"]) == wd / "en"
+    assert (wd / "final_en.mp4").is_file()
+    assert len(sent_videos) == 1
+    j_done = await st.get_video_job(jid)
+    assert j_done is not None and j_done.state == "done" and abs(j_done.cost_usd - 0.0412) < 1e-6
+
+    # 4. Повторный клик отдаёт кэшированный final_en.mp4 ($0.00, 0 запусков воркера!)
+    launched.clear()
+    ok2 = await ctx.start_dub_en_step(bot, ADMIN_ID, jid)  # type: ignore[arg-type]
+    assert ok2 is True and launched == [] and len(sent_videos) == 2
+
+    # 5. Recovery после рестарта откатывает зависший dubbing_en -> done с кнопкой _kb_done
+    await st.update_video_job(jid, state="dubbing_en", unit_name="essvid-1-duben-9", result_path=str(wd / "missing.json"))
+    rep = await ctx.recover_inflight_jobs(bot)  # type: ignore[arg-type]
+    assert any(r["job_id"] == jid and r["action"] == "rolled_back:done" for r in rep)
+    j_rec = await st.get_video_job(jid)
+    assert j_rec is not None and j_rec.state == "done"

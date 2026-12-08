@@ -32,6 +32,7 @@ import logging
 import os
 import random
 import re
+import shutil
 import sys
 import time
 from dataclasses import dataclass, field
@@ -178,7 +179,7 @@ def build_systemd_run_cmd(
         "--request", str(request_path),
         "--result", str(result_path),
     ])
-    if live_tts and step in ("preview-gen", "revoice") and not os.environ.get("PYTEST_CURRENT_TEST"):
+    if live_tts and step in ("preview-gen", "revoice", "dub-en") and not os.environ.get("PYTEST_CURRENT_TEST"):
         cmd.append("--live-tts")
     if live_flux and step == "preview-gen" and not os.environ.get("PYTEST_CURRENT_TEST"):
         cmd.append("--live-flux")
@@ -331,6 +332,15 @@ def _kb_preview_ready(job_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
                 InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
             ],
+        ]
+    )
+
+
+def _kb_done(job_id: int, *, has_en: bool = False) -> InlineKeyboardMarkup:
+    label = "🇬🇧 Отправить EN-дубль ($0.00 кэш)" if has_en else "🇬🇧 EN-дубль (~$0.04 TTS, $0.00 Flux)"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=label, callback_data=f"vid:duben:{job_id}")],
         ]
     )
 
@@ -1783,6 +1793,7 @@ class VideoFlowContext:
             )
             # Сохраняем mp4_path заранее, но переводим в `done` ТОЛЬКО ПОСЛЕ успешной доставки!
             await self.st.update_video_job_if_state(job_id, ("rendering",), mp4_path=mp4_path)
+            has_en_ready = bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file())
             await bot.send_video(
                 chat_id,
                 video=FSInputFile(str(mp4_p)),
@@ -1792,6 +1803,7 @@ class VideoFlowContext:
                 supports_streaming=True,
                 caption=cap,
                 parse_mode="HTML",
+                reply_markup=_kb_done(job_id, has_en=has_en_ready),
             )
             await self.st.update_video_job_if_state(
                 job_id, ("rendering",), state="done", mp4_path=mp4_path, unit_name="", error_text=""
@@ -1806,6 +1818,267 @@ class VideoFlowContext:
                     chat_id,
                     f"⚠️ Видео #{job_id}: ошибка отправки/рендера ({str(exc)[:200]}). Можно повторить.",
                     reply_markup=_kb_preview_ready(job_id),
+                )
+            except Exception:
+                pass
+
+    async def start_dub_en_step(self, bot: Bot, chat_id: int, job_id: int) -> bool:
+        """Запускает EN-дубль готового RU-видео (`done -> dubbing_en -> done`, `$0.00` Flux / `$0.00` scene)."""
+        job0 = await self.st.get_video_job(job_id)
+        if not job0 or job0.user_id != self.admin_id:
+            await bot.send_message(chat_id, f"⚠️ Задача #{job_id} не найдена.")
+            return False
+        wd0 = Path(job0.work_dir) if job0.work_dir else None
+        cached_en_mp4 = (wd0 / "final_en.mp4") if wd0 else None
+        if job0.state == "done" and cached_en_mp4 and cached_en_mp4.is_file() and cached_en_mp4.stat().st_size > 10_000:
+            meta_p = wd0 / "en" / "dub_en_meta.json"
+            meta = _try_read_json(meta_p) or {}
+            xc = str(meta.get("x_caption_en") or "").strip()
+            cap = (
+                f"🇬🇧 <b>EN-дубль #{job_id} (из кэша · $0.00)</b>\n"
+                f"• {float(meta.get('duration_s') or 0):.2f}с · "
+                f"{cached_en_mp4.stat().st_size / (1024 * 1024):.2f} МБ · 1080×1920 @ 30fps"
+            )
+            if xc:
+                cap += f"\n\n<b>X caption:</b>\n<code>{html.escape(xc[:260])}</code>"
+            await bot.send_video(
+                chat_id,
+                video=FSInputFile(str(cached_en_mp4)),
+                width=1080,
+                height=1920,
+                duration=int(round(float(meta.get("duration_s") or 22))),
+                supports_streaming=True,
+                caption=cap,
+                parse_mode="HTML",
+            )
+            return True
+
+        async def _notify(txt: str) -> None:
+            await bot.send_message(chat_id, txt)
+
+        ok, att, unit_name, res_path = await self._claim_or_notify(
+            job_id, ("done",), "dubbing_en", "duben", _notify
+        )
+        if not ok:
+            return False
+
+        job = await self.st.get_video_job(job_id)
+        assert job is not None
+        wd = Path(job.work_dir)
+        live = _is_live_tts_enabled()
+        await bot.send_message(
+            chat_id,
+            f"🇬🇧 Видео #{job_id}: перевожу сценарий в EN, озвучиваю <code>clone_clean</code>"
+            f"{'' if live else ' [MOCK $0]'} (<b>$0.00 Flux, $0.00 scene</b>) и рендерю <code>final_en.mp4</code>…",
+            parse_mode="HTML",
+        )
+        payload = {
+            "tts_model": job.tts_model or DEFAULT_TTS_MODEL,
+            "voice_profile": "clone_clean",
+            "pad_rel_db": -18.5,
+            "use_opus": self.use_opus,
+            "timeout_s": 120,
+        }
+        try:
+            async with GLOBAL_WORKER_SEM:
+                await self.runner.launch(
+                    unit_name=unit_name,
+                    step="dub-en",
+                    work_dir=wd,
+                    request_payload=payload,
+                    result_path=res_path,
+                    private_network=False,
+                    live_tts=live,
+                    memory_max="768M",
+                    runtime_max_sec=360,
+                )
+        except Exception as exc:
+            await self.st.update_video_job_if_state(
+                job_id, ("dubbing_en",), state="done", unit_name="", error_text=str(exc)[:350]
+            )
+            await bot.send_message(
+                chat_id,
+                f"⚠️ EN-дубль #{job_id}: не удалось запустить шаг <code>dub-en</code> ({html.escape(str(exc)[:200])}).",
+                parse_mode="HTML",
+                reply_markup=_kb_done(job_id, has_en=False),
+            )
+            return False
+
+        _track_task(self._await_dub_en(bot, chat_id, job_id, att, unit_name, res_path, stage="dub"))
+        return True
+
+    async def _await_dub_en(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job_id: int,
+        attempt: int,
+        unit_name: str,
+        res_path: Path,
+        *,
+        stage: str = "dub",
+        dub_meta: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            job = await self.st.get_video_job(job_id)
+            if not job or job.state != "dubbing_en":
+                return
+            wd = Path(job.work_dir)
+            en_dir = wd / "en"
+            meta = dict(dub_meta or (_try_read_json(en_dir / "dub_en_meta.json") or {}))
+
+            if stage == "dub":
+                res = await self.runner.wait_result(unit_name, res_path, max_wait_s=420.0)
+                tts_cost = float(res.get("cost_usd") or 0.0)
+                tts_chars = int(res.get("tts_chars") or 0)
+                if tts_cost > 0 or (tts_chars > 0 and not res.get("tts_cached")):
+                    await self.st.record_cost(
+                        job.channel_id or 0,
+                        job.user_id,
+                        bool(res.get("ok")),
+                        0, 0, 0,
+                        cost_usd=tts_cost,
+                        kind="video_tts_en",
+                        chars=tts_chars,
+                    )
+                    if tts_cost > 0:
+                        await self.st.add_video_job_cost(job_id, tts_cost)
+                job = await self.st.get_video_job(job_id)
+                if not job or job.state != "dubbing_en":
+                    return
+                if not res.get("ok"):
+                    err = str(res.get("error") or "Сбой EN-дубля")[:350]
+                    await self.st.update_video_job_if_state(
+                        job_id, ("dubbing_en",), state="done", unit_name="", error_text=err
+                    )
+                    await bot.send_message(
+                        chat_id,
+                        f"⚠️ EN-дубль #{job_id}: {html.escape(err)}",
+                        parse_mode="HTML",
+                        reply_markup=_kb_done(job_id, has_en=(wd / "final_en.mp4").is_file()),
+                    )
+                    return
+                meta = dict(res)
+                # Шаг 2 (офлайн Chromium, PrivateNetwork=yes, ReadWritePaths=wd/en): preflight-sheet
+                pf_unit = f"essvid-{job_id}-dubensh-{attempt}"
+                pf_res_p = en_dir / f"res_{pf_unit}.json"
+                await self.st.update_video_job_if_state(
+                    job_id, ("dubbing_en",), unit_name=pf_unit, result_path=str(pf_res_p)
+                )
+                async with GLOBAL_WORKER_SEM:
+                    await self.runner.launch(
+                        unit_name=pf_unit,
+                        step="preflight-sheet",
+                        work_dir=en_dir,
+                        request_payload={"scene_source": "opus_dub_en", "out_image": str(en_dir / "contact_sheet_12_en.jpg")},
+                        result_path=pf_res_p,
+                        private_network=True,
+                        memory_max="1024M",
+                        runtime_max_sec=300,
+                    )
+                unit_name, res_path, stage = pf_unit, pf_res_p, "sheet"
+
+            if stage == "sheet":
+                sh_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=340.0)
+                job = await self.st.get_video_job(job_id)
+                if not job or job.state != "dubbing_en":
+                    return
+                if not sh_res.get("ok"):
+                    pf_info = sh_res.get("preflight") or {}
+                    errs = "; ".join(str(x) for x in (pf_info.get("errors") or [sh_res.get("error") or "preflight failed"]))[:320]
+                    await self.st.update_video_job_if_state(
+                        job_id, ("dubbing_en",), state="done", unit_name="", error_text=errs
+                    )
+                    await bot.send_message(
+                        chat_id,
+                        f"⚠️ EN-дубль #{job_id}: preflight не прошёл (озвучка EN сохранена в кэше, повтор $0.00): <code>{html.escape(errs)}</code>",
+                        parse_mode="HTML",
+                        reply_markup=_kb_done(job_id, has_en=False),
+                    )
+                    return
+                # Шаг 3 (офлайн Chromium, PrivateNetwork=yes, ReadWritePaths=wd/en): render en/final_en.mp4
+                r_unit = f"essvid-{job_id}-dubenr-{attempt}"
+                r_res_p = en_dir / f"res_{r_unit}.json"
+                en_out_mp4 = en_dir / "final_en.mp4"
+                await self.st.update_video_job_if_state(
+                    job_id, ("dubbing_en",), unit_name=r_unit, result_path=str(r_res_p)
+                )
+                async with GLOBAL_WORKER_SEM:
+                    await self.runner.launch(
+                        unit_name=r_unit,
+                        step="render",
+                        work_dir=en_dir,
+                        request_payload={"out_mp4": str(en_out_mp4), "crf": 18, "preset": "medium"},
+                        result_path=r_res_p,
+                        private_network=True,
+                        memory_max="1024M",
+                        runtime_max_sec=540,
+                    )
+                unit_name, res_path, stage = r_unit, r_res_p, "render"
+
+            if stage == "render":
+                r_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=620.0)
+                job = await self.st.get_video_job(job_id)
+                if not job or job.state != "dubbing_en":
+                    return
+                if not r_res.get("ok"):
+                    err = str(r_res.get("error") or "Сбой рендера EN MP4")[:320]
+                    await self.st.update_video_job_if_state(
+                        job_id, ("dubbing_en",), state="done", unit_name="", error_text=err
+                    )
+                    await bot.send_message(
+                        chat_id,
+                        f"⚠️ EN-дубль #{job_id}: сбой рендера (TTS в кэше, повтор $0.00): {html.escape(err)}",
+                        parse_mode="HTML",
+                        reply_markup=_kb_done(job_id, has_en=False),
+                    )
+                    return
+                src_mp4 = Path(str(r_res.get("mp4_path") or (en_dir / "final_en.mp4")))
+                final_en = wd / "final_en.mp4"
+                if src_mp4.is_file() and src_mp4.resolve() != final_en.resolve():
+                    tmp_dst = wd / f".final_en.tmp.{os.getpid()}.mp4"
+                    shutil.copy2(src_mp4, tmp_dst)
+                    os.replace(tmp_dst, final_en)
+                if not final_en.is_file():
+                    raise FileNotFoundError("final_en.mp4 missing after render")
+                info = r_res.get("render") or {}
+                loud = info.get("loudness") or {}
+                en_cost = float(meta.get("cost_usd") or 0.0)
+                xc = str(meta.get("x_caption_en") or "").strip()
+                cap = (
+                    f"🇬🇧 <b>EN-дубль #{job_id} готов</b>\n"
+                    f"• {float(info.get('duration_s') or meta.get('duration_s') or 0):.2f}с · "
+                    f"{final_en.stat().st_size / (1024 * 1024):.2f} МБ · 1080×1920 @ {info.get('fps', 30)}fps\n"
+                    f"• Звук: {loud.get('integrated_lufs', '-14.0')} LUFS / TP {loud.get('true_peak_dbfs', '-1.5')} dBFS\n"
+                    f"• Расход EN: TTS <b>${en_cost:.4f}</b>{' (кэш)' if meta.get('tts_cached') else ''} · Flux <b>$0.00</b> · Scene <b>$0.00</b>"
+                )
+                if xc:
+                    cap += f"\n\n<b>X caption:</b>\n<code>{html.escape(xc[:260])}</code>"
+                await bot.send_video(
+                    chat_id,
+                    video=FSInputFile(str(final_en)),
+                    width=1080,
+                    height=1920,
+                    duration=int(round(float(info.get("duration_s") or meta.get("duration_s") or 22))),
+                    supports_streaming=True,
+                    caption=cap,
+                    parse_mode="HTML",
+                )
+                await self.st.update_video_job_if_state(
+                    job_id, ("dubbing_en",), state="done", unit_name="", error_text=""
+                )
+        except Exception as exc:
+            log.exception("_await_dub_en failed for job #%d", job_id)
+            await self.st.update_video_job_if_state(
+                job_id, ("dubbing_en",), state="done", unit_name="", error_text=str(exc)[:350]
+            )
+            try:
+                has_en_f = bool(job and job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file())
+                await bot.send_message(
+                    chat_id,
+                    f"⚠️ EN-дубль #{job_id}: ошибка ({html.escape(str(exc)[:200])}). Можно повторить (TTS кэшируется).",
+                    parse_mode="HTML",
+                    reply_markup=_kb_done(job_id, has_en=has_en_f),
                 )
             except Exception:
                 pass
@@ -2070,6 +2343,14 @@ class VideoFlowContext:
                     _track_task(self._await_script(bot, job.user_id, job.id, unit, res_p))
                 elif job.state == "revoicing":
                     _track_task(self._await_revoice(bot, job.user_id, job.id, unit, res_p))
+                elif job.state == "dubbing_en":
+                    if "-dubenr-" in unit:
+                        d_stage = "render"
+                    elif "-dubensh-" in unit:
+                        d_stage = "sheet"
+                    else:
+                        d_stage = "dub"
+                    _track_task(self._await_dub_en(bot, job.user_id, job.id, job.attempt, unit, res_p, stage=d_stage))
                 elif job.state == "previewing":
                     if "-rscene-" in unit:
                         stage = "rscene"
@@ -2089,7 +2370,9 @@ class VideoFlowContext:
 
             # Юнит мёртв и result.json нет — мягкий откат в безопасное состояние
             has_cached_voice = bool(job.work_dir and (Path(job.work_dir) / "voice_clean_48k.wav").is_file())
-            if job.state in ("rendering", "revoicing") and (job.sheet_path or job.preview_mp3_path):
+            if job.state == "dubbing_en":
+                new_state = "done"
+            elif job.state in ("rendering", "revoicing") and (job.sheet_path or job.preview_mp3_path):
                 new_state = "preview_ready"
             elif job.state == "previewing" and has_cached_voice:
                 new_state = "scene_failed"
@@ -2107,6 +2390,8 @@ class VideoFlowContext:
                     kb = _kb_scene_failed(job.id)
                 elif new_state == "script_edit":
                     kb = _kb_script_edit(job.id)
+                elif new_state == "done":
+                    kb = _kb_done(job.id, has_en=bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file()))
                 else:
                     kb = None
                 await bot.send_message(
@@ -2286,6 +2571,11 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             await cq.answer("Запускаю финальный рендер MP4…")
             if await ctx.start_render_step(cq.bot, chat_id, job_id):
                 await _safe_edit_markup(cq.message, kb=None)
+            return
+
+        if action == "duben":
+            await cq.answer("Запускаю EN-дубль…")
+            await ctx.start_dub_en_step(cq.bot, chat_id, job_id)
             return
 
         if action == "retry" and len(parts) >= 4:
