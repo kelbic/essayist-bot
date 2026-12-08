@@ -649,3 +649,207 @@ async def test_essay_branch_unfurls_url_and_preserves_quota_on_dead_link(monkeyp
     assert quota_mock.await_count == 1
 
 
+@pytest.mark.asyncio
+async def test_scene_failed_rebuild_reroll_and_short_osint(tmp_path: Path) -> None:
+    db_path = str(tmp_path / "essayist.db")
+    st = store.Store(db_path)
+    await st.init()
+    bot = FakeBot()
+
+    launched: list[dict] = []
+
+    class FakeRunner:
+        def __init__(self) -> None:
+            self._results: dict[str, dict] = {}
+
+        async def launch(
+            self,
+            *,
+            unit_name: str,
+            step: str,
+            work_dir: Path,
+            request_payload: dict,
+            result_path: Path,
+            private_network: bool,
+            live_tts: bool = False,
+            memory_max: str = "1024M",
+            runtime_max_sec: int = 480,
+        ) -> None:
+            launched.append(
+                {
+                    "unit_name": unit_name,
+                    "step": step,
+                    "payload": request_payload,
+                    "live_tts": live_tts,
+                    "private_network": private_network,
+                    "runtime_max_sec": runtime_max_sec,
+                }
+            )
+            work_dir.mkdir(parents=True, exist_ok=True)
+            if step == "script":
+                res = {
+                    "ok": True,
+                    "status": "ok",
+                    "step": "script",
+                    "osint_enriched": bool(request_payload.get("osint_brief")),
+                    "script": {
+                        "voiceover_ru": "Короткий сценарий с проверенной фактурой.",
+                        "hud_title": "ANTHROPIC",
+                        "beats": [{"index": 1, "title": "HOOK", "visual": "график", "sfx_hint": "ping"}],
+                    },
+                    "cost_usd": 0.0,
+                }
+            elif step == "preview-gen":
+                # Кэшируем voice_clean_48k.wav и возвращаем честный scene_failed (без fallback!)
+                (work_dir / "voice_clean_48k.wav").write_bytes(b"RIFFmock")
+                res = {
+                    "ok": False,
+                    "status": "scene_failed",
+                    "audio_cached": True,
+                    "step": "preview-gen",
+                    "error": "Opus TimeoutExpired after retry",
+                    "cost_usd": 0.035,
+                    "tts_chars": 320,
+                    "tts_path": str(work_dir / "tts_raw.mp3"),
+                    "align_path": str(work_dir / "tts_align.json"),
+                }
+            elif step == "rebuild-scene":
+                mp3 = work_dir / "preview_audio.mp3"
+                mp3.write_bytes(b"ID3mock")
+                res = {
+                    "ok": True,
+                    "status": "ok",
+                    "audio_cached": True,
+                    "step": "rebuild-scene",
+                    "cost_usd": 0.0,
+                    "tts_chars": 0,
+                    "duration_s": 21.5,
+                    "trim_start_s": 0.0,
+                    "acutes_count": 3,
+                    "preview_mp3": str(mp3),
+                    "scene_source": "opus",
+                }
+            elif step == "preflight-sheet":
+                sheet = work_dir / "contact_sheet_12.jpg"
+                sheet.write_bytes(b"\xff\xd8\xffmock")
+                res = {
+                    "ok": True,
+                    "step": "preflight-sheet",
+                    "sheet_path": str(sheet),
+                    "preflight": {"ok": True, "errors": [], "beat_mad": [{"mad": 4.2}], "max_subs": 1},
+                }
+            elif step == "revoice":
+                mp3 = work_dir / "preview_audio.mp3"
+                mp3.write_bytes(b"ID3reroll")
+                res = {
+                    "ok": True,
+                    "step": "revoice",
+                    "mode": "reroll",
+                    "seed": request_payload.get("seed"),
+                    "cost_usd": 0.031,
+                    "tts_chars": 310,
+                    "duration_s": 22.1,
+                    "warp_match_ratio": 0.98,
+                    "needs_full_preview": False,
+                    "override_result": None,
+                    "preview_mp3": str(mp3),
+                }
+            else:
+                res = {"ok": True}
+            self._results[unit_name] = res
+            result_path.write_text(json.dumps(res), encoding="utf-8")
+
+        async def wait_result(self, unit_name: str, result_path: Path, *, max_wait_s: float = 640.0) -> dict:
+            return self._results[unit_name]
+
+        async def is_active(self, unit_name: str) -> bool:
+            return False
+
+        async def stop(self, unit_name: str) -> None:
+            pass
+
+    enrich_calls: list[str] = []
+
+    async def fake_enrich(text: str) -> tuple[str, float, int, int]:
+        enrich_calls.append(text)
+        return ("- Факт 1: доля $50M\nИсточники:\n- https://example.com/a", 0.0028, 400, 120)
+
+    runner = FakeRunner()
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=runner,  # type: ignore[arg-type]
+        jobs_dir=tmp_path / "jobs",
+        essayist_db=db_path,
+        enrich_short_cb=fake_enrich,
+    )
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    # 1. Короткий пост (< 50 слов) -> авто-обогащение OSINT + учёт kind='video_search'
+    jid = await st.create_video_job(
+        user_id=ADMIN_ID,
+        source_text="Former Anthropic researcher pledges to donate 100% of his equity to charity.",
+        state="choose_format",
+    )
+    assert await ctx.start_script_step(bot, ADMIN_ID, jid) is True
+    await _drain_bg()
+    assert len(enrich_calls) == 1
+    assert "доля $50M" in launched[0]["payload"]["osint_brief"]
+    assert launched[0]["payload"]["essayist_db"] == db_path
+    assert "OSINT" in bot.sent_messages[-1]["text"]
+
+    vc = await st.video_costs_since("2020-01-01T00:00:00+00:00")
+    assert vc["search_runs"] == 1
+    assert abs(vc["search_usd"] - 0.0028) < 1e-6
+    assert await st.costs_since("2020-01-01T00:00:00+00:00") == []
+
+    # 2. preview-gen -> scene_failed (без fallback) + кнопка vid:rebuild_scene:{jid}
+    assert await ctx.start_preview_step(bot, ADMIN_ID, jid) is True
+    await _drain_bg()
+    j_sf = await st.get_video_job(jid)
+    assert j_sf is not None and j_sf.state == "scene_failed"
+    assert abs(j_sf.cost_usd - (0.0028 + 0.035)) < 1e-6
+    sf_kb = bot.sent_messages[-1]["reply_markup"].inline_keyboard
+    assert any(b.callback_data == f"vid:rebuild_scene:{jid}" for row in sf_kb for b in row)
+
+    # 3. Нажатие `vid:rebuild_scene:{jid}` -> step='rebuild-scene', live_tts=False, $0.00 TTS -> preview_ready
+    cq_rb = SimpleNamespace(
+        data=f"vid:rebuild_scene:{jid}",
+        from_user=SimpleNamespace(id=ADMIN_ID),
+        bot=bot,
+        message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID)),
+        answer=AsyncMock(),
+    )
+    await cb_handler(cq_rb)
+    await _drain_bg()
+    rb_launch = next(x for x in launched if x["step"] == "rebuild-scene")
+    assert rb_launch["live_tts"] is False
+    j_pr = await st.get_video_job(jid)
+    assert j_pr is not None and j_pr.state == "preview_ready"
+    assert j_pr.scene_source == "opus"
+    assert abs(j_pr.cost_usd - (0.0028 + 0.035)) < 1e-6  # $0.00 TTS!
+    pr_kb = bot.sent_photos[-1]["reply_markup"].inline_keyboard
+    assert any(b.callback_data == f"vid:reroll:{jid}" for row in pr_kb for b in row)
+
+    # 4. Нажатие `vid:reroll:{jid}` -> revoice с random seed, пустой stress_spec, без упоминания YAML
+    cq_rr = SimpleNamespace(
+        data=f"vid:reroll:{jid}",
+        from_user=SimpleNamespace(id=ADMIN_ID),
+        bot=bot,
+        message=SimpleNamespace(chat=SimpleNamespace(id=ADMIN_ID)),
+        answer=AsyncMock(),
+    )
+    await cb_handler(cq_rr)
+    await _drain_bg()
+    rv_launch = next(x for x in launched if x["step"] == "revoice")
+    assert rv_launch["payload"]["stress_spec"] == ""
+    assert isinstance(rv_launch["payload"]["seed"], int) and rv_launch["payload"]["seed"] > 0
+    last_audio = bot.sent_audios[-1]
+    assert "Новый дубль голоса" in last_audio["caption"]
+    assert "ru_stress_overrides.yaml" not in last_audio["caption"]
+
+
+

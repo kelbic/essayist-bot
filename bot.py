@@ -18,6 +18,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest
@@ -622,7 +623,8 @@ async def cmd_costs(message: Message, command: CommandObject) -> None:
     rows = await st.costs_since(since)
     vcost = await st.video_costs_since(since)
     v_runs = int(vcost.get("runs") or 0)
-    if not rows and v_runs == 0:
+    vs_runs = int(vcost.get("search_runs") or 0)
+    if not rows and v_runs == 0 and vs_runs == 0:
         await message.answer(f"За {days} дн. генераций не было.")
         return
 
@@ -685,23 +687,41 @@ async def cmd_costs(message: Message, command: CommandObject) -> None:
             lines.append(
                 f"<i>(включая {t_legacy} старых записей до миграции cost_usd по расчётному тарифу)</i>"
             )
-    if v_runs > 0:
+    if v_runs > 0 or vs_runs > 0:
         v_usd = float(vcost.get("cost_usd") or 0.0)
         v_chars = int(vcost.get("chars") or 0)
         v_ok = int(vcost.get("ok_runs") or 0)
-        grand_usd = t_usd + v_usd
+        vs_usd = float(vcost.get("search_usd") or 0.0)
+        vs_ok = int(vcost.get("search_ok_runs") or 0)
+        v_tot_usd = float(vcost.get("total_cost_usd") if vcost.get("total_cost_usd") is not None else (v_usd + vs_usd))
+        grand_usd = t_usd + v_tot_usd
+        v_parts: list[str] = []
+        if v_runs > 0:
+            if on_polza:
+                v_parts.append(
+                    f"🎬 Видео TTS (ElevenLabs): {v_runs} запусков (ок {v_ok}), "
+                    f"{v_chars} симв. → <b>{v_usd * rate:.2f} ₽</b> (${v_usd:.4f})"
+                )
+            else:
+                v_parts.append(
+                    f"🎬 Видео TTS (ElevenLabs): {v_runs} запусков (ок {v_ok}), "
+                    f"{v_chars} симв. → <b>${v_usd:.4f}</b>"
+                )
+        if vs_runs > 0:
+            if on_polza:
+                v_parts.append(
+                    f"🔎 Видео OSINT-поиск: {vs_runs} запросов (ок {vs_ok}) → "
+                    f"<b>{vs_usd * rate:.2f} ₽</b> (${vs_usd:.4f})"
+                )
+            else:
+                v_parts.append(
+                    f"🔎 Видео OSINT-поиск: {vs_runs} запросов (ок {vs_ok}) → <b>${vs_usd:.4f}</b>"
+                )
         if on_polza:
-            lines.append(
-                f"\n🎬 Видео TTS (ElevenLabs): {v_runs} запусков (ок {v_ok}), "
-                f"{v_chars} симв. → <b>{v_usd * rate:.2f} ₽</b> (${v_usd:.4f})\n"
-                f"Всего (эссе + видео): <b>{grand_usd * rate:.2f} ₽</b> (<b>${grand_usd:.4f}</b>)."
-            )
+            v_parts.append(f"Всего (эссе + видео): <b>{grand_usd * rate:.2f} ₽</b> (<b>${grand_usd:.4f}</b>).")
         else:
-            lines.append(
-                f"\n🎬 Видео TTS (ElevenLabs): {v_runs} запусков (ок {v_ok}), "
-                f"{v_chars} симв. → <b>${v_usd:.4f}</b>\n"
-                f"Всего (эссе + видео): <b>${grand_usd:.4f}</b>."
-            )
+            v_parts.append(f"Всего (эссе + видео): <b>${grand_usd:.4f}</b>.")
+        lines.append("\n" + "\n".join(v_parts))
     await message.answer("\n".join(lines), parse_mode="HTML")
 
 
@@ -1507,6 +1527,81 @@ async def _run_custom_essay_for_channel(
 _video_ctx: video_flow.VideoFlowContext | None = None
 
 
+async def _unfurl_video_text_only(raw_text: str) -> str:
+    """Быстрая `$0.00` пред-распаковка URL для проверки длины поста (<50 слов → OSINT)."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return ""
+    try:
+        unf = await asyncio.to_thread(_unfurl_source_sync, raw_text, TWIDGEST_DB)
+        if getattr(unf, "items", None) and getattr(unf, "enriched_text", ""):
+            return str(unf.enriched_text)
+    except Exception as exc:
+        log.debug("video pre-unfurl skipped: %s", exc)
+    return ""
+
+
+async def _enrich_short_video_source(raw_text: str) -> tuple[str, float, int, int]:
+    """Быстрый 1-запросный OSINT веб-поиск (~$0.002–$0.004) для коротких видео-постов (< 50 слов).
+
+    Жёсткий предохранитель: 0 реальных `url_citation` -> пустой бриф (без выдумок).
+    Заблокирован под `PYTEST_CURRENT_TEST`.
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return "", 0.0, 0, 0
+    _essayist_mod.maybe_reload_env()
+    api_key = _essayist_mod.resolve_llm_api_key()
+    if not api_key:
+        return "", 0.0, 0, 0
+    base_url = _essayist_mod.resolve_llm_endpoint()
+    default_fast = (
+        _essayist_mod.POLZA_DEFAULT_MODEL_FAST
+        if _essayist_mod.is_polza_gateway(base_url)
+        else _essayist_mod.DEFAULT_MODEL_FAST
+    )
+    model_fast = (os.environ.get("OPENROUTER_MODEL_FAST") or default_fast).strip()
+    client = _essayist_mod._OpenRouter(
+        api_key,
+        model_fast,
+        max_attempts=2,
+        base_delay=1.5,
+        timeout=35,
+    )
+    sys_prompt = (
+        "Ты фактчекер для 22-секундного видеоролика. Найди 4–6 проверяемых сухих фактов по новости: "
+        "точное имя/должность, даты, конкретные цифры/суммы/доли, контекст (что случилось раньше и что именно произошло). "
+        "Пиши короткими буллитами на русском без воды, без метафор и БЕЗ домыслов. "
+        "Если факта нет в найденных страницах — НЕ пиши его."
+    )
+    user_prompt = f"Короткий исходник:\n{raw_text[:1000]}\n\nВыдай только проверенные факты буллитами (до 900 символов)."
+    try:
+        answer, sources = await client.search(
+            sys_prompt,
+            user_prompt,
+            max_tokens=420,
+            max_results=5,
+            temperature=0.1,
+        )
+    except Exception as exc:
+        log.warning("video short-source OSINT search failed: %s", exc)
+        return "", round(float(client.cost_usd), 6), int(client.usage_in), int(client.usage_out)
+
+    cost_usd = round(float(client.cost_usd), 6)
+    tin = int(client.usage_in)
+    tout = int(client.usage_out)
+    if not answer or not sources:
+        return "", cost_usd, tin, tout
+    src_lines = []
+    for s in sources[:4]:
+        u = getattr(s, "url", "") or ""
+        t = getattr(s, "title", "") or ""
+        if u:
+            src_lines.append(f"- {t[:70]}: {u}" if t else f"- {u}")
+    brief = answer.strip()[:1200]
+    if src_lines:
+        brief = brief + "\nИсточники:\n" + "\n".join(src_lines)
+    return brief, cost_usd, tin, tout
+
+
 def _ensure_video_router() -> video_flow.VideoFlowContext | None:
     """Подключает admin-only `video_flow` роутер ПОСЛЕ всех штатных хэндлеров `bot.py`."""
     global _video_ctx
@@ -1519,7 +1614,10 @@ def _ensure_video_router() -> video_flow.VideoFlowContext | None:
         admin_id=ADMIN,
         list_channels_cb=lambda uid: auth.visible_channels(st, TWIDGEST_DB, uid, ADMIN),
         run_essay_cb=_run_custom_essay_for_channel,
-        twidgest_db=TWIDGEST_DB,
+        twidgest_db=str(Path(TWIDGEST_DB).resolve()),
+        essayist_db=str(Path(ESSBOT_DB).resolve()),
+        enrich_short_cb=_enrich_short_video_source,
+        unfurl_text_cb=_unfurl_video_text_only,
     )
     dp.include_router(video_flow.create_video_router(_video_ctx))
     return _video_ctx

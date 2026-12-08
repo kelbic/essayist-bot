@@ -25,10 +25,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import logging
 import os
+import random
 import re
 import sys
 import time
@@ -60,8 +62,20 @@ VIDEO_JOBS_DIR = Path(os.environ.get("ESSBOT_VIDEO_JOBS_DIR", "/root/essayist-bo
 ACTIVE_EDIT_WINDOW_MIN = 30
 MEDIA_GROUP_DEBOUNCE_S = 1.5
 MAX_ASSETS_PER_JOB = 4
+SHORT_SOURCE_ENRICH_MAX_WORDS = 50
 DEFAULT_TTS_MODEL = "eleven_multilingual_v2"
 FALLBACK_TTS_MODEL = "eleven_v4"
+
+_URL_STRIP_RE = re.compile(r"https?://\S+", re.I)
+_BRACKET_HDR_RE = re.compile(r"\[[^\]]{2,80}\]")
+_WORD_TOK_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]{2,}|\d+")
+
+
+def _count_content_words(text: str) -> int:
+    """Считает содержательные слова исходника (без URL и служебных `[ЗАГОЛОВКОВ]`)."""
+    cleaned = _URL_STRIP_RE.sub(" ", text or "")
+    cleaned = _BRACKET_HDR_RE.sub(" ", cleaned)
+    return len(_WORD_TOK_RE.findall(cleaned))
 
 # Глобальный семафор поверх атомарной SQLite-блокировки (`BEGIN IMMEDIATE`).
 GLOBAL_WORKER_SEM = asyncio.Semaphore(1)
@@ -291,6 +305,19 @@ def _kb_preview_ready(job_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🚀 Собрать MP4 ($0.00, ~90с)", callback_data=f"vid:render:{job_id}")],
+            [InlineKeyboardButton(text="🎲 Другой дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}")],
+            [
+                InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
+                InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
+            ],
+        ]
+    )
+
+
+def _kb_scene_failed(job_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Пересобрать сцену ($0.00 TTS)", callback_data=f"vid:rebuild_scene:{job_id}")],
             [
                 InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
                 InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
@@ -316,6 +343,7 @@ def _format_script_card(
     *,
     assets_count: int = 0,
     unfurl_summary: str = "",
+    osint_enriched: bool = False,
 ) -> str:
     vo = str(script.get("voiceover_ru") or "").strip()[:1400]
     wc = len(vo.split())
@@ -329,15 +357,22 @@ def _format_script_card(
         sfx = html.escape(str(b.get("sfx_hint") or "whoosh")[:20])
         beat_lines.append(f"{idx}. <b>{bt}</b> ({sfx}) — {bv}")
     assets_note = f" · 🖼 фото: {assets_count}" if assets_count else ""
+    osint_note = " · 🔎 OSINT" if osint_enriched else ""
     unf_line = f"\n🔗 Источник: <i>{html.escape(unfurl_summary[:140])}</i>" if unfurl_summary else ""
+    cliches = [str(c) for c in (script.get("cliche_warnings") or []) if c]
+    cliche_line = (
+        f"\n⚠️ <i>Замечены штампы ({html.escape(', '.join(cliches[:2])[:100])}) — можно нажать «🔄 Другой угол» или поправить ответом.</i>"
+        if cliches else ""
+    )
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
         f"🎬 <b>Видео #{job_id} · Шаг 1/3 — Сценарий</b>\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{assets_note}{unf_line}\n\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{assets_note}{osint_note}{unf_line}\n\n"
         f"<b>Озвучка (<code>clone_clean · v2</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
         f"<b>План сцен ({len(beat_lines)}):</b>\n"
         + "\n".join(beat_lines)
+        + cliche_line
         + "\n\n<i>Ответь текстом на это сообщение, чтобы поправить угол/смысл, "
           "или напиши <code>Текст: ...</code> для дословной замены.</i>"
     )
@@ -383,6 +418,9 @@ class VideoFlowContext:
     use_opus: bool = True
     overrides_path: Path | None = None
     twidgest_db: str = ""
+    essayist_db: str = ""
+    enrich_short_cb: Callable[[str], Awaitable[tuple[str, float, int, int]]] | None = None
+    unfurl_text_cb: Callable[[str], Awaitable[str]] | None = None
     _mg_buffers: dict[str, _MediaGroupBuffer] = field(default_factory=dict)
 
     def make_work_dir(self, job_id: int) -> Path:
@@ -444,13 +482,107 @@ class VideoFlowContext:
         await self.st.update_video_job(job_id, unit_name=unit_name, result_path=str(res_path))
         return True, att, unit_name, res_path
 
+    async def _maybe_enrich_short_source(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job: store.VideoJob,
+        wd: Path,
+        *,
+        allow_new_search: bool,
+    ) -> str:
+        """Кэшируемый OSINT-добор фактуры для коротких постов (< 50 слов после распаковки URL)."""
+        src = (job.source_text or "").strip()
+        if not src:
+            return ""
+        src_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
+        cache_p = wd / "osint_brief.json"
+        cached = _try_read_json(cache_p)
+        if cached and cached.get("source_hash") == src_hash and str(cached.get("brief") or "").strip():
+            return str(cached["brief"]).strip()
+
+        if not allow_new_search or self.enrich_short_cb is None:
+            return ""
+
+        has_url = bool(re.search(r"https?://", src))
+        text_for_check = src
+        if has_url:
+            unf_cache = _try_read_json(wd / "unfurled_source.json")
+            if (
+                unf_cache
+                and unf_cache.get("original_text") == src
+                and unf_cache.get("unfurled_count", 0) > 0
+                and str(unf_cache.get("enriched_text") or "").strip()
+            ):
+                text_for_check = str(unf_cache["enriched_text"]).strip()
+            elif self.unfurl_text_cb is not None:
+                try:
+                    pre = (await self.unfurl_text_cb(src)) or ""
+                except Exception:
+                    pre = ""
+                if pre.strip():
+                    text_for_check = pre.strip()
+                elif _count_content_words(src) < 3:
+                    # Голая ссылка не распаковалась — не тратим поиск, даём воркеру вернуть `needs_source_text`
+                    return ""
+            elif _count_content_words(src) < 3:
+                return ""
+
+        wc = _count_content_words(text_for_check)
+        if wc < 3 or wc >= SHORT_SOURCE_ENRICH_MAX_WORDS:
+            return ""
+
+        await bot.send_message(
+            chat_id,
+            f"🔎 Видео #{job.id}: короткий пост ({wc} слов) — добираю проверенную фактуру веб-поиском (~$0.003)…",
+        )
+        try:
+            brief, s_cost, s_in, s_out = await self.enrich_short_cb(text_for_check)
+        except Exception as exc:
+            log.warning("Видео #%d: OSINT-обогащение пропущено (%s)", job.id, exc)
+            return ""
+
+        brief = str(brief or "").strip()
+        s_cost_f = float(s_cost or 0.0)
+        s_in_i = int(s_in or 0)
+        s_out_i = int(s_out or 0)
+        if s_cost_f > 0 or s_in_i > 0 or s_out_i > 0:
+            await self.st.record_cost(
+                job.channel_id or 0,
+                job.user_id,
+                bool(brief),
+                1 if brief else 0,
+                s_in_i,
+                s_out_i,
+                cost_usd=s_cost_f,
+                kind="video_search",
+                chars=len(brief),
+            )
+            await self.st.add_video_job_cost(job.id, s_cost_f)
+
+        if brief:
+            wd.mkdir(parents=True, exist_ok=True)
+            tmp = cache_p.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps(
+                    {"source_hash": src_hash, "brief": brief, "cost_usd": s_cost_f, "words_before": wc},
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp, cache_p)
+        return brief
+
     async def start_script_step(
         self,
         bot: Bot,
         chat_id: int,
         job_id: int,
         *,
-        allowed_from: tuple[str, ...] = ("choose_format", "needs_source_text", "script_edit", "preview_ready", "failed"),
+        allowed_from: tuple[str, ...] = (
+            "choose_format", "needs_source_text", "script_edit", "preview_ready", "scene_failed", "failed"
+        ),
         angle_hint: str = "",
         edit_instruction: str = "",
         literal_text: str = "",
@@ -469,6 +601,22 @@ class VideoFlowContext:
         assert job is not None
         wd = Path(job.work_dir)
         has_url = bool(re.search(r"https?://", job.source_text or ""))
+
+        osint_brief = ""
+        if not literal_text:
+            osint_brief = await self._maybe_enrich_short_source(
+                bot,
+                chat_id,
+                job,
+                wd,
+                allow_new_search=(not edit_instruction and not angle_hint),
+            )
+            # Защита от cancel-гонки во время веб-поиска
+            job_check = await self.st.get_video_job(job_id)
+            if not job_check or job_check.state != "scripting":
+                return False
+            job = job_check
+
         if literal_text:
             mode_lbl = "применяю дословный текст"
         elif angle_hint:
@@ -484,6 +632,7 @@ class VideoFlowContext:
         media_paths = job.media_paths()
         payload = {
             "source_text": job.source_text,
+            "osint_brief": osint_brief,
             "angle_hint": angle_hint,
             "edit_instruction": edit_instruction,
             "current_script": job.script_dict(),
@@ -491,6 +640,7 @@ class VideoFlowContext:
             "media_paths": media_paths,
             "assets_count": len(media_paths),
             "twidgest_db": self.twidgest_db or None,
+            "essayist_db": self.essayist_db or None,
             "force_unfurl": bool(force_unfurl),
             "use_opus": self.use_opus and not bool(literal_text),
         }
@@ -591,6 +741,7 @@ class VideoFlowContext:
                     script,
                     assets_count=len(merged_media),
                     unfurl_summary=unf_summary,
+                    osint_enriched=bool(res.get("osint_enriched")),
                 ),
                 parse_mode="HTML",
                 reply_markup=_kb_script_edit(job_id),
@@ -659,7 +810,7 @@ class VideoFlowContext:
                     private_network=False,
                     live_tts=live,
                     memory_max="768M",
-                    runtime_max_sec=480,
+                    runtime_max_sec=520,
                 )
         except Exception as exc:
             await self.st.update_video_job(job_id, state="script_edit", unit_name="", error_text=str(exc)[:350])
@@ -672,6 +823,102 @@ class VideoFlowContext:
 
         _track_task(self._await_preview_pipeline(bot, chat_id, job_id, att, unit_name, res_path, stage="pgen"))
         return True
+
+    async def start_rebuild_scene_step(self, bot: Bot, chat_id: int, job_id: int) -> bool:
+        """Пересобирает ТОЛЬКО `world.js` (Opus) поверх закэшированной озвучки за `$0.00` TTS."""
+        async def _notify(txt: str) -> None:
+            await bot.send_message(chat_id, txt)
+
+        pre_job = await self.st.get_video_job(job_id)
+        if not pre_job:
+            await _notify(f"⚠️ Задача #{job_id} не найдена.")
+            return False
+        pre_wd = Path(pre_job.work_dir) if pre_job.work_dir else self.make_work_dir(job_id)
+        if not (pre_wd / "voice_clean_48k.wav").is_file():
+            await _notify(
+                f"⚠️ У задачи #{job_id} нет закэшированного голоса (`voice_clean_48k.wav`). "
+                f"Запусти «🎙 Озвучка + 12 кадров»."
+            )
+            return False
+
+        ok, att, unit_name, res_path = await self._claim_or_notify(
+            job_id,
+            ("scene_failed", "preview_ready", "script_edit", "failed"),
+            "previewing",
+            "rscene",
+            _notify,
+        )
+        if not ok:
+            return False
+
+        job = await self.st.get_video_job(job_id)
+        assert job is not None
+        wd = Path(job.work_dir)
+        await bot.send_message(
+            chat_id,
+            f"🔄 Видео #{job_id}: пересобираю сцену Canvas v2 через Opus "
+            f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
+            parse_mode="HTML",
+        )
+        payload = {
+            "media_paths": job.media_paths(),
+            "pad_rel_db": -18.5,
+            "use_opus": self.use_opus,
+        }
+        try:
+            async with GLOBAL_WORKER_SEM:
+                await self.runner.launch(
+                    unit_name=unit_name,
+                    step="rebuild-scene",
+                    work_dir=wd,
+                    request_payload=payload,
+                    result_path=res_path,
+                    private_network=False,
+                    live_tts=False,
+                    memory_max="768M",
+                    runtime_max_sec=500,
+                )
+        except Exception as exc:
+            await self.st.update_video_job(job_id, state="scene_failed", unit_name="", error_text=str(exc)[:350])
+            sent = await bot.send_message(
+                chat_id,
+                f"⚠️ Не удалось запустить пересборку сцены #{job_id}: {str(exc)[:220]}",
+                reply_markup=_kb_scene_failed(job_id),
+            )
+            await self.st.update_video_job_if_state(job_id, ("scene_failed",), card_msg_id=sent.message_id)
+            return False
+
+        _track_task(self._await_preview_pipeline(bot, chat_id, job_id, att, unit_name, res_path, stage="rscene"))
+        return True
+
+    async def _fail_to_scene_failed(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job_id: int,
+        err: str,
+        *,
+        extra_fields: dict[str, Any] | None = None,
+    ) -> None:
+        fields: dict[str, Any] = {
+            "state": "scene_failed",
+            "scene_source": "scene_failed",
+            "unit_name": "",
+            "error_text": err[:350],
+        }
+        if extra_fields:
+            fields.update({k: v for k, v in extra_fields.items() if v})
+        if await self.st.update_video_job_if_state(job_id, ("previewing",), **fields):
+            sent = await bot.send_message(
+                chat_id,
+                f"⚠️ <b>Видео #{job_id}: Opus не смог собрать сцену Canvas</b>\n"
+                f"<i>{html.escape(err[:280])}</i>\n\n"
+                f"Молчаливый шаблон отключён. Озвучка уже сохранена в кэше — нажми кнопку ниже, "
+                f"чтобы пересобрать только сцену за <b>$0.00 TTS</b>.",
+                parse_mode="HTML",
+                reply_markup=_kb_scene_failed(job_id),
+            )
+            await self.st.update_video_job_if_state(job_id, ("scene_failed",), card_msg_id=sent.message_id)
 
     async def _await_preview_pipeline(
         self,
@@ -692,15 +939,15 @@ class VideoFlowContext:
             wd = Path(job.work_dir)
             meta = dict(gen_meta or {})
 
-            if stage == "pgen":
-                gen_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=500.0)
+            if stage in ("pgen", "rscene"):
+                gen_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=550.0)
                 tts_cost = float(gen_res.get("cost_usd") or 0.0)
                 tts_chars = int(gen_res.get("tts_chars") or 0)
                 if tts_cost > 0 or tts_chars > 0:
                     await self.st.record_cost(
                         job.channel_id or 0,
                         job.user_id,
-                        bool(gen_res.get("ok")),
+                        bool(gen_res.get("ok")) or bool(gen_res.get("audio_cached")),
                         0, 0, 0,
                         cost_usd=tts_cost,
                         kind="video_tts",
@@ -711,8 +958,25 @@ class VideoFlowContext:
                 if not job or job.state != "previewing":
                     return
                 if not gen_res.get("ok"):
-                    err = str(gen_res.get("error") or "Сбой preview-gen")[:350]
-                    if await self.st.update_video_job_if_state(
+                    err = str(gen_res.get("error") or f"Сбой {stage}")[:350]
+                    has_cached_audio = (
+                        gen_res.get("status") == "scene_failed"
+                        or bool(gen_res.get("audio_cached"))
+                        or stage == "rscene"
+                        or (wd / "voice_clean_48k.wav").is_file()
+                    )
+                    if has_cached_audio:
+                        await self._fail_to_scene_failed(
+                            bot,
+                            chat_id,
+                            job_id,
+                            err,
+                            extra_fields={
+                                "tts_path": str(gen_res.get("tts_path") or ""),
+                                "align_path": str(gen_res.get("align_path") or ""),
+                            },
+                        )
+                    elif await self.st.update_video_job_if_state(
                         job_id, ("previewing",), state="script_edit", unit_name="", error_text=err
                     ):
                         await bot.send_message(
@@ -728,9 +992,9 @@ class VideoFlowContext:
                 if not await self.st.update_video_job_if_state(
                     job_id,
                     ("previewing",),
-                    tts_path=str(gen_res.get("tts_path") or ""),
-                    align_path=str(gen_res.get("align_path") or ""),
-                    preview_mp3_path=str(gen_res.get("preview_mp3") or ""),
+                    tts_path=str(gen_res.get("tts_path") or job.tts_path or ""),
+                    align_path=str(gen_res.get("align_path") or job.align_path or ""),
+                    preview_mp3_path=str(gen_res.get("preview_mp3") or job.preview_mp3_path or ""),
                     scene_source=str(gen_res.get("scene_source") or ""),
                     unit_name=unit_name,
                     result_path=str(res_path),
@@ -748,21 +1012,18 @@ class VideoFlowContext:
                         runtime_max_sec=180,
                     )
                 except Exception as exc:
-                    await self.st.update_video_job_if_state(
-                        job_id, ("previewing",), state="script_edit", unit_name="", error_text=str(exc)[:350]
-                    )
-                    await bot.send_message(
-                        chat_id,
-                        f"⚠️ Видео #{job_id}: сбой запуска префлайта — {str(exc)[:220]}",
-                        reply_markup=_kb_retry_step(job_id, "preview"),
-                    )
+                    await self._fail_to_scene_failed(bot, chat_id, job_id, f"Сбой запуска префлайта: {str(exc)[:220]}")
                     return
                 stage = "sheet"
 
             if stage == "repair":
-                rep_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=320.0)
+                rep_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=240.0)
                 job = await self.st.get_video_job(job_id)
                 if not job or job.state != "previewing":
+                    return
+                if not rep_res.get("ok") or rep_res.get("status") == "scene_failed":
+                    err = str(rep_res.get("error") or "Self-repair Opus не прошёл")[:350]
+                    await self._fail_to_scene_failed(bot, chat_id, job_id, err)
                     return
                 if rep_res.get("scene_source"):
                     meta["scene_source"] = rep_res["scene_source"]
@@ -833,6 +1094,10 @@ class VideoFlowContext:
                     job = await self.st.get_video_job(job_id)
                     if not job or job.state != "previewing":
                         return
+                    if not rep_res.get("ok") or rep_res.get("status") == "scene_failed":
+                        err_rep = str(rep_res.get("error") or f"Self-repair Opus не прошёл ({err_txt[:140]})")[:350]
+                        await self._fail_to_scene_failed(bot, chat_id, job_id, err_rep)
+                        return
                     if rep_res.get("scene_source"):
                         meta["scene_source"] = rep_res["scene_source"]
                     if rep_res.get("warning"):
@@ -867,7 +1132,14 @@ class VideoFlowContext:
                 pf_obj = pf_res.get("preflight") or {}
                 if not pf_res.get("ok"):
                     err = "; ".join(str(x) for x in (pf_obj.get("errors") or [pf_res.get("error") or "preflight failed"])[:4])
-                    if await self.st.update_video_job_if_state(
+                    if (wd / "voice_clean_48k.wav").is_file():
+                        await self._fail_to_scene_failed(
+                            bot,
+                            chat_id,
+                            job_id,
+                            f"Префлайт не пройден даже после self-repair — {err[:240]}",
+                        )
+                    elif await self.st.update_video_job_if_state(
                         job_id, ("previewing",), state="script_edit", unit_name="", error_text=err[:350]
                     ):
                         await bot.send_message(
@@ -889,6 +1161,14 @@ class VideoFlowContext:
                 await self._deliver_preview_bundle(bot, chat_id, job_id, meta=meta, pf=pf_obj)
         except Exception as exc:
             log.exception("_await_preview_pipeline failed for job #%d", job_id)
+            cur_job = await self.st.get_video_job(job_id)
+            has_audio = bool(cur_job and cur_job.work_dir and (Path(cur_job.work_dir) / "voice_clean_48k.wav").is_file())
+            if has_audio:
+                try:
+                    await self._fail_to_scene_failed(bot, chat_id, job_id, f"Внутренний сбой превью — {str(exc)[:200]}")
+                    return
+                except Exception:
+                    pass
             await self.st.update_video_job_if_state(
                 job_id, ("previewing",), state="script_edit", unit_name="", error_text=str(exc)[:350]
             )
@@ -1030,6 +1310,65 @@ class VideoFlowContext:
         _track_task(self._await_revoice(bot, chat_id, job_id, unit_name, res_path))
         return True
 
+    async def start_reroll_voice_step(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job_id: int,
+        *,
+        seed: int | None = None,
+    ) -> bool:
+        """Синтезирует новый дубль голоса с другим `seed` + time-warp (БЕЗ перезапуска Opus)."""
+        async def _notify(txt: str) -> None:
+            await bot.send_message(chat_id, txt)
+
+        ok, att, unit_name, res_path = await self._claim_or_notify(
+            job_id, ("preview_ready",), "revoicing", "revoice", _notify
+        )
+        if not ok:
+            return False
+
+        job = await self.st.get_video_job(job_id)
+        assert job is not None
+        wd = Path(job.work_dir)
+        live = _is_live_tts_enabled()
+        picked_seed = int(seed) if seed is not None else random.SystemRandom().randint(1, 2_147_483_647)
+        await bot.send_message(
+            chat_id,
+            f"🎲 Видео #{job_id}: пишу другой дубль голоса (<code>seed={picked_seed}</code>) "
+            f"и подгоняю тайминг через time-warp без Opus{'' if live else ' [MOCK $0]'}…",
+            parse_mode="HTML",
+        )
+        payload = {
+            "stress_spec": "",
+            "seed": picked_seed,
+            "tts_model": job.tts_model or DEFAULT_TTS_MODEL,
+            "voice_profile": "clone_clean",
+            "pad_rel_db": -18.5,
+            "job_overrides": job.job_overrides(),
+            "overrides_path": str(self.overrides_path) if self.overrides_path else None,
+        }
+        try:
+            async with GLOBAL_WORKER_SEM:
+                await self.runner.launch(
+                    unit_name=unit_name,
+                    step="revoice",
+                    work_dir=wd,
+                    request_payload=payload,
+                    result_path=res_path,
+                    private_network=False,
+                    live_tts=live,
+                    memory_max="768M",
+                    runtime_max_sec=180,
+                )
+        except Exception as exc:
+            await self.st.update_video_job(job_id, state="preview_ready", unit_name="", error_text=str(exc)[:350])
+            await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: не удалось запустить новый дубль — {exc}")
+            return False
+
+        _track_task(self._await_revoice(bot, chat_id, job_id, unit_name, res_path))
+        return True
+
     async def _await_revoice(self, bot: Bot, chat_id: int, job_id: int, unit_name: str, res_path: Path) -> None:
         try:
             res = await self.runner.wait_result(unit_name, res_path, max_wait_s=210.0)
@@ -1074,12 +1413,21 @@ class VideoFlowContext:
             ):
                 return
             ov = res.get("override_result") or {}
-            if ov.get("scope") == "job_only":
-                scope_note = f"🛡 Слово <code>{html.escape(str(ov.get('key', ''))[:40])}</code> — омограф: применено <b>только к задаче #{job_id}</b> (глобальный YAML не тронут)."
-            elif ov.get("written"):
-                scope_note = f"💾 Записано в <code>ru_stress_overrides.yaml</code>: <code>{html.escape(str(ov.get('spec', ''))[:40])}</code>."
+            is_reroll = (res.get("mode") == "reroll") or (not ov and res.get("seed") is not None)
+            if is_reroll:
+                seed_lbl = res.get("seed")
+                scope_note = f"🎲 Новый дубль голоса (<code>seed={html.escape(str(seed_lbl))}</code>) — словарь ударений не менялся."
+                audio_title = f"Превью #{job_id} (дубль seed={seed_lbl})"
+                head_lbl = f"🎲 <b>Новый дубль аудио #{job_id}</b>"
             else:
-                scope_note = f"ℹ️ Словарь уже содержал <code>{html.escape(str(ov.get('spec', ''))[:40])}</code>."
+                if ov.get("scope") == "job_only":
+                    scope_note = f"🛡 Слово <code>{html.escape(str(ov.get('key', ''))[:40])}</code> — омограф: применено <b>только к задаче #{job_id}</b> (глобальный YAML не тронут)."
+                elif ov.get("written"):
+                    scope_note = f"💾 Записано в <code>ru_stress_overrides.yaml</code>: <code>{html.escape(str(ov.get('spec', ''))[:40])}</code>."
+                else:
+                    scope_note = f"ℹ️ Словарь уже содержал <code>{html.escape(str(ov.get('spec', ''))[:40])}</code>."
+                audio_title = f"Превью #{job_id} (revoice)"
+                head_lbl = f"🎙 <b>Обновлённое аудио #{job_id}</b>"
 
             ratio = float(res.get("warp_match_ratio") or 1.0)
             warp_note = (
@@ -1091,15 +1439,15 @@ class VideoFlowContext:
             job_fresh = await self.st.get_video_job(job_id)
             tot_cost = job_fresh.cost_usd if job_fresh else tts_cost
             cap = (
-                f"🎙 <b>Обновлённое аудио #{job_id}</b> ({float(res.get('duration_s') or 0):.1f}с{warp_note})\n"
+                f"{head_lbl} ({float(res.get('duration_s') or 0):.1f}с{warp_note})\n"
                 f"{scope_note}\n"
-                f"Суммарный TTS: <b>${tot_cost:.4f}</b>"
+                f"Суммарный расход: <b>${tot_cost:.4f}</b>"
             )
             if mp3_p.is_file():
                 sent = await bot.send_audio(
                     chat_id,
                     audio=FSInputFile(str(mp3_p)),
-                    title=f"Превью #{job_id} (revoice)",
+                    title=audio_title,
                     performer=f"clone_clean · {job.tts_model}",
                     caption=cap,
                     parse_mode="HTML",
@@ -1320,7 +1668,7 @@ class VideoFlowContext:
                     return
                 await self._supply_missing_source_and_retry(primary, messages, replied_job, raw_text, has_photos)
                 return
-            if replied_job is not None and replied_job.state in ("script_edit", "preview_ready"):
+            if replied_job is not None and replied_job.state in ("script_edit", "preview_ready", "scene_failed"):
                 if _ACK_NOISE_RE.match(raw_text):
                     await primary.answer(
                         f"👍 Задача <b>#{replied_job.id}</b> ждёт кнопку или содержательную правку.",
@@ -1454,7 +1802,7 @@ class VideoFlowContext:
                 message.bot,
                 message.chat.id,
                 job.id,
-                allowed_from=("script_edit", "preview_ready"),
+                allowed_from=("script_edit", "preview_ready", "scene_failed"),
                 literal_text=m_lit.group(1).strip(),
             )
             return
@@ -1463,7 +1811,7 @@ class VideoFlowContext:
             message.bot,
             message.chat.id,
             job.id,
-            allowed_from=("script_edit", "preview_ready"),
+            allowed_from=("script_edit", "preview_ready", "scene_failed"),
             edit_instruction=raw_text,
         )
 
@@ -1487,7 +1835,9 @@ class VideoFlowContext:
                 elif job.state == "revoicing":
                     _track_task(self._await_revoice(bot, job.user_id, job.id, unit, res_p))
                 elif job.state == "previewing":
-                    if "-repair-" in unit:
+                    if "-rscene-" in unit:
+                        stage = "rscene"
+                    elif "-repair-" in unit:
                         stage = "repair"
                     elif "-sheetr-" in unit:
                         stage = "sheet_r"
@@ -1500,8 +1850,11 @@ class VideoFlowContext:
                 continue
 
             # Юнит мёртв и result.json нет — мягкий откат в безопасное состояние
+            has_cached_voice = bool(job.work_dir and (Path(job.work_dir) / "voice_clean_48k.wav").is_file())
             if job.state in ("rendering", "revoicing") and (job.sheet_path or job.preview_mp3_path):
                 new_state = "preview_ready"
+            elif job.state == "previewing" and has_cached_voice:
+                new_state = "scene_failed"
             elif job.state == "previewing" and job.script_dict():
                 new_state = "script_edit"
             else:
@@ -1510,7 +1863,14 @@ class VideoFlowContext:
             await self.st.update_video_job(job.id, state=new_state, unit_name="", error_text=err)
             report.append({"job_id": job.id, "prev_state": job.state, "action": f"rolled_back:{new_state}", "unit": unit})
             try:
-                kb = _kb_preview_ready(job.id) if new_state == "preview_ready" else (_kb_script_edit(job.id) if new_state == "script_edit" else None)
+                if new_state == "preview_ready":
+                    kb = _kb_preview_ready(job.id)
+                elif new_state == "scene_failed":
+                    kb = _kb_scene_failed(job.id)
+                elif new_state == "script_edit":
+                    kb = _kb_script_edit(job.id)
+                else:
+                    kb = None
                 await bot.send_message(
                     job.user_id,
                     f"♻️ После перезапуска задача <b>#{job.id}</b> переведена из <code>{job.state}</code> "
@@ -1641,11 +2001,23 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
+        if action == "rebuild_scene":
+            await cq.answer("Пересобираю сцену ($0.00 TTS)…")
+            if await ctx.start_rebuild_scene_step(cq.bot, chat_id, job_id):
+                await _safe_edit_markup(cq.message, kb=None)
+            return
+
+        if action == "reroll":
+            await cq.answer("Пишу другой дубль голоса…")
+            if await ctx.start_reroll_voice_step(cq.bot, chat_id, job_id):
+                await _safe_edit_markup(cq.message, kb=None)
+            return
+
         if action == "edit":
             # Атомарный CAS: нельзя сбрасывать активный `rendering`/`revoicing` или воскрешать `done`/`cancelled`!
             ok, _, reason = await ctx.st.claim_video_job_transition(
                 job_id,
-                ("script_edit", "preview_ready", "failed"),
+                ("script_edit", "preview_ready", "scene_failed", "failed"),
                 "script_edit",
                 check_global_busy=False,
                 bump_attempt=False,
