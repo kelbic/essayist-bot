@@ -820,13 +820,14 @@ class VideoFlowContext:
         wd = Path(job.work_dir)
         live = _is_live_tts_enabled()
         live_flux = _is_live_flux_enabled() and self.enable_flux
-        real_cnt = len(job.media_paths())
-        est_flux = 0 if real_cnt >= 2 else (1 if real_cnt == 1 else 2)
-        flux_note = f" + {est_flux} Flux-подл." if (self.enable_flux and est_flux > 0) else ""
+        sp = script.get("stage_plan") if isinstance(script.get("stage_plan"), dict) else {}
+        zone_cnt = max(4, min(5, len(sp.get("zones") or [])))
+        est_flux = zone_cnt if self.enable_flux else 0
+        flux_note = f" + до {est_flux} Flux-сцен" if (self.enable_flux and est_flux > 0) else ""
         await bot.send_message(
             chat_id,
             f"🎙 Видео #{job_id}: синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
-            f"{'' if live else ' [MOCK $0]'}{flux_note}, строю 2.5D-сцену и контакт-лист 12 кадров…",
+            f"{'' if live else ' [MOCK $0]'}{flux_note}, строю Art-First 2.5D-сцену и контакт-лист 12 кадров…",
             parse_mode="HTML",
         )
         payload = {
