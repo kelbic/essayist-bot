@@ -78,6 +78,118 @@ def _count_content_words(text: str) -> int:
     cleaned = _BRACKET_HDR_RE.sub(" ", cleaned)
     return len(_WORD_TOK_RE.findall(cleaned))
 
+
+# Явные новостные / фактологические якоря для умного гейта авто-OSINT (без URL, `$0.00`).
+# Исключаем бытовые зарисовки, шутки, мемы и абстрактные рассуждения («100 лет назад», «про ИИ»).
+_OSINT_TICKER_RE = re.compile(r"(?<![A-Za-z0-9])\$[A-Z]{2,8}\b")
+_OSINT_HANDLE_RE = re.compile(r"(?<!\S)@[A-Za-z0-9_]{3,32}\b")
+_OSINT_MONEY_RE = re.compile(
+    r"(?:\$\s*\d|\d[\d\s.,]*\s*(?:млрд|млн|трлн|тыс\.?\s*(?:долл\w*|руб\w*|евро|btc|eth|монет\w*)|"
+    r"доллар\w*|евро|billion|million|trillion|usd|usdt|usdc|btc|eth|sol|€|₽|£)\b|"
+    r"\$\d[\d.,]*[bmkBMK]\b)",
+    re.I,
+)
+_OSINT_VERSION_OR_BILL_RE = re.compile(
+    r"\b(?:gpt[-\s]?\d|claude\s+\d|claude\s+(?:opus|sonnet|haiku)|gemini\s+\d|llama\s*\d|"
+    r"qwen\s*\d|deepseek[-\s]?[rv]\d|grok[-\s]?\d|sora\s*\d|o[134][-\s]?(?:mini|pro|high)?|"
+    r"v\d+\.\d+(?:\.\d+)?|sb[-\s]?\d{2,4}|hr[-\s]?\d{2,4}|ab[-\s]?\d{2,4}|"
+    r"eip[-\s]?\d{2,5}|bip[-\s]?\d{2,4}|cve-\d{4}-\d+|raise\s+act|ai\s+act|"
+    r"starship|falcon\s*9|voyager[-\s]?[12]|artemis\s*[iv\d]+|jwst|chandra)\b",
+    re.I,
+)
+_OSINT_DATE_RE = re.compile(
+    r"(?:\b(?:19[5-9]\d|20[12]\d)\b|"
+    r"\b\d{1,2}\s+(?:январ|феврал|март|апрел|ма[яй]|июн|июл|август|сентябр|октябр|ноябр|декабр|"
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|"
+    r"sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\w*|"
+    r"\bq[1-4]\s*20\d{2}\b|\b20\d{2}-\d{2}-\d{2}\b)",
+    re.I,
+)
+_OSINT_ENTITY_RE = re.compile(
+    r"\b(?:anthropic|openai|deepmind|google|alphabet|meta|apple|microsoft|nvidia|tesla|spacex|"
+    r"amazon|aws|oracle|intel|amd|tsmc|asml|xai|mistral|perplexity|cursor|hugging\s*face|"
+    r"binance|coinbase|kraken|bybit|okx|polymarket|kalshi|blackrock|fidelity|tether|circle|"
+    r"ripple|solana|ethereum|bitcoin|arbitrum|optimism|uniswap|aave|chainlink|hyperliquid|"
+    r"segwit|galaxy\s+research|arkham|nasa|esa|cern|darpa|pentagon|fed|sec|cftc|doj|fbi|"
+    r"антропик\w*|оупен\s*эй\s*ай|дипмайнд\w*|гугл\w*|эппл|майкрософт\w*|нвиди[аия]|"
+    r"тесл[аеуы]|спейс\s*икс|амазон\w*|бинанс\w*|коинбейс\w*|полимаркет\w*|блэкрок\w*|"
+    r"тезер\w*|солан[аеуы]|эфир(?:иум\w*)?|биткоин\w*|биткойн\w*|сегвит\w*|наса|цб\s+рф|"
+    r"фрс|минфин\w*|пентагон\w*|кремл\w*|вояджер\w*|роскосмос\w*|яндекс\w*|сбер\w*|телеграм\w*|"
+    r"маск\w*|альтман\w*|амоде[йи]\w*|дуров\w*|бутерин\w*|трамп\w*|пауэлл\w*|цукерберг\w*|хуанг\w*)\b",
+    re.I,
+)
+_OSINT_ACRONYM_RE = re.compile(
+    r"\b(?:NASA|ESA|CERN|DARPA|MIT|SEC|CFTC|FTC|FDA|FBI|DOJ|IPO|ETF|FOMC|ECB|IMF|WHO|NATO|UN|"
+    r"BTC|ETH|SOL|XRP|BNB|DOGE|TON|USDT|USDC|GDP|CPI|PPI|AGI|ASI|GPU|TPU|API|SDK|"
+    r"НАСА|МКС|РАН|ФРС|ЕЦБ|МВФ|ВТО|ФАС|ФБР|ЦРУ|ВОЗ|ВВП|ИПЦ)\b"
+)
+_OSINT_NEWS_VERB_RE = re.compile(
+    r"\b(?:just\s+in|breaking|молния|срочно|официально|законопроект\w*|приговорил\w*|"
+    r"оштрафовал\w*|запустил\w*|выпустил\w*|анонсировал\w*|представил\w*|поглотил\w*|"
+    r"привл[её]к\w*\s+\d|инвестировал\w*|уволил\w*|уш[её]л\s+в\s+отставку|подал\w*\s+(?:в\s+суд|иск)|"
+    r"взломал\w*|похитил\w*|вывел\w*\s+\d|пожертвова\w*|опубликовал\w*\s+(?:отч[её]т|исследовани\w*)|"
+    r"pledges?|announced?|launched?|acquired?|raised\s+\$|sued|indicted|fined|hacked|"
+    r"released?|resigned|filed\s+(?:a\s+)?lawsuit|donat(?:e|ed|ing))\b",
+    re.I,
+)
+_OSINT_FACT_QUERY_RE = re.compile(
+    r"\b(?:проверь|найди\s+факт\w*|что\s+известно|правда\s+ли|фактчек\w*|fact[\s-]?check|"
+    r"кто\s+такой|сколько\s+стоит|когда\s+вышел|найди\s+источник)\b",
+    re.I,
+)
+_OSINT_TWO_PROPER_RE = re.compile(
+    r"(?:(?<=[,;:\s(«\"])|^)[A-ZА-ЯЁ][a-zа-яё]{2,}\s+[A-ZА-ЯЁ][a-zа-яё]{2,}\b"
+)
+_OSINT_COMMON_FIRST_WORDS = frozenset({
+    "сто", "мой", "моя", "моё", "мои", "наш", "наша", "ваш", "это", "эти", "этот", "эта",
+    "вот", "как", "что", "кто", "где", "когда", "почему", "если", "хотя", "потом", "теперь",
+    "раньше", "сегодня", "вчера", "завтра", "кажется", "вообще", "просто", "реально", "кстати",
+    "люди", "человек", "каждый", "всегда", "никогда", "иногда", "обычно", "конечно",
+    "the", "this", "that", "these", "those", "when", "what", "why", "how", "just", "every",
+    "some", "many", "most", "people", "today", "maybe", "never", "always",
+})
+
+
+def should_auto_enrich_short_source(text: str, *, has_url: bool = False) -> tuple[bool, str]:
+    """Умный `$0.00` гейт авто-OSINT для коротких постов (`3..49` слов).
+
+    Возвращает `(нужен_ли_поиск, причина)`.
+    - Посты с распакованным URL, оставшиеся короткими, получают `url_context`.
+    - Посты БЕЗ URL допускаются в веб-поиск ТОЛЬКО при наличии реального новостного/фактологического
+      якоря (тикер `$BTC`, `@handle`, сумма/валюта, версия модели/законопроект/миссия, дата/год,
+      имя компании/протокола/персоны, явный новостной глагол или запрос фактов).
+    - Самодостаточные шутки, мемы, ирония и бытовые наблюдения (даже с «100 лет» или «ИИ») пропускаются (`$0.00`).
+    """
+    clean = _BRACKET_HDR_RE.sub(" ", _URL_STRIP_RE.sub(" ", text or "")).strip()
+    wc = _count_content_words(clean)
+    if wc < 3 or wc >= SHORT_SOURCE_ENRICH_MAX_WORDS:
+        return False, "word_count"
+    if has_url:
+        return True, "url_context"
+    if _OSINT_FACT_QUERY_RE.search(clean):
+        return True, "fact_query"
+    if _OSINT_TICKER_RE.search(clean):
+        return True, "ticker"
+    if _OSINT_HANDLE_RE.search(clean):
+        return True, "handle"
+    if _OSINT_MONEY_RE.search(clean):
+        return True, "money_or_crypto_amount"
+    if _OSINT_VERSION_OR_BILL_RE.search(clean):
+        return True, "version_or_bill"
+    if _OSINT_ENTITY_RE.search(clean):
+        return True, "known_entity"
+    if _OSINT_ACRONYM_RE.search(clean):
+        return True, "institutional_acronym"
+    if _OSINT_DATE_RE.search(clean):
+        return True, "explicit_date_or_year"
+    if _OSINT_NEWS_VERB_RE.search(clean):
+        return True, "news_event_verb"
+    for m in _OSINT_TWO_PROPER_RE.finditer(clean):
+        first_tok = m.group(0).split()[0].lower()
+        if first_tok not in _OSINT_COMMON_FIRST_WORDS:
+            return True, "proper_name_pair"
+    return False, "no_news_anchor"
+
 # Глобальный семафор поверх атомарной SQLite-блокировки (`BEGIN IMMEDIATE`).
 GLOBAL_WORKER_SEM = asyncio.Semaphore(1)
 
@@ -575,12 +687,16 @@ class VideoFlowContext:
                 return ""
 
         wc = _count_content_words(text_for_check)
-        if wc < 3 or wc >= SHORT_SOURCE_ENRICH_MAX_WORDS:
+        need_osint, gate_reason = should_auto_enrich_short_source(text_for_check, has_url=has_url)
+        if not need_osint:
+            if 3 <= wc < SHORT_SOURCE_ENRICH_MAX_WORDS:
+                log.info("Видео #%d: авто-OSINT пропущен ($0.00, wc=%d, reason=%s)", job.id, wc, gate_reason)
             return ""
 
         await bot.send_message(
             chat_id,
-            f"🔎 Видео #{job.id}: короткий пост ({wc} слов) — добираю проверенную фактуру веб-поиском (~$0.003)…",
+            f"🔎 Видео #{job.id}: короткий пост ({wc} слов, якорь: <code>{gate_reason}</code>) — добираю проверенную фактуру веб-поиском (~$0.003)…",
+            parse_mode="HTML",
         )
         try:
             brief, s_cost, s_in, s_out = await self.enrich_short_cb(text_for_check)
@@ -700,7 +816,7 @@ class VideoFlowContext:
                     result_path=res_path,
                     private_network=False,
                     memory_max="768M",
-                    runtime_max_sec=300,
+                    runtime_max_sec=420,
                 )
         except Exception as exc:
             prev = "script_edit" if job.script_dict() else "choose_format"
@@ -718,7 +834,7 @@ class VideoFlowContext:
 
     async def _await_script(self, bot: Bot, chat_id: int, job_id: int, unit_name: str, res_path: Path) -> None:
         try:
-            res = await self.runner.wait_result(unit_name, res_path, max_wait_s=330.0)
+            res = await self.runner.wait_result(unit_name, res_path, max_wait_s=450.0)
             job = await self.st.get_video_job(job_id)
             if not job or job.state != "scripting":
                 return

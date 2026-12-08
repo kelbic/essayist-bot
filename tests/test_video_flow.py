@@ -1216,3 +1216,88 @@ async def test_dub_en_button_cas_cache_and_recovery(tmp_path: Path, monkeypatch:
     assert any(r["job_id"] == jid and r["action"] == "rolled_back:done" for r in rep)
     j_rec = await st.get_video_job(jid)
     assert j_rec is not None and j_rec.state == "done"
+
+
+@pytest.mark.asyncio
+async def test_smart_osint_gate_skips_jokes_and_keeps_news_anchors(tmp_path: Path) -> None:
+    # 1. Бытовые наблюдения / ирония / мемы (< 50 слов, без URL) -> пропуск авто-OSINT ($0.00!)
+    skip_cases = [
+        (
+            "Сто лет назад люди ворчали, что газеты испортят молодёжь, потом ругали телевизор, "
+            "потом интернет. Теперь на папирусе истории пишут, что ИИ отучит людей думать, "
+            "хотя большинство и раньше этим не увлекалось."
+        ),
+        "Мой кот каждое утро орёт в шесть часов, будто забыл, что я кормил его пять минут назад. Вот настоящий маркетинг подписки без кнопки отмены.",
+        "Каждый второй программист мечтает бросить всё и уехать разводить гусей, пока не узнает, что у гусей нет документации и отката версии.",
+        "Два слова",  # < 3 слов
+    ]
+    for txt in skip_cases:
+        need, reason = vf.should_auto_enrich_short_source(txt, has_url=False)
+        assert need is False, f"OSINT should skip self-contained text ({reason}): {txt!r}"
+
+    # 2. Реальные новостные якоря (< 50 слов, без URL) -> OSINT включён
+    keep_cases = [
+        ("Former Anthropic researcher pledges to donate 100% of his equity to charity.", False),
+        ("Биржа перевела $15 млрд в $BTC на восемь новых адресов.", False),
+        ("Вышла новая модель Claude Opus 4.6 с расширенным контекстом.", False),
+        ("Законопроект SB 53 прошёл голосование в марте 2026 года.", False),
+        ("Гэвин Вайнберг ушёл в отставку после спора о безопасности.", False),
+        ("Пост от @WuBlockchain про резервы крупной площадки.", False),
+        ("Правда ли, что телескоп зафиксировал выброс плазмы?", False),
+        ("Короткий твит со ссылкой без цифр.", True),  # has_url=True
+    ]
+    for txt, has_u in keep_cases:
+        need, reason = vf.should_auto_enrich_short_source(txt, has_url=has_u)
+        assert need is True, f"OSINT should trigger ({reason}): {txt!r}"
+
+    # 3. Интеграционно через start_script_step: ироничный пост из 33 слов НЕ вызывает enrich_short_cb!
+    st = store.Store(str(tmp_path / "gate.db"))
+    await st.init()
+    enrich_calls: list[str] = []
+
+    async def _fake_enrich(src: str):
+        enrich_calls.append(src)
+        return "Екатерина Рябова сказала...", 0.003, 100, 50
+
+    launched: list[dict] = []
+
+    class _MockRunner:
+        async def launch(self, **kw):
+            launched.append(kw)
+            Path(kw["result_path"]).write_text(json.dumps({
+                "ok": True, "status": "ok", "step": "script", "osint_enriched": False,
+                "script": {"voiceover_ru": "Тест.", "hud_title": "TEST", "beats": []},
+            }), encoding="utf-8")
+
+        async def wait_result(self, _u: str, res_p: Path, max_wait_s: float = 10.0):
+            return json.loads(Path(res_p).read_text("utf-8"))
+
+    class _DummyBot:
+        async def send_message(self, _cid: int, _text: str, **_kw):
+            return type("M", (), {"message_id": 1})()
+
+    ctx = vf.VideoFlowContext(
+        st=st, admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=_MockRunner(),  # type: ignore[arg-type]
+        jobs_dir=tmp_path / "jobs",
+        enrich_short_cb=_fake_enrich,
+        use_opus=False,
+    )
+    jid = await st.create_video_job(
+        user_id=ADMIN_ID,
+        source_text=skip_cases[0],
+        state="choose_format",
+    )
+    assert await ctx.start_script_step(_DummyBot(), ADMIN_ID, jid) is True  # type: ignore[arg-type]
+    if vf._BG_TASKS:
+        await asyncio.gather(*list(vf._BG_TASKS))
+    assert enrich_calls == []
+    assert launched and launched[0]["request_payload"]["osint_brief"] == ""
+    vc = await st.video_costs_since("2020-01-01T00:00:00+00:00")
+    assert vc["search_runs"] == 0 and vc["search_usd"] == 0.0
+
+    # 4. Проверяем гигиену OSINT-промпта в bot.py (запрет случайных журналистов/блогеров)
+    bot_src = (Path(__file__).resolve().parent.parent / "bot.py").read_text("utf-8")
+    assert "второстепенных журналистов" in bot_src and "авторов обзорных статей" in bot_src
