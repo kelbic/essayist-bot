@@ -233,13 +233,15 @@ def _is_live_cartoon_fal_enabled() -> bool:
 
 def _norm_theme(theme: Any) -> str:
     t = str(theme or "dark").strip().lower()
-    return t if t in ("dark", "paper", "cartoon") else "dark"
+    return t if t in ("dark", "paper", "cinema", "cartoon") else "dark"
 
 
 def _theme_badge(theme: Any) -> str:
     t = _norm_theme(theme)
     if t == "paper":
         return "📄 Бумага"
+    if t == "cinema":
+        return "🎬 Кино"
     if t == "cartoon":
         return "🎨 Мульт"
     return "🌌 Тёмный"
@@ -488,6 +490,10 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🇬🇧 EN · 📄 Paper", callback_data=f"vid:lang:{job_id}:en:paper"),
             ],
             [
+                InlineKeyboardButton(text="🇷🇺 RU · 🎬 Кино (~$0.19)", callback_data=f"vid:lang:{job_id}:ru:cinema"),
+                InlineKeyboardButton(text="🇬🇧 EN · 🎬 Cinema (~$0.19)", callback_data=f"vid:lang:{job_id}:en:cinema"),
+            ],
+            [
                 InlineKeyboardButton(text="🇷🇺 RU · 🎨 Мульт (~$0.66)", callback_data=f"vid:lang:{job_id}:ru:cartoon"),
                 InlineKeyboardButton(text="🇬🇧 EN · 🎨 Cartoon (~$0.66)", callback_data=f"vid:lang:{job_id}:en:cartoon"),
             ],
@@ -532,7 +538,11 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
     prev_btn_txt = (
         "🎨 Озвучка + 4 кадра (~$0.19)"
         if cur_theme == "cartoon"
-        else "🎙 Озвучка + 12 кадров (~$0.04)"
+        else (
+            "🎬 Озвучка + 4 кино-кадра (~$0.19)"
+            if cur_theme == "cinema"
+            else "🎙 Озвучка + 12 кадров (~$0.04)"
+        )
     )
     rows.extend(
         [
@@ -1154,16 +1164,28 @@ class VideoFlowContext:
         job_lang = "en" if str(getattr(job, "lang", "") or script.get("lang") or "ru").strip().lower() == "en" else "ru"
         job_theme = _norm_theme(getattr(job, "theme", "") or script.get("theme") or "dark")
         is_cartoon = job_theme == "cartoon"
-        live_flux = _is_live_cartoon_fal_enabled() if is_cartoon else (_is_live_flux_enabled() and self.enable_flux)
+        is_cinema = job_theme == "cinema"
+        live_flux = (
+            _is_live_cartoon_fal_enabled()
+            if (is_cartoon or is_cinema)
+            else (_is_live_flux_enabled() and self.enable_flux)
+        )
         sp = script.get("stage_plan") if isinstance(script.get("stage_plan"), dict) else {}
         zone_cnt = max(4, min(5, len(sp.get("zones") or [])))
-        est_flux = len(script.get("beats") or []) if is_cartoon else (zone_cnt if self.enable_flux else 0)
+        est_flux = len(script.get("beats") or []) if (is_cartoon or is_cinema) else (zone_cnt if self.enable_flux else 0)
         mq_cnt = len([q for q in (script.get("media_queries") or []) if str(q or "").strip()])
         if is_cartoon:
             await bot.send_message(
                 chat_id,
                 f"🎨 Видео #{job_id} (<b>Мульт · бумага</b>): синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
                 f"{'' if live else ' [MOCK $0]'} и рисую {max(3, est_flux)} milestone-кадра через <code>Google Nano Banana</code> (~$0.16)…",
+                parse_mode="HTML",
+            )
+        elif is_cinema:
+            await bot.send_message(
+                chat_id,
+                f"🎬 Видео #{job_id} (<b>Кино · 35mm + графика</b>): синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
+                f"{'' if live else ' [MOCK $0]'}, снимаю {max(3, est_flux)} кино-кадра через <code>Google Nano Banana</code> (~$0.16) и накладываю живую документальную анимацию…",
                 parse_mode="HTML",
             )
         else:
@@ -1288,7 +1310,7 @@ class VideoFlowContext:
                 memory_max="768M",
                 runtime_max_sec=500,
             )
-            if is_cartoon_rb and _is_live_cartoon_fal_enabled():
+            if (is_cartoon_rb or job_theme == "cinema") and _is_live_cartoon_fal_enabled():
                 rb_kwargs["live_flux"] = True
             async with GLOBAL_WORKER_SEM:
                 await self.runner.launch(**rb_kwargs)
@@ -1867,7 +1889,7 @@ class VideoFlowContext:
                 f"• Кадров Nano Banana: <b>{c_shots}</b> ({dur_s:.1f}с) · Расход сейчас: <b>{cost_s}</b>\n"
                 f"• Оживление <code>Veo 3.1 Lite 9:16</code> ({veo_sec}с, без аудио): <b>~${veo_est:.2f}</b>{note_blk}\n\n"
                 f"<i>Если стиль и кадры нравятся — жми «🎬 Оживить в видео». "
-                f"Не зашли кадры? Нажми «🔄 Перерисовать кадры (~$0.02)» — Veo ещё не оплачивался.</i>"
+                f"Не зашли кадры? Нажми «🔄 Перерисовать кадры (~$0.16)» — Veo ещё не оплачивался.</i>"
             )[:1020]
         else:
             caption = (
@@ -2998,7 +3020,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if lang_pick not in ("ru", "en"):
                 await cq.answer("Неверный язык", show_alert=True)
                 return
-            if theme_pick not in ("dark", "paper", "cartoon"):
+            if theme_pick not in ("dark", "paper", "cinema", "cartoon"):
                 theme_pick = "dark"
             if job.state not in ("choose_lang", "choose_format", "failed"):
                 await cq.answer(f"Выбор языка недоступен ({job.state})", show_alert=True)

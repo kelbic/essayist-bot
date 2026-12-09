@@ -1687,3 +1687,18 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     )
     assert "PrivateNetwork=no" in cmd_c
     assert "--live-veo" not in cmd_c  # в pytest защищено от платных вызовов!
+
+    # 8. Отдельный стиль `🎬 Кино` (`cinema`): кнопки в выборе стиля, 35mm Nano Banana кадры + Canvas 2D ($0 render)
+    jid_cin = await st.create_video_job(user_id=ADMIN_ID, source_text="Рынок новостроек Москвы", state="choose_format")
+    await cb_handler(_FakeCQ(f"vid:go:{jid_cin}"))
+    lang_cbs_cin = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
+    assert f"vid:lang:{jid_cin}:ru:cinema" in lang_cbs_cin and f"vid:lang:{jid_cin}:en:cinema" in lang_cbs_cin
+    await cb_handler(_FakeCQ(f"vid:lang:{jid_cin}:ru:cinema"))
+    await _drain_bg()
+    jcin = await st.get_video_job(jid_cin)
+    assert jcin is not None and jcin.lang == "ru" and jcin.theme == "cinema" and jcin.state == "script_edit"
+    assert runner.launches[-1]["request_payload"]["theme"] == "cinema"
+    kb_sc_cin = vf._kb_script_edit(jid_cin, script={"theme": "cinema"})
+    assert any("4 кино-кадра" in b.text for row in kb_sc_cin.inline_keyboard for b in row)
+    kb_pr_cin = vf._kb_preview_ready(jid_cin, theme="cinema")
+    assert any("Собрать MP4 ($0.00" in b.text for row in kb_pr_cin.inline_keyboard for b in row)
