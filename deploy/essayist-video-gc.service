@@ -1,0 +1,10 @@
+[Unit]
+Description=Essayist-bot safe video artifacts garbage collector
+After=local-fs.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/essayist-bot
+Nice=15
+IOSchedulingClass=idle
+ExecStart=/usr/bin/flock -n /run/essayist-video-gc.lock /root/twidgest-bot/venv/bin/python /root/essayist-bot/scripts/video_gc.py --scratch-hours 2 --cancelled-hours 24 --media-ttl-days 7 --purge-days 30 --max-jobs-mb 1024 --keep-recent 5 --warn-free-gb 5.0 --notify-low-disk
