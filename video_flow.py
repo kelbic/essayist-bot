@@ -548,6 +548,16 @@ def _kb_retry_step(job_id: int, step: str, *, label: str = "🔄 Повтори�
     )
 
 
+def _extract_script_voiceover(script: dict[str, Any] | None) -> str:
+    """Безопасно извлекает текст озвучки (`en` -> `voiceover_en`, `ru` -> `voiceover_ru`) без `'None'`."""
+    if not isinstance(script, dict):
+        return ""
+    lang_norm = "en" if str(script.get("lang") or "ru").strip().lower() == "en" else "ru"
+    cand = (script.get("voiceover_en") or script.get("voiceover_ru") or "") if lang_norm == "en" else (script.get("voiceover_ru") or "")
+    s = re.sub(r"\s+", " ", str(cand).strip())
+    return "" if s.lower() in {"none", "null", "n/a", "undefined"} else s
+
+
 def _format_script_card(
     job_id: int,
     script: dict[str, Any],
@@ -558,7 +568,7 @@ def _format_script_card(
 ) -> str:
     lang_norm = "en" if str(script.get("lang") or "ru").strip().lower() == "en" else "ru"
     lang_badge = "🇬🇧 EN" if lang_norm == "en" else "🇷🇺 RU"
-    vo = str((script.get("voiceover_en") or script.get("voiceover_ru")) if lang_norm == "en" else (script.get("voiceover_ru") or "")).strip()[:1400]
+    vo = _extract_script_voiceover(script)[:1400]
     wc = len(vo.split())
     hud = str(script.get("hud_title") or "CANVAS V2").strip()[:60]
     beats = list(script.get("beats") or [])
@@ -1056,9 +1066,17 @@ class VideoFlowContext:
             await self.st.update_video_job(job_id, state="choose_format", unit_name="")
             await bot.send_message(chat_id, f"⚠️ У задачи #{job_id} нет сценария.")
             return False
+        vo_chk = _extract_script_voiceover(script)
+        live = _is_live_tts_enabled()
+        if not vo_chk or (live and len(vo_chk.split()) < 4):
+            await self.st.update_video_job(job_id, state="script_edit", unit_name="")
+            await bot.send_message(
+                chat_id,
+                f"⚠️ У Видео #{job_id} пустой или слишком короткий текст озвучки ({len(vo_chk.split())} слов) — TTS не запущен ($0.00). Нажми «🔄 Другой угол» или пришли текст озвучки.",
+            )
+            return False
 
         wd = Path(job.work_dir)
-        live = _is_live_tts_enabled()
         live_flux = _is_live_flux_enabled() and self.enable_flux
         sp = script.get("stage_plan") if isinstance(script.get("stage_plan"), dict) else {}
         zone_cnt = max(4, min(5, len(sp.get("zones") or [])))

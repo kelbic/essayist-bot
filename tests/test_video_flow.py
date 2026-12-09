@@ -1589,3 +1589,18 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert "(~17с)" in card_warn
     assert "Риск удержания:" in card_warn
     assert "Бит 2 повторяет хук" in card_warn
+
+    # 5. Регресс EN `None` озвучки: карточка не печатает 'None', а start_preview_step не запускает TTS ($0.00)!
+    card_en_empty = vf._format_script_card(
+        1,
+        {"lang": "en", "hud_title": "SAHARA // AMAZON", "voiceover_en": None, "voiceover_ru": None, "beats": []},
+        assets_count=0,
+    )
+    assert "<blockquote>None</blockquote>" not in card_en_empty
+    jid_bad = await st.create_video_job(user_id=ADMIN_ID, source_text="test", state="script_edit", lang="en")
+    await st.update_video_job(jid_bad, script_json=json.dumps({"lang": "en", "voiceover_en": "None", "beats": []}))
+    before_l = len(runner.launches)
+    ok_prev = await ctx.start_preview_step(bot, ADMIN_ID, jid_bad)
+    assert ok_prev is False
+    assert len(runner.launches) == before_l
+    assert (await st.get_video_job(jid_bad)).state == "script_edit"
