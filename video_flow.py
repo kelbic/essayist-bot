@@ -1923,6 +1923,8 @@ class VideoFlowContext:
         notes: list[str] = []
         if meta.get("warning"):
             notes.append(f"⚠️ {html.escape(str(meta['warning'])[:180])}")
+        if str(meta.get("vlm_status") or "").startswith("WARN"):
+            notes.append("⚠️ VLM заметил расхождение кадра с текстом — проверь лист или поправь сцену («Сцена N: …»)")
         if pf.get("warnings"):
             notes.append("ℹ️ " + html.escape(", ".join(str(w) for w in pf["warnings"][:3])))
         note_blk = ("\n" + "\n".join(notes)) if notes else ""
