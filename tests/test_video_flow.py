@@ -1604,3 +1604,32 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert ok_prev is False
     assert len(runner.launches) == before_l
     assert (await st.get_video_job(jid_bad)).state == "script_edit"
+
+    # 6. Стиль `📒 Тетрадь` (`paper`): выбор при старте `vid:lang:<id>:ru:paper` + 1-клик тумблер `vid:theme:<id>`
+    jid_p = await st.create_video_job(user_id=ADMIN_ID, source_text="Зимой Земля ближе к Солнцу", state="choose_format")
+    await cb_handler(_FakeCQ(f"vid:go:{jid_p}"))
+    lang_cbs_p = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
+    assert f"vid:lang:{jid_p}:ru:paper" in lang_cbs_p and f"vid:lang:{jid_p}:en:paper" in lang_cbs_p
+    await cb_handler(_FakeCQ(f"vid:lang:{jid_p}:ru:paper"))
+    await _drain_bg()
+    jp = await st.get_video_job(jid_p)
+    assert jp is not None and jp.lang == "ru" and jp.theme == "paper" and jp.state == "script_edit"
+    assert runner.launches[-1]["request_payload"]["theme"] == "paper"
+    card_p = vf._format_script_card(jid_p, {**(jp.script_dict() or {}), "theme": "paper"}, assets_count=0)
+    assert "📒 Тетрадь" in card_p
+    # Переключатель `vid:theme:<id>` на script_edit мгновенно ($0.00, 0 воркеров) переключает paper -> dark
+    l_cnt = len(runner.launches)
+    await cb_handler(_FakeCQ(f"vid:theme:{jid_p}"))
+    assert len(runner.launches) == l_cnt
+    assert (await st.get_video_job(jid_p)).theme == "dark"
+    # На preview_ready с кэшем голоса `vid:theme:<id>` переключает обратно в paper и запускает rebuild-scene ($0.00 TTS!)
+    wd_p = Path(jp.work_dir)
+    wd_p.mkdir(parents=True, exist_ok=True)
+    (wd_p / "voice_clean_48k.wav").write_bytes(b"RIFF0000WAVE")
+    await st.update_video_job(jid_p, state="preview_ready")
+    await cb_handler(_FakeCQ(f"vid:theme:{jid_p}"))
+    await _drain_bg()
+    assert (await st.get_video_job(jid_p)).theme == "paper"
+    steps_p = [x["step"] for x in runner.launches[l_cnt:]]
+    assert steps_p and steps_p[0] == "rebuild-scene"
+    assert runner.launches[l_cnt]["request_payload"]["theme"] == "paper"

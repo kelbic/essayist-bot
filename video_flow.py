@@ -454,8 +454,12 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🇷🇺 Русский", callback_data=f"vid:lang:{job_id}:ru"),
-                InlineKeyboardButton(text="🇬🇧 English", callback_data=f"vid:lang:{job_id}:en"),
+                InlineKeyboardButton(text="🇷🇺 RU · 🌌 Тёмный", callback_data=f"vid:lang:{job_id}:ru"),
+                InlineKeyboardButton(text="🇬🇧 EN · 🌌 Dark", callback_data=f"vid:lang:{job_id}:en"),
+            ],
+            [
+                InlineKeyboardButton(text="🇷🇺 RU · 📒 Тетрадь", callback_data=f"vid:lang:{job_id}:ru:paper"),
+                InlineKeyboardButton(text="🇬🇧 EN · 📒 Paper", callback_data=f"vid:lang:{job_id}:en:paper"),
             ],
             [
                 InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vid:back_fmt:{job_id}"),
@@ -488,24 +492,34 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
             var_row.append(InlineKeyboardButton(text=f"{mark}{num_em} {short_lbl}", callback_data=cb_data))
         if len(var_row) >= 2:
             rows.append(var_row)
+    cur_theme = "paper" if str((script or {}).get("theme") or "dark").strip().lower() == "paper" else "dark"
+    theme_btn_txt = "🌌 Стиль: Тёмный ($0)" if cur_theme == "paper" else "📒 Стиль: Тетрадь ($0)"
     rows.extend(
         [
             [InlineKeyboardButton(text="🎙 Озвучка + 12 кадров (~$0.04)", callback_data=f"vid:prev:{job_id}")],
             [
+                InlineKeyboardButton(text=theme_btn_txt, callback_data=f"vid:theme:{job_id}"),
                 InlineKeyboardButton(text="🔄 Другой угол", callback_data=f"vid:angle:{job_id}"),
-                InlineKeyboardButton(text="📝 Конвертировать в эссе", callback_data=f"vid:essay:{job_id}"),
             ],
-            [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
+            [
+                InlineKeyboardButton(text="📝 Конвертировать в эссе", callback_data=f"vid:essay:{job_id}"),
+                InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
+            ],
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _kb_preview_ready(job_id: int) -> InlineKeyboardMarkup:
+def _kb_preview_ready(job_id: int, *, theme: str = "dark") -> InlineKeyboardMarkup:
+    cur_theme = "paper" if str(theme or "dark").strip().lower() == "paper" else "dark"
+    flip_lbl = "🌌 В Тёмный ($0 TTS)" if cur_theme == "paper" else "📒 В Тетрадь ($0 TTS)"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🚀 Собрать MP4 ($0.00, ~90с)", callback_data=f"vid:render:{job_id}")],
-            [InlineKeyboardButton(text="🎲 Другой дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}")],
+            [
+                InlineKeyboardButton(text=flip_lbl, callback_data=f"vid:theme:{job_id}"),
+                InlineKeyboardButton(text="🎲 Дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}"),
+            ],
             [
                 InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
                 InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
@@ -568,6 +582,8 @@ def _format_script_card(
 ) -> str:
     lang_norm = "en" if str(script.get("lang") or "ru").strip().lower() == "en" else "ru"
     lang_badge = "🇬🇧 EN" if lang_norm == "en" else "🇷🇺 RU"
+    theme_norm = "paper" if str(script.get("theme") or "dark").strip().lower() == "paper" else "dark"
+    theme_badge = "📒 Тетрадь" if theme_norm == "paper" else "🌌 Тёмный"
     vo = _extract_script_voiceover(script)[:1400]
     wc = len(vo.split())
     hud = str(script.get("hud_title") or "CANVAS V2").strip()[:60]
@@ -640,7 +656,7 @@ def _format_script_card(
     )
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
-        f"🎬 <b>Видео #{job_id} · {lang_badge} · Шаг 1/3 — Сценарий</b>{active_var_badge}\n"
+        f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · Шаг 1/3 — Сценарий</b>{active_var_badge}\n"
         f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{vfit_warn}{ret_line}\n\n"
         f"<b>Озвучка (<code>clone_clean · v2</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
@@ -911,13 +927,16 @@ class VideoFlowContext:
         else:
             mode_lbl = "пишу сценарий и план 5–6 сцен"
         job_lang = "en" if str(getattr(job, "lang", "ru") or "ru").strip().lower() == "en" else "ru"
+        job_theme = "paper" if str(getattr(job, "theme", "dark") or "dark").strip().lower() == "paper" else "dark"
         lang_tag = "🇬🇧 EN" if job_lang == "en" else "🇷🇺 RU"
-        await bot.send_message(chat_id, f"✍️ Видео #{job_id} ({lang_tag}): {mode_lbl}…")
+        theme_tag = "📒 Тетрадь" if job_theme == "paper" else "🌌 Тёмный"
+        await bot.send_message(chat_id, f"✍️ Видео #{job_id} ({lang_tag} · {theme_tag}): {mode_lbl}…")
 
         media_paths = job.media_paths()
         payload = {
             "source_text": job.source_text,
             "lang": job_lang,
+            "theme": job_theme,
             "osint_brief": osint_brief,
             "angle_hint": angle_hint,
             "edit_instruction": edit_instruction,
@@ -1095,9 +1114,11 @@ class VideoFlowContext:
             parse_mode="HTML",
         )
         job_lang = "en" if str(getattr(job, "lang", "") or script.get("lang") or "ru").strip().lower() == "en" else "ru"
+        job_theme = "paper" if str(getattr(job, "theme", "") or script.get("theme") or "dark").strip().lower() == "paper" else "dark"
         payload = {
             "script": script,
             "lang": job_lang,
+            "theme": job_theme,
             "media_paths": job.media_paths(),
             "tts_model": job.tts_model or DEFAULT_TTS_MODEL,
             "voice_profile": "clone_clean",
@@ -1168,13 +1189,16 @@ class VideoFlowContext:
         job = await self.st.get_video_job(job_id)
         assert job is not None
         wd = Path(job.work_dir)
+        job_theme = "paper" if str(getattr(job, "theme", "dark") or "dark").strip().lower() == "paper" else "dark"
+        theme_tag = "📒 Тетрадь" if job_theme == "paper" else "🌌 Тёмный"
         await bot.send_message(
             chat_id,
-            f"🔄 Видео #{job_id}: пересобираю сцену Canvas v2 через Opus "
+            f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через Opus "
             f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
             parse_mode="HTML",
         )
         payload = {
+            "theme": job_theme,
             "media_paths": job.media_paths(),
             "pad_rel_db": -18.5,
             "use_opus": self.use_opus,
@@ -1749,14 +1773,14 @@ class VideoFlowContext:
                 photo=FSInputFile(str(sheet_p)),
                 caption=caption,
                 parse_mode="HTML",
-                reply_markup=_kb_preview_ready(job_id),
+                reply_markup=_kb_preview_ready(job_id, theme=getattr(job, "theme", "dark")),
             )
         else:
             sent = await bot.send_message(
                 chat_id,
                 caption,
                 parse_mode="HTML",
-                reply_markup=_kb_preview_ready(job_id),
+                reply_markup=_kb_preview_ready(job_id, theme=getattr(job, "theme", "dark")),
             )
         await self.st.update_video_job(job_id, card_msg_id=sent.message_id)
 
@@ -1959,10 +1983,10 @@ class VideoFlowContext:
                     performer=f"clone_clean · {job.tts_model}",
                     caption=cap,
                     parse_mode="HTML",
-                    reply_markup=_kb_preview_ready(job_id),
+                    reply_markup=_kb_preview_ready(job_id, theme=getattr(job_fresh or job, "theme", "dark")),
                 )
             else:
-                sent = await bot.send_message(chat_id, cap, parse_mode="HTML", reply_markup=_kb_preview_ready(job_id))
+                sent = await bot.send_message(chat_id, cap, parse_mode="HTML", reply_markup=_kb_preview_ready(job_id, theme=getattr(job_fresh or job, "theme", "dark")))
             await self.st.update_video_job_if_state(job_id, ("preview_ready",), card_msg_id=sent.message_id)
         except Exception as exc:
             log.exception("_await_revoice failed for job #%d", job_id)
@@ -2696,7 +2720,7 @@ class VideoFlowContext:
             report.append({"job_id": job.id, "prev_state": job.state, "action": f"rolled_back:{new_state}", "unit": unit})
             try:
                 if new_state == "preview_ready":
-                    kb = _kb_preview_ready(job.id)
+                    kb = _kb_preview_ready(job.id, theme=getattr(job, "theme", "dark"))
                 elif new_state == "scene_failed":
                     kb = _kb_scene_failed(job.id)
                 elif new_state == "script_edit":
@@ -2796,27 +2820,32 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if not ok:
                 await cq.answer(f"Уже обработано ({reason})", show_alert=True)
                 return
-            await cq.answer("Выбери язык ролика")
+            await cq.answer("Выбери язык и стиль ролика")
             await _safe_edit_markup(
                 cq.message,
-                f"🎬 <b>Видео #{job_id} — выбери язык ролика</b> ($0.00)\n"
+                f"🎬 <b>Видео #{job_id} — язык и визуальный стиль</b> ($0.00)\n"
                 f"<i>{html.escape(_safe_excerpt(job.source_text or '[фото]', 200))}</i>\n\n"
-                f"На каком языке пишем 3 варианта сценария и озвучиваем?",
+                f"• <b>🌌 Тёмный</b> — Vox / космос / NASA Blue Marble\n"
+                f"• <b>📒 Тетрадь</b> — кремовый лист в линейку, чертежи и схемы чернилами",
                 kb=_kb_choose_lang(job_id),
             )
             return
 
         if action == "lang" and len(parts) >= 4:
             lang_pick = parts[3].strip().lower()
+            theme_pick = parts[4].strip().lower() if len(parts) >= 5 else "dark"
             if lang_pick not in ("ru", "en"):
                 await cq.answer("Неверный язык", show_alert=True)
                 return
+            if theme_pick not in ("dark", "paper"):
+                theme_pick = "dark"
             if job.state not in ("choose_lang", "choose_format", "failed"):
                 await cq.answer(f"Выбор языка недоступен ({job.state})", show_alert=True)
                 return
-            await ctx.st.update_video_job(job_id, lang=lang_pick)
+            await ctx.st.update_video_job(job_id, lang=lang_pick, theme=theme_pick)
             lang_lbl = "🇬🇧 English" if lang_pick == "en" else "🇷🇺 Русский"
-            await cq.answer(f"Язык: {lang_lbl} — пишу сценарий…")
+            theme_lbl = "📒 Тетрадь" if theme_pick == "paper" else "🌌 Тёмный"
+            await cq.answer(f"{lang_lbl} · {theme_lbl} — пишу сценарий…")
             if await ctx.start_script_step(
                 cq.bot,
                 chat_id,
@@ -2824,6 +2853,60 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 allowed_from=("choose_lang", "choose_format", "failed"),
             ):
                 await _safe_edit_markup(cq.message, kb=None)
+            return
+
+        if action == "theme":
+            cur_sc = job.script_dict() or {}
+            cur_theme = "paper" if str(getattr(job, "theme", "") or cur_sc.get("theme") or "dark").strip().lower() == "paper" else "dark"
+            new_theme = "dark" if cur_theme == "paper" else "paper"
+            new_lbl = "📒 Тетрадь" if new_theme == "paper" else "🌌 Тёмный"
+            if job.state == "script_edit":
+                updated_sc = dict(cur_sc)
+                updated_sc["theme"] = new_theme
+                if new_theme == "paper":
+                    updated_sc["palette"] = {
+                        "bg0": "#f4efe4", "bg1": "#ebe4d5", "accent": "#c84b24",
+                        "accent2": "#2463a6", "warn": "#c46b1a", "danger": "#b83333", "ink": "#1e2026",
+                    }
+                else:
+                    updated_sc["palette"] = {
+                        "bg0": "#07101c", "bg1": "#111f33", "accent": "#3ee6b0",
+                        "accent2": "#6ce5ff", "warn": "#ffd98a", "danger": "#ff6b5a", "ink": "#eef7ff",
+                    }
+                await ctx.st.update_video_job(
+                    job_id,
+                    theme=new_theme,
+                    script_json=json.dumps(updated_sc, ensure_ascii=False),
+                )
+                wd_t = Path(job.work_dir) if job.work_dir else ctx.make_work_dir(job_id)
+                wd_t.mkdir(parents=True, exist_ok=True)
+                (wd_t / "script.json").write_text(json.dumps(updated_sc, ensure_ascii=False, indent=2), encoding="utf-8")
+                await cq.answer(f"Стиль: {new_lbl} ($0.00)")
+                await _safe_edit_markup(
+                    cq.message,
+                    _format_script_card(job_id, updated_sc, assets_count=len(job.media_paths())),
+                    kb=_kb_script_edit(job_id, script=updated_sc),
+                )
+                return
+            if job.state in ("preview_ready", "scene_failed"):
+                wd_t = Path(job.work_dir) if job.work_dir else ctx.make_work_dir(job_id)
+                if not (wd_t / "voice_clean_48k.wav").is_file():
+                    await cq.answer("Нет кэша озвучки — сначала запусти превью", show_alert=True)
+                    return
+                updated_sc = dict(cur_sc)
+                updated_sc["theme"] = new_theme
+                await ctx.st.update_video_job(
+                    job_id,
+                    theme=new_theme,
+                    script_json=json.dumps(updated_sc, ensure_ascii=False),
+                )
+                wd_t.mkdir(parents=True, exist_ok=True)
+                (wd_t / "script.json").write_text(json.dumps(updated_sc, ensure_ascii=False, indent=2), encoding="utf-8")
+                await cq.answer(f"Пересобираю в стиле {new_lbl} ($0.00 TTS)…")
+                if await ctx.start_rebuild_scene_step(cq.bot, chat_id, job_id):
+                    await _safe_edit_markup(cq.message, kb=None)
+                return
+            await cq.answer(f"Смена стиля недоступна ({job.state})", show_alert=True)
             return
 
         if action == "back_fmt":
