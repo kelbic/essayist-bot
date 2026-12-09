@@ -225,7 +225,7 @@ def _is_live_flux_enabled() -> bool:
 
 
 def _is_live_cartoon_fal_enabled() -> bool:
-    """Живые вызовы fal.ai (Flux keyframes + Veo 3.1 Lite I2V) в явно выбранном режиме `🎨 Мульт`."""
+    """Живые вызовы fal.ai (Google Nano Banana keyframes + Veo 3.1 Lite I2V) в явно выбранном режиме `🎨 Мульт`."""
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return False
     return os.environ.get("VIDEO_LIVE_CARTOON_FAL", "1").strip().lower() not in ("0", "false", "no", "off")
@@ -488,8 +488,8 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🇬🇧 EN · 📄 Paper", callback_data=f"vid:lang:{job_id}:en:paper"),
             ],
             [
-                InlineKeyboardButton(text="🇷🇺 RU · 🎨 Мульт (~$0.52)", callback_data=f"vid:lang:{job_id}:ru:cartoon"),
-                InlineKeyboardButton(text="🇬🇧 EN · 🎨 Cartoon (~$0.52)", callback_data=f"vid:lang:{job_id}:en:cartoon"),
+                InlineKeyboardButton(text="🇷🇺 RU · 🎨 Мульт (~$0.66)", callback_data=f"vid:lang:{job_id}:ru:cartoon"),
+                InlineKeyboardButton(text="🇬🇧 EN · 🎨 Cartoon (~$0.66)", callback_data=f"vid:lang:{job_id}:en:cartoon"),
             ],
             [
                 InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vid:back_fmt:{job_id}"),
@@ -530,7 +530,7 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
     else:
         theme_btn_txt = "📄 Стиль: Бумага ($0)"
     prev_btn_txt = (
-        "🎨 Озвучка + 4 кадра (~$0.06)"
+        "🎨 Озвучка + 4 кадра (~$0.19)"
         if cur_theme == "cartoon"
         else "🎙 Озвучка + 12 кадров (~$0.04)"
     )
@@ -558,7 +558,7 @@ def _kb_preview_ready(job_id: int, *, theme: str = "dark", veo_est_cost_usd: flo
             inline_keyboard=[
                 [InlineKeyboardButton(text=f"🎬 Оживить в видео ({est_s})", callback_data=f"vid:render:{job_id}")],
                 [
-                    InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.02)", callback_data=f"vid:rscene:{job_id}"),
+                    InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}"),
                     InlineKeyboardButton(text="🎲 Дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}"),
                 ],
                 [
@@ -1162,8 +1162,8 @@ class VideoFlowContext:
         if is_cartoon:
             await bot.send_message(
                 chat_id,
-                f"🎨 Видео #{job_id} (<b>Мульт</b>): синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'} и рисую {max(3, est_flux)} стоп-кадра Flux (~$0.02) для раскадровки…",
+                f"🎨 Видео #{job_id} (<b>Мульт · бумага</b>): синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
+                f"{'' if live else ' [MOCK $0]'} и рисую {max(3, est_flux)} milestone-кадра через <code>Google Nano Banana</code> (~$0.16)…",
                 parse_mode="HTML",
             )
         else:
@@ -1259,8 +1259,8 @@ class VideoFlowContext:
         if is_cartoon_rb:
             await bot.send_message(
                 chat_id,
-                f"🔄 Видео #{job_id} ({theme_tag}): перерисовываю стоп-кадры раскадровки через Flux "
-                f"(<b>~$0.02 Flux · $0.00 TTS</b>)…",
+                f"🔄 Видео #{job_id} ({theme_tag}): перерисовываю milestone-кадры раскадровки через <code>Google Nano Banana</code> "
+                f"(<b>~$0.16 Nano Banana · $0.00 TTS</b>)…",
                 parse_mode="HTML",
             )
         else:
@@ -1863,8 +1863,8 @@ class VideoFlowContext:
         if job_theme_cur == "cartoon":
             c_shots = int(meta.get("cartoon_shots") or pf.get("cartoon_shots") or 4)
             caption = (
-                f"🎨 <b>Мультфильм #{job_id} · Шаг 2/3 — Раскадровка готова</b>\n"
-                f"• Кадров Flux: <b>{c_shots}</b> ({dur_s:.1f}с) · Расход сейчас: <b>{cost_s}</b>\n"
+                f"🎨 <b>2D-анимация #{job_id} · Шаг 2/3 — Раскадровка готова</b>\n"
+                f"• Кадров Nano Banana: <b>{c_shots}</b> ({dur_s:.1f}с) · Расход сейчас: <b>{cost_s}</b>\n"
                 f"• Оживление <code>Veo 3.1 Lite 9:16</code> ({veo_sec}с, без аудио): <b>~${veo_est:.2f}</b>{note_blk}\n\n"
                 f"<i>Если стиль и кадры нравятся — жми «🎬 Оживить в видео». "
                 f"Не зашли кадры? Нажми «🔄 Перерисовать кадры (~$0.02)» — Veo ещё не оплачивался.</i>"
