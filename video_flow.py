@@ -1193,7 +1193,7 @@ class VideoFlowContext:
         theme_tag = "📄 Бумага" if job_theme == "paper" else "🌌 Тёмный"
         await bot.send_message(
             chat_id,
-            f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через Neon "
+            f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через Sonnet "
             f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
             parse_mode="HTML",
         )
@@ -1249,7 +1249,7 @@ class VideoFlowContext:
         if await self.st.update_video_job_if_state(job_id, ("previewing",), **fields):
             sent = await bot.send_message(
                 chat_id,
-                f"⚠️ <b>Видео #{job_id}: Neon не смог собрать сцену Canvas</b>\n"
+                f"⚠️ <b>Видео #{job_id}: Sonnet не смог собрать сцену Canvas</b>\n"
                 f"<i>{html.escape(err[:280])}</i>\n\n"
                 f"Молчаливый шаблон отключён. Озвучка уже сохранена в кэше — нажми кнопку ниже, "
                 f"чтобы пересобрать только сцену за <b>$0.00 TTS</b>.",
@@ -1361,7 +1361,7 @@ class VideoFlowContext:
                         unit_name=unit_name,
                         step="preflight-sheet",
                         work_dir=wd,
-                        request_payload={"scene_source": meta.get("scene_source", "neon")},
+                        request_payload={"scene_source": meta.get("scene_source", "sonnet")},
                         result_path=res_path,
                         private_network=True,
                         memory_max="1024M",
@@ -1378,7 +1378,7 @@ class VideoFlowContext:
                 if not job or job.state != "previewing":
                     return
                 if not rep_res.get("ok") or rep_res.get("status") == "scene_failed":
-                    err = str(rep_res.get("error") or "Self-repair Neon не прошёл")[:350]
+                    err = str(rep_res.get("error") or "Self-repair Sonnet не прошёл")[:350]
                     await self._fail_to_scene_failed(bot, chat_id, job_id, err)
                     return
                 if rep_res.get("scene_source"):
@@ -1390,7 +1390,7 @@ class VideoFlowContext:
                 if not await self.st.update_video_job_if_state(
                     job_id,
                     ("previewing",),
-                    scene_source=str(meta.get("scene_source") or job.scene_source or "neon_repaired"),
+                    scene_source=str(meta.get("scene_source") or job.scene_source or "sonnet_repaired"),
                     unit_name=unit_name,
                     result_path=str(res_path),
                 ):
@@ -1399,7 +1399,7 @@ class VideoFlowContext:
                     unit_name=unit_name,
                     step="preflight-sheet",
                     work_dir=wd,
-                    request_payload={"scene_source": meta.get("scene_source", "neon_repaired")},
+                    request_payload={"scene_source": meta.get("scene_source", "sonnet_repaired")},
                     result_path=res_path,
                     private_network=True,
                     memory_max="1024M",
@@ -1479,7 +1479,7 @@ class VideoFlowContext:
                     if not job or job.state != "previewing":
                         return
                     if not rep_res.get("ok") or rep_res.get("status") == "scene_failed":
-                        err_rep = str(rep_res.get("error") or f"Self-repair Neon не прошёл ({err_txt[:140]})")[:350]
+                        err_rep = str(rep_res.get("error") or f"Self-repair Sonnet не прошёл ({err_txt[:140]})")[:350]
                         await self._fail_to_scene_failed(bot, chat_id, job_id, err_rep)
                         return
                     if rep_res.get("scene_source"):
@@ -1492,7 +1492,7 @@ class VideoFlowContext:
                     if not await self.st.update_video_job_if_state(
                         job_id,
                         ("previewing",),
-                        scene_source=str(meta.get("scene_source") or job.scene_source or "neon_repaired"),
+                        scene_source=str(meta.get("scene_source") or job.scene_source or "sonnet_repaired"),
                         unit_name=sh2_unit,
                         result_path=str(sh2_res_p),
                     ):
@@ -1502,7 +1502,7 @@ class VideoFlowContext:
                             unit_name=sh2_unit,
                             step="preflight-sheet",
                             work_dir=wd,
-                            request_payload={"scene_source": meta.get("scene_source", "neon_repaired")},
+                            request_payload={"scene_source": meta.get("scene_source", "sonnet_repaired")},
                             result_path=sh2_res_p,
                             private_network=True,
                             memory_max="1024M",
@@ -1614,7 +1614,7 @@ class VideoFlowContext:
                                     return
                                 new_pf_ok = False
                                 vlm_sheet_tmp = wd / f"contact_sheet_vlm_try_{att}.jpg"
-                                vrep_src = str(vrep_res.get("scene_source") or "neon_vlm_repaired")
+                                vrep_src = str(vrep_res.get("scene_source") or "sonnet_vlm_repaired")
                                 if rep_ok:
                                     vsh_unit = f"essvid-{job_id}-sheetr-{att}v"
                                     vsh_res_p = wd / f"res_sheet_vlm_{att}.json"
@@ -1729,7 +1729,7 @@ class VideoFlowContext:
         dur_s = float(meta.get("duration_s") or 0.0)
         acutes = int(meta.get("acutes_count") or 0)
         trim_s = float(meta.get("trim_start_s") or 0.0)
-        src_lbl = str(meta.get("scene_source") or job.scene_source or "neon")
+        src_lbl = str(meta.get("scene_source") or job.scene_source or "sonnet")
         cost_s = f"${job.cost_usd:.4f}"
         loud = meta.get("loudness") or {}
         lufs_s = (
@@ -2272,7 +2272,7 @@ class VideoFlowContext:
                         unit_name=pf_unit,
                         step="preflight-sheet",
                         work_dir=en_dir,
-                        request_payload={"scene_source": "neon_dub_en", "out_image": str(en_dir / "contact_sheet_12_en.jpg")},
+                        request_payload={"scene_source": "sonnet_dub_en", "out_image": str(en_dir / "contact_sheet_12_en.jpg")},
                         result_path=pf_res_p,
                         private_network=True,
                         memory_max="1024M",

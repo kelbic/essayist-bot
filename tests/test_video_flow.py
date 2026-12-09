@@ -954,7 +954,7 @@ async def test_vlm_systemd_isolation_flux_costs_and_vlm_repair_flow(tmp_path: Pa
                 else:
                     if payload.get("backup_pre_vlm"):
                         (wd / "world.pre_vlm_repair.js").write_text("// backup", encoding="utf-8")
-                    res = {"ok": True, "scene_source": "neon_vlm_repaired"}
+                    res = {"ok": True, "scene_source": "sonnet_vlm_repaired"}
             else:
                 res = {"ok": True}
             self._res[unit] = res
@@ -990,7 +990,7 @@ async def test_vlm_systemd_isolation_flux_costs_and_vlm_repair_flow(tmp_path: Pa
 
     j_done = await st.get_video_job(jid)
     assert j_done is not None and j_done.state == "preview_ready"
-    assert j_done.scene_source == "neon_vlm_repaired"
+    assert j_done.scene_source == "sonnet_vlm_repaired"
     assert Path(j_done.sheet_path).read_bytes() == b"\xff\xd8\xffVLM"
     assert abs(j_done.cost_usd - 0.07) < 1e-6
     vc = await st.video_costs_since("2020-01-01T00:00:00+00:00")
