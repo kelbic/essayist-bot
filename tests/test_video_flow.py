@@ -1660,3 +1660,30 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     steps_p = [x["step"] for x in runner.launches[l_cnt:]]
     assert steps_p and steps_p[0] == "rebuild-scene"
     assert runner.launches[l_cnt]["request_payload"]["theme"] == "paper"
+
+    # 7. Стиль `🎨 Мульт` (`cartoon`): кнопки в выборе стиля, карточка раскадровки, render с private_network=False и учёт Veo-стоимости
+    jid_c = await st.create_video_job(user_id=ADMIN_ID, source_text="Как робот переплыл океан", state="choose_format")
+    await cb_handler(_FakeCQ(f"vid:go:{jid_c}"))
+    lang_cbs_c = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
+    assert f"vid:lang:{jid_c}:ru:cartoon" in lang_cbs_c and f"vid:lang:{jid_c}:en:cartoon" in lang_cbs_c
+    await cb_handler(_FakeCQ(f"vid:lang:{jid_c}:ru:cartoon"))
+    await _drain_bg()
+    jc = await st.get_video_job(jid_c)
+    assert jc is not None and jc.lang == "ru" and jc.theme == "cartoon" and jc.state == "script_edit"
+    assert runner.launches[-1]["request_payload"]["theme"] == "cartoon"
+    kb_prev_c = vf._kb_preview_ready(jid_c, theme="cartoon", veo_est_cost_usd=0.48)
+    btn_txts = [b.text for row in kb_prev_c.inline_keyboard for b in row]
+    assert any("Оживить в видео (~$0.48)" in t for t in btn_txts)
+    assert any("Перерисовать кадры" in t for t in btn_txts)
+    # Проверка systemd-run команды для cartoon render (`--live-veo` подавляется под PYTEST_CURRENT_TEST, но аргумент принимается)
+    cmd_c = vf.build_systemd_run_cmd(
+        unit_name="essvid-99-render-1",
+        step="render",
+        work_dir=tmp_path / "wd_c",
+        request_path=tmp_path / "req.json",
+        result_path=tmp_path / "res.json",
+        private_network=False,
+        live_veo=True,
+    )
+    assert "PrivateNetwork=no" in cmd_c
+    assert "--live-veo" not in cmd_c  # в pytest защищено от платных вызовов!
