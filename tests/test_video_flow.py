@@ -1447,3 +1447,126 @@ async def test_default_flux_disabled_and_script_3_hook_variants_instant_swap(
     await cb_handler(_FakeCQ(999999, f"vid:var:{jid}:2"))
     job_still = await st.get_video_job(jid)
     assert job_still is not None and job_still.script_dict()["active_variant"] == 1
+
+
+@pytest.mark.asyncio
+async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Path) -> None:
+    """Выбор `RU/EN` после `🎬 Видеоролик` + прямая правка сцен `Сцена N: ...` ($0.00 на script_edit и preview_ready)."""
+    st = store.Store(str(tmp_path / "lang_edit.db"))
+    await st.init()
+    bot = FakeBot()
+
+    def _on_launch(kw):
+        step = kw["step"]
+        if step == "script":
+            lang = kw["request_payload"].get("lang", "ru")
+            return {
+                "ok": True,
+                "step": "script",
+                "script": {
+                    "lang": lang,
+                    "voiceover_ru": "Send Voyager a command on Monday. Reply arrives Wednesday." if lang == "en" else "Отправь сигнал в понедельник.",
+                    "voiceover_en": "Send Voyager a command on Monday. Reply arrives Wednesday." if lang == "en" else "",
+                    "hud_title": "VOYAGER // 48H",
+                    "hud_tag": "NASA",
+                    "beats": [
+                        {"index": 1, "title": "HOOK", "visual": "old scene 1", "sfx_hint": "whoosh"},
+                        {"index": 2, "title": "FINALE", "visual": "old scene 2", "sfx_hint": "chime"},
+                    ],
+                },
+            }
+        if step == "rebuild-scene":
+            return {"ok": True, "step": "rebuild-scene", "cost_usd": 0.0, "scene_source": "deterministic"}
+        return {"ok": True, "step": step}
+
+    runner = FakeRunner(_on_launch)
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=runner,
+        jobs_dir=tmp_path / "jobs",
+        use_opus=False,
+    )
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    # 1. Создаём задачу в choose_format -> жмём `🎬 Видеоролик` (vid:go) -> открывается выбор RU / EN!
+    m0 = make_message(bot, text="Вояджер-1 прошёл световой день", mid=100)
+    await ctx.handle_grouped_input([m0])
+    j0 = await st.get_video_job(1)
+    assert j0 is not None and j0.state == "choose_format"
+
+    edited: list[tuple[str | None, object]] = []
+    answers: list[str] = []
+
+    class _FakeMsg:
+        chat = type("C", (), {"id": ADMIN_ID})()
+        photo = None
+        audio = None
+        video = None
+
+        async def edit_text(self, text: str, reply_markup=None, **_kw):
+            edited.append((text, reply_markup))
+
+        async def edit_reply_markup(self, reply_markup=None, **_kw):
+            edited.append((None, reply_markup))
+
+    class _FakeCQ:
+        def __init__(self, data: str):
+            self.from_user = type("U", (), {"id": ADMIN_ID})()
+            self.data = data
+            self.message = _FakeMsg()
+            self.bot = bot
+
+        async def answer(self, text: str = "", **_kw):
+            answers.append(text)
+
+    await cb_handler(_FakeCQ("vid:go:1"))
+    j_lang = await st.get_video_job(1)
+    assert j_lang is not None and j_lang.state == "choose_lang"
+    assert runner.launches == []  # $0.00 до выбора языка!
+    lang_kb = edited[-1][1]
+    lang_cbs = [b.callback_data for row in lang_kb.inline_keyboard for b in row]
+    assert "vid:lang:1:ru" in lang_cbs and "vid:lang:1:en" in lang_cbs and "vid:back_fmt:1" in lang_cbs
+
+    # Кнопка «⬅️ Назад» возвращает choose_format
+    await cb_handler(_FakeCQ("vid:back_fmt:1"))
+    assert (await st.get_video_job(1)).state == "choose_format"
+
+    # Снова `vid:go:1` -> выбираем `🇬🇧 English` (`vid:lang:1:en`)
+    await cb_handler(_FakeCQ("vid:go:1"))
+    await cb_handler(_FakeCQ("vid:lang:1:en"))
+    await _drain_bg()
+    j_en = await st.get_video_job(1)
+    assert j_en is not None and j_en.lang == "en" and j_en.state == "script_edit"
+    assert runner.launches[-1]["step"] == "script"
+    assert runner.launches[-1]["request_payload"]["lang"] == "en"
+    assert vf._kb_done(1, lang="en") is None
+    assert vf._kb_done(1, lang="ru") is not None
+
+    # 2. Прямая правка сцены на script_edit (с опечаткой `Сценана 2:`) -> МГНОВЕННО, $0.00, БЕЗ запуска воркера!
+    launches_before = len(runner.launches)
+    m_edit = make_message(bot, text="Сценана 2: Вояджер летит и успирается в галактический куб", mid=101)
+    await ctx.handle_grouped_input([m_edit])
+    assert len(runner.launches) == launches_before
+    j_ed = await st.get_video_job(1)
+    assert j_ed is not None
+    sc_ed = j_ed.script_dict()
+    assert sc_ed["beats"][1]["visual"] == "Вояджер летит и успирается в галактический куб"
+    assert sc_ed["beats"][1]["user_edited"] is True
+    assert "✏️" in m_edit._answers[-1]["text"]
+
+    # 3. Прямая правка сцены на preview_ready при наличии кэша voice_clean_48k.wav -> запускает rebuild-scene ($0.00 TTS!)
+    wd = Path(j_ed.work_dir)
+    wd.mkdir(parents=True, exist_ok=True)
+    (wd / "voice_clean_48k.wav").write_bytes(b"RIFF0000WAVE")
+    await st.update_video_job(1, state="preview_ready")
+    m_edit2 = make_message(bot, text="Сцена 2: Вояджер входит в светящийся куб", mid=102)
+    await ctx.handle_grouped_input([m_edit2])
+    await _drain_bg()
+    steps_after = [x["step"] for x in runner.launches[launches_before:]]
+    assert steps_after and steps_after[0] == "rebuild-scene"
+    assert "preview-gen" not in steps_after and "script" not in steps_after
+    assert json.loads((wd / "script.json").read_text("utf-8"))["beats"][1]["visual"] == "Вояджер входит в светящийся куб"

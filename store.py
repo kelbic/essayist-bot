@@ -99,6 +99,7 @@ class VideoJob:
     preview_mp3_path: str = ""
     scene_source: str = ""
     tts_model: str = "eleven_multilingual_v2"
+    lang: str = "ru"
 
     def media_paths(self) -> list[str]:
         try:
@@ -144,6 +145,7 @@ _VIDEO_JOB_UPDATABLE_COLS = frozenset(
         "preview_mp3_path",
         "scene_source",
         "tts_model",
+        "lang",
     }
 )
 
@@ -258,7 +260,8 @@ CREATE TABLE IF NOT EXISTS video_jobs (
     job_overrides_json TEXT NOT NULL DEFAULT '{}',
     preview_mp3_path   TEXT NOT NULL DEFAULT '',
     scene_source       TEXT NOT NULL DEFAULT '',
-    tts_model          TEXT NOT NULL DEFAULT 'eleven_multilingual_v2'
+    tts_model          TEXT NOT NULL DEFAULT 'eleven_multilingual_v2',
+    lang               TEXT NOT NULL DEFAULT 'ru'
 );
 CREATE INDEX IF NOT EXISTS idx_video_jobs_user_state ON video_jobs(user_id, state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_video_jobs_card ON video_jobs(user_id, card_msg_id);
@@ -340,6 +343,7 @@ class Store:
             ("preview_mp3_path", "TEXT NOT NULL DEFAULT ''"),
             ("scene_source", "TEXT NOT NULL DEFAULT ''"),
             ("tts_model", "TEXT NOT NULL DEFAULT 'eleven_multilingual_v2'"),
+            ("lang", "TEXT NOT NULL DEFAULT 'ru'"),
         )
         for col, ctype in extra:
             if col not in vcols:
@@ -858,6 +862,7 @@ class Store:
             preview_mp3_path=str(d.get("preview_mp3_path") or ""),
             scene_source=str(d.get("scene_source") or ""),
             tts_model=str(d.get("tts_model") or "eleven_multilingual_v2"),
+            lang=("en" if str(d.get("lang") or "ru").strip().lower() == "en" else "ru"),
         )
 
     async def create_video_job(
@@ -871,18 +876,20 @@ class Store:
         state: str = "choose_format",
         work_dir: str = "",
         tts_model: str = "eleven_multilingual_v2",
+        lang: str = "ru",
     ) -> int:
         now = _now()
+        lang_norm = "en" if str(lang or "ru").strip().lower() == "en" else "ru"
         media_json = json.dumps(list(media_paths or []), ensure_ascii=False)
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")
             cur = await db.execute(
                 "INSERT INTO video_jobs("
                 "user_id, source_msg_id, channel_id, source_text, media_json, "
-                "state, work_dir, tts_model, created_at, updated_at"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "state, work_dir, tts_model, lang, created_at, updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                 (int(user_id), source_msg_id, channel_id, source_text or "",
-                 media_json, state, work_dir, tts_model, now, now),
+                 media_json, state, work_dir, tts_model, lang_norm, now, now),
             )
             await db.commit()
             return int(cur.lastrowid)

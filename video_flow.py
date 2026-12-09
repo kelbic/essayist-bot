@@ -233,6 +233,24 @@ def _apply_script_variant(script: dict[str, Any], variant_index: int) -> dict[st
     return apply_script_variant(script, variant_index)
 
 
+def _parse_scene_beat_edits(raw_text: str) -> list[tuple[int, str]]:
+    """Распознаёт прямые правки сцен (`Сцена 5: Вояджер летит и упирается в куб`, `Scene 2: ...`)."""
+    root_s = str(TWIDGEST_ROOT)
+    if root_s not in sys.path:
+        sys.path.insert(0, root_s)
+    from core.canvas_story_engine import parse_scene_beat_edits  # type: ignore[import-not-found]
+    return parse_scene_beat_edits(raw_text)
+
+
+def _apply_scene_beat_edits(script: dict[str, Any], edits: list[tuple[int, str]]) -> tuple[dict[str, Any], list[int]]:
+    """Точечно обновляет `visual` указанных сцен в `script_json` за `$0.00` без изменения озвучки."""
+    root_s = str(TWIDGEST_ROOT)
+    if root_s not in sys.path:
+        sys.path.insert(0, root_s)
+    from core.canvas_story_engine import apply_scene_beat_edits  # type: ignore[import-not-found]
+    return apply_scene_beat_edits(script, edits)
+
+
 def _parse_stress_fix(reply_text: str, voiceover_ru: str) -> tuple[str, str, str] | None:
     """Делегирует парсинг 1-словной правки ударения в `twidgest-bot/core/canvas_story_engine.py`."""
     root_s = str(TWIDGEST_ROOT)
@@ -432,6 +450,21 @@ def _kb_choose_format(job_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🇷🇺 Русский", callback_data=f"vid:lang:{job_id}:ru"),
+                InlineKeyboardButton(text="🇬🇧 English", callback_data=f"vid:lang:{job_id}:en"),
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vid:back_fmt:{job_id}"),
+                InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
+            ],
+        ]
+    )
+
+
 _VARIANT_NUM_EMOJI: tuple[str, ...] = ("1️⃣", "2️⃣", "3️⃣")
 
 
@@ -481,7 +514,9 @@ def _kb_preview_ready(job_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def _kb_done(job_id: int, *, has_en: bool = False) -> InlineKeyboardMarkup:
+def _kb_done(job_id: int, *, has_en: bool = False, lang: str = "ru") -> InlineKeyboardMarkup | None:
+    if str(lang or "ru").strip().lower() == "en":
+        return None
     label = "🇬🇧 Отправить EN-дубль ($0.00 кэш)" if has_en else "🇬🇧 EN-дубль (~$0.04 TTS, $0.00 Flux)"
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -521,7 +556,9 @@ def _format_script_card(
     unfurl_summary: str = "",
     osint_enriched: bool = False,
 ) -> str:
-    vo = str(script.get("voiceover_ru") or "").strip()[:1400]
+    lang_norm = "en" if str(script.get("lang") or "ru").strip().lower() == "en" else "ru"
+    lang_badge = "🇬🇧 EN" if lang_norm == "en" else "🇷🇺 RU"
+    vo = str((script.get("voiceover_en") or script.get("voiceover_ru")) if lang_norm == "en" else (script.get("voiceover_ru") or "")).strip()[:1400]
     wc = len(vo.split())
     hud = str(script.get("hud_title") or "CANVAS V2").strip()[:60]
     beats = list(script.get("beats") or [])
@@ -529,11 +566,12 @@ def _format_script_card(
     for b in beats[:6]:
         idx = b.get("index", len(beat_lines) + 1)
         bt = html.escape(str(b.get("title") or "")[:36])
-        bv = html.escape(str(b.get("visual") or "")[:110])
+        bv = html.escape(str(b.get("visual") or "")[:115])
         sfx = html.escape(str(b.get("sfx_hint") or "whoosh")[:20])
         smod = str(b.get("scene_module") or "").strip()[:22]
         mod_tag = f" [<code>{html.escape(smod)}</code>]" if smod else ""
-        beat_lines.append(f"{idx}. <b>{bt}</b>{mod_tag} ({sfx}) — {bv}")
+        ed_mark = " ✏️" if b.get("user_edited") else ""
+        beat_lines.append(f"{idx}. <b>{bt}</b>{ed_mark}{mod_tag} ({sfx}) — {bv}")
     assets_note = f" · 🖼 фото: {assets_count}" if assets_count else ""
     sp = script.get("stage_plan") if isinstance(script.get("stage_plan"), dict) else {}
     arch = str(sp.get("archetype") or "").strip()
@@ -584,7 +622,7 @@ def _format_script_card(
         )
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
-        f"🎬 <b>Видео #{job_id} · Шаг 1/3 — Сценарий</b>{active_var_badge}\n"
+        f"🎬 <b>Видео #{job_id} · {lang_badge} · Шаг 1/3 — Сценарий</b>{active_var_badge}\n"
         f"<code>{html.escape(hud)}</code> · {wc} слов{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{vfit_warn}\n\n"
         f"<b>Озвучка (<code>clone_clean · v2</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
@@ -592,8 +630,10 @@ def _format_script_card(
         + "\n".join(beat_lines)
         + variants_block
         + cliche_line
-        + "\n\n<i>Ответь текстом на это сообщение, чтобы поправить угол/смысл, "
-          "или напиши <code>Текст: ...</code> для дословной замены.</i>"
+        + "\n\n<i>Как поправить прямо в чате:\n"
+          "• Правка сцены ($0.00, без смены голоса): <code>Сцена 5: Вояджер упирается в куб</code>\n"
+          "• Дословная озвучка: <code>Текст: ...</code> (или <code>Text: ...</code>)\n"
+          "• Общая правка сценария: просто напиши текстом.</i>"
     )
 
 
@@ -806,7 +846,7 @@ class VideoFlowContext:
         job_id: int,
         *,
         allowed_from: tuple[str, ...] = (
-            "choose_format", "needs_source_text", "script_edit", "preview_ready", "scene_failed", "failed"
+            "choose_format", "choose_lang", "needs_source_text", "script_edit", "preview_ready", "scene_failed", "failed"
         ),
         angle_hint: str = "",
         edit_instruction: str = "",
@@ -852,11 +892,14 @@ class VideoFlowContext:
             mode_lbl = "распаковываю ссылку и пишу сценарий (5–6 сцен)"
         else:
             mode_lbl = "пишу сценарий и план 5–6 сцен"
-        await bot.send_message(chat_id, f"✍️ Видео #{job_id}: {mode_lbl}…")
+        job_lang = "en" if str(getattr(job, "lang", "ru") or "ru").strip().lower() == "en" else "ru"
+        lang_tag = "🇬🇧 EN" if job_lang == "en" else "🇷🇺 RU"
+        await bot.send_message(chat_id, f"✍️ Видео #{job_id} ({lang_tag}): {mode_lbl}…")
 
         media_paths = job.media_paths()
         payload = {
             "source_text": job.source_text,
+            "lang": job_lang,
             "osint_brief": osint_brief,
             "angle_hint": angle_hint,
             "edit_instruction": edit_instruction,
@@ -1025,8 +1068,10 @@ class VideoFlowContext:
             f"{'' if live else ' [MOCK $0]'}{visual_note}, строю живую 2.5D-сцену и контакт-лист 12 кадров…",
             parse_mode="HTML",
         )
+        job_lang = "en" if str(getattr(job, "lang", "") or script.get("lang") or "ru").strip().lower() == "en" else "ru"
         payload = {
             "script": script,
+            "lang": job_lang,
             "media_paths": job.media_paths(),
             "tts_model": job.tts_model or DEFAULT_TTS_MODEL,
             "voice_profile": "clone_clean",
@@ -1668,9 +1713,8 @@ class VideoFlowContext:
             f"Сцена: <code>{html.escape(src_lbl)}</code> · 0 JS-ошибок · 0 чёрных · "
             f"maxSubs={pf.get('max_subs', 1)} · {mad_s}{cam_s}{plates_s}{vlm_s}\n"
             f"Расход: <b>{cost_s}</b>{note_blk}\n\n"
-            f"<i>Если сбилось ударение — просто ответь одним словом с заглавной ударной "
-            f"(напр. <code>винЯт</code> или <code>Аркхем -> А́ркхем</code>): "
-            f"пересоберу только звук с time-warp без ожидания Opus.</i>"
+            f"<i>• Поправить конкретную сцену (<b>$0.00 TTS</b>): <code>Сцена 5: Вояджер упирается в куб</code>\n"
+            f"• Фикс ударения: ответь словом с заглавной ударной (<code>винЯт</code>).</i>"
         )[:1020]
 
         if sheet_p.is_file():
@@ -1995,7 +2039,7 @@ class VideoFlowContext:
                 supports_streaming=True,
                 caption=cap,
                 parse_mode="HTML",
-                reply_markup=_kb_done(job_id, has_en=has_en_ready),
+                reply_markup=_kb_done(job_id, has_en=has_en_ready, lang=getattr(job, "lang", "ru")),
             )
             await self.st.update_video_job_if_state(
                 job_id, ("rendering",), state="done", mp4_path=mp4_path, unit_name="", error_text=""
@@ -2481,7 +2525,56 @@ class VideoFlowContext:
         if not raw_text:
             return
         script = job.script_dict() or {}
-        if job.state == "preview_ready":
+        job_lang = "en" if str(getattr(job, "lang", "") or script.get("lang") or "ru").strip().lower() == "en" else "ru"
+
+        # 1. Прямая правка конкретных сцен (`Сцена 5: Вояджер летит и упирается в куб`, `$0.00` TTS!)
+        scene_edits = _parse_scene_beat_edits(raw_text)
+        if scene_edits and isinstance(script.get("beats"), list) and script["beats"]:
+            try:
+                new_script, edited_nums = _apply_scene_beat_edits(script, scene_edits)
+            except IndexError as exc:
+                await message.answer(
+                    f"⚠️ {html.escape(str(exc))}. Напиши, например: <code>Сцена 1: ...</code>",
+                    parse_mode="HTML",
+                )
+                return
+            saved = await self.st.update_video_job_if_state(
+                job.id,
+                ("script_edit", "preview_ready", "scene_failed"),
+                script_json=json.dumps(new_script, ensure_ascii=False),
+            )
+            if not saved:
+                await message.answer(f"⚠️ Задача #{job.id} сейчас занята — попробуй чуть позже.")
+                return
+            if job.work_dir:
+                wd_p = Path(job.work_dir)
+                if wd_p.is_dir():
+                    try:
+                        tmp_sp = wd_p / "script.json.tmp"
+                        tmp_sp.write_text(json.dumps(new_script, ensure_ascii=False, indent=2), encoding="utf-8")
+                        os.replace(tmp_sp, wd_p / "script.json")
+                    except OSError:
+                        pass
+            nums_s = ", ".join(f"#{n}" for n in edited_nums)
+            has_cached_voice = bool(job.work_dir and (Path(job.work_dir) / "voice_clean_48k.wav").is_file())
+            if job.state in ("preview_ready", "scene_failed") and has_cached_voice:
+                await message.answer(
+                    f"✏️ Обновил сцену {nums_s} задачи <b>#{job.id}</b> — пересобираю только визуал "
+                    f"(<b>$0.00 TTS</b>, озвучка из кэша)…",
+                    parse_mode="HTML",
+                )
+                await self.start_rebuild_scene_step(message.bot, message.chat.id, job.id)
+                return
+            sent = await message.answer(
+                f"✅ Обновил сцену {nums_s} (<b>$0.00</b>, озвучка не изменена).\n\n"
+                + _format_script_card(job.id, new_script, assets_count=len(job.media_paths())),
+                parse_mode="HTML",
+                reply_markup=_kb_script_edit(job.id, script=new_script),
+            )
+            await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
+            return
+
+        if job.state == "preview_ready" and job_lang != "en":
             # Проверяем 1-словный фикс ударения (`винЯт` или `Аркхем -> А́ркхем`),
             # ТОЛЬКО если слово реально присутствует в voiceover_ru!
             parsed = _parse_stress_fix(raw_text, str(script.get("voiceover_ru") or ""))
@@ -2583,7 +2676,11 @@ class VideoFlowContext:
                 elif new_state == "script_edit":
                     kb = _kb_script_edit(job.id, script=job.script_dict())
                 elif new_state == "done":
-                    kb = _kb_done(job.id, has_en=bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file()))
+                    kb = _kb_done(
+                        job.id,
+                        has_en=bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file()),
+                        lang=getattr(job, "lang", "ru"),
+                    )
                 else:
                     kb = None
                 await bot.send_message(
@@ -2663,14 +2760,70 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             return
 
         if action == "go":
-            await cq.answer("Генерирую сценарий…")
-            await _safe_edit_markup(cq.message, kb=None)
-            await ctx.start_script_step(cq.bot, chat_id, job_id, allowed_from=("choose_format", "failed"))
+            ok, _, reason = await ctx.st.claim_video_job_transition(
+                job_id,
+                ("choose_format", "choose_lang", "failed"),
+                "choose_lang",
+                check_global_busy=False,
+                bump_attempt=False,
+            )
+            if not ok:
+                await cq.answer(f"Уже обработано ({reason})", show_alert=True)
+                return
+            await cq.answer("Выбери язык ролика")
+            await _safe_edit_markup(
+                cq.message,
+                f"🎬 <b>Видео #{job_id} — выбери язык ролика</b> ($0.00)\n"
+                f"<i>{html.escape(_safe_excerpt(job.source_text or '[фото]', 200))}</i>\n\n"
+                f"На каком языке пишем 3 варианта сценария и озвучиваем?",
+                kb=_kb_choose_lang(job_id),
+            )
+            return
+
+        if action == "lang" and len(parts) >= 4:
+            lang_pick = parts[3].strip().lower()
+            if lang_pick not in ("ru", "en"):
+                await cq.answer("Неверный язык", show_alert=True)
+                return
+            if job.state not in ("choose_lang", "choose_format", "failed"):
+                await cq.answer(f"Выбор языка недоступен ({job.state})", show_alert=True)
+                return
+            await ctx.st.update_video_job(job_id, lang=lang_pick)
+            lang_lbl = "🇬🇧 English" if lang_pick == "en" else "🇷🇺 Русский"
+            await cq.answer(f"Язык: {lang_lbl} — пишу сценарий…")
+            if await ctx.start_script_step(
+                cq.bot,
+                chat_id,
+                job_id,
+                allowed_from=("choose_lang", "choose_format", "failed"),
+            ):
+                await _safe_edit_markup(cq.message, kb=None)
+            return
+
+        if action == "back_fmt":
+            ok, _, reason = await ctx.st.claim_video_job_transition(
+                job_id,
+                ("choose_lang",),
+                "choose_format",
+                check_global_busy=False,
+                bump_attempt=False,
+            )
+            if not ok:
+                await cq.answer(f"Сейчас недоступно ({reason})", show_alert=True)
+                return
+            await cq.answer("Назад к выбору формата")
+            await _safe_edit_markup(
+                cq.message,
+                f"📥 <b>Тема #{job_id} сохранена</b> ($0.00)\n"
+                f"<i>{html.escape(_safe_excerpt(job.source_text or '[фото]', 220))}</i>\n\n"
+                f"Что собираем?",
+                kb=_kb_choose_format(job_id),
+            )
             return
 
         if action == "essay":
             ok, _, reason = await ctx.st.claim_video_job_transition(
-                job_id, ("choose_format", "script_edit"), "choose_essay_channel",
+                job_id, ("choose_format", "choose_lang", "script_edit"), "choose_essay_channel",
                 check_global_busy=False, bump_attempt=False,
             )
             if not ok:
@@ -2825,7 +2978,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     cq.bot,
                     chat_id,
                     job_id,
-                    allowed_from=("choose_format", "needs_source_text", "script_edit", "failed"),
+                    allowed_from=("choose_format", "choose_lang", "needs_source_text", "script_edit", "failed"),
                     force_unfurl=True,
                 ):
                     await _safe_edit_markup(cq.message, kb=None)
