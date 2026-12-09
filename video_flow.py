@@ -613,6 +613,8 @@ def _format_script_card(
     vfit = str(script.get("visual_fit") or "medium").strip().lower()
     vfit_note = str(script.get("visual_fit_note") or "").strip()[:120]
     vfit_badge = {"high": " · 🟢 fit:high", "medium": " · 🟡 fit:med", "low": " · 🔴 fit:low"}.get(vfit, "")
+    est_s = max(1, int(round(wc / 2.4))) if wc else 0
+    dur_note = f" (~{est_s}с)" if est_s else ""
     vfit_warn = ""
     if vfit == "low":
         reason_part = f" ({html.escape(vfit_note)})" if vfit_note else ""
@@ -620,10 +622,16 @@ def _format_script_card(
             "\n\n⚠️ <b>Тема-мнение без визуального действия</b> (риск скучных текстовых слайдов)"
             f"{reason_part} — лучше увести в <b>📝 Эссе</b> либо развернуть через физический масштаб/механизм."
         )
+    ret_warns = [str(w).strip() for w in (script.get("retention_warnings") or []) if str(w).strip()]
+    ret_line = (
+        "\n⚠️ <b>Риск удержания:</b> "
+        + html.escape(" · ".join(ret_warns[:3])[:260])
+        if ret_warns else ""
+    )
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
         f"🎬 <b>Видео #{job_id} · {lang_badge} · Шаг 1/3 — Сценарий</b>{active_var_badge}\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{vfit_warn}\n\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{vfit_warn}{ret_line}\n\n"
         f"<b>Озвучка (<code>clone_clean · v2</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
         f"<b>План сцен ({len(beat_lines)}):</b>\n"

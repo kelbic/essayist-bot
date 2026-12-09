@@ -1570,3 +1570,22 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert steps_after and steps_after[0] == "rebuild-scene"
     assert "preview-gen" not in steps_after and "script" not in steps_after
     assert json.loads((wd / "script.json").read_text("utf-8"))["beats"][1]["visual"] == "Вояджер входит в светящийся куб"
+
+    # 4. Карточка Шага 1 показывает оценку хронометража (~XXс) и предупреждения удержания (`retention_warnings`)
+    card_warn = vf._format_script_card(
+        1,
+        {
+            "lang": "ru",
+            "hud_title": "ЦРУ // БОМБА",
+            "visual_fit": "low",
+            "visual_fit_note": "Мало фактов",
+            "voiceover_ru": " ".join(["слово"] * 40),
+            "word_count": 40,
+            "retention_warnings": ["Бит 2 повторяет хук без нового факта (риск обрыва на 9-й сек)"],
+            "beats": [{"index": 1, "title": "ХУК", "visual": "сцена"}],
+        },
+        assets_count=0,
+    )
+    assert "(~17с)" in card_warn
+    assert "Риск удержания:" in card_warn
+    assert "Бит 2 повторяет хук" in card_warn
