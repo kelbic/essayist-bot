@@ -1361,7 +1361,7 @@ class VideoFlowContext:
                         unit_name=unit_name,
                         step="preflight-sheet",
                         work_dir=wd,
-                        request_payload={"scene_source": meta.get("scene_source", "opus")},
+                        request_payload={"scene_source": meta.get("scene_source", "neon")},
                         result_path=res_path,
                         private_network=True,
                         memory_max="1024M",
@@ -1390,7 +1390,7 @@ class VideoFlowContext:
                 if not await self.st.update_video_job_if_state(
                     job_id,
                     ("previewing",),
-                    scene_source=str(meta.get("scene_source") or job.scene_source or "opus_repaired"),
+                    scene_source=str(meta.get("scene_source") or job.scene_source or "neon_repaired"),
                     unit_name=unit_name,
                     result_path=str(res_path),
                 ):
@@ -1399,7 +1399,7 @@ class VideoFlowContext:
                     unit_name=unit_name,
                     step="preflight-sheet",
                     work_dir=wd,
-                    request_payload={"scene_source": meta.get("scene_source", "opus_repaired")},
+                    request_payload={"scene_source": meta.get("scene_source", "neon_repaired")},
                     result_path=res_path,
                     private_network=True,
                     memory_max="1024M",
@@ -1492,7 +1492,7 @@ class VideoFlowContext:
                     if not await self.st.update_video_job_if_state(
                         job_id,
                         ("previewing",),
-                        scene_source=str(meta.get("scene_source") or job.scene_source or "opus_repaired"),
+                        scene_source=str(meta.get("scene_source") or job.scene_source or "neon_repaired"),
                         unit_name=sh2_unit,
                         result_path=str(sh2_res_p),
                     ):
@@ -1502,7 +1502,7 @@ class VideoFlowContext:
                             unit_name=sh2_unit,
                             step="preflight-sheet",
                             work_dir=wd,
-                            request_payload={"scene_source": meta.get("scene_source", "opus_repaired")},
+                            request_payload={"scene_source": meta.get("scene_source", "neon_repaired")},
                             result_path=sh2_res_p,
                             private_network=True,
                             memory_max="1024M",
@@ -1606,12 +1606,15 @@ class VideoFlowContext:
                                     rep_ok = bool(vrep_res.get("ok"))
                                 except Exception as exc:
                                     log.warning("Видео #%d: VLM repair error (%s)", job_id, exc)
+                                    vrep_res = {}
                                     rep_ok = False
 
                                 job = await self.st.get_video_job(job_id)
                                 if not job or job.state != "previewing":
                                     return
                                 new_pf_ok = False
+                                vlm_sheet_tmp = wd / f"contact_sheet_vlm_try_{att}.jpg"
+                                vrep_src = str(vrep_res.get("scene_source") or "neon_vlm_repaired")
                                 if rep_ok:
                                     vsh_unit = f"essvid-{job_id}-sheetr-{att}v"
                                     vsh_res_p = wd / f"res_sheet_vlm_{att}.json"
@@ -1623,7 +1626,10 @@ class VideoFlowContext:
                                                 unit_name=vsh_unit,
                                                 step="preflight-sheet",
                                                 work_dir=wd,
-                                                request_payload={"scene_source": "opus_vlm_repaired"},
+                                                request_payload={
+                                                    "scene_source": vrep_src,
+                                                    "out_image": str(vlm_sheet_tmp),
+                                                },
                                                 result_path=vsh_res_p,
                                                 private_network=True,
                                                 memory_max="1024M",
@@ -1633,15 +1639,25 @@ class VideoFlowContext:
                                             if vpf_res.get("ok"):
                                                 new_pf_ok = True
                                                 pf_obj = vpf_res.get("preflight") or pf_obj
-                                                sheet_path = str(vpf_res.get("sheet_path") or sheet_path)
-                                                meta["scene_source"] = "opus_vlm_repaired"
+                                                final_sheet = wd / "contact_sheet_12.jpg"
+                                                if vlm_sheet_tmp.is_file():
+                                                    vlm_sheet_tmp.replace(final_sheet)
+                                                    sheet_path = str(final_sheet)
+                                                else:
+                                                    sheet_path = str(vpf_res.get("sheet_path") or sheet_path)
+                                                meta["scene_source"] = vrep_src
                                                 await self.st.update_video_job_if_state(
-                                                    job_id, ("previewing",), scene_source="opus_vlm_repaired"
+                                                    job_id, ("previewing",), scene_source=vrep_src
                                                 )
                                                 meta["vlm_status"] = f"REPAIRED (исправлено: {iss_txt[:75]})"
                                         except Exception as exc:
                                             log.warning("Видео #%d: VLM re-sheet failed (%s)", job_id, exc)
                                 if not new_pf_ok:
+                                    # Удаляем временный лист неудачного VLM-репейра, сохраняя исходный чистый contact_sheet_12.jpg!
+                                    try:
+                                        vlm_sheet_tmp.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
                                     # Безопасный откат к рабочей сцене до VLM-репейра (без silent fallback!)
                                     bak_js = wd / "world.pre_vlm_repair.js"
                                     if bak_js.is_file():
@@ -1713,7 +1729,7 @@ class VideoFlowContext:
         dur_s = float(meta.get("duration_s") or 0.0)
         acutes = int(meta.get("acutes_count") or 0)
         trim_s = float(meta.get("trim_start_s") or 0.0)
-        src_lbl = str(meta.get("scene_source") or job.scene_source or "opus")
+        src_lbl = str(meta.get("scene_source") or job.scene_source or "neon")
         cost_s = f"${job.cost_usd:.4f}"
         loud = meta.get("loudness") or {}
         lufs_s = (
@@ -2256,7 +2272,7 @@ class VideoFlowContext:
                         unit_name=pf_unit,
                         step="preflight-sheet",
                         work_dir=en_dir,
-                        request_payload={"scene_source": "opus_dub_en", "out_image": str(en_dir / "contact_sheet_12_en.jpg")},
+                        request_payload={"scene_source": "neon_dub_en", "out_image": str(en_dir / "contact_sheet_12_en.jpg")},
                         result_path=pf_res_p,
                         private_network=True,
                         memory_max="1024M",

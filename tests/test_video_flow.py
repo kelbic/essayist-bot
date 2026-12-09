@@ -922,14 +922,16 @@ async def test_vlm_systemd_isolation_flux_costs_and_vlm_repair_flow(tmp_path: Pa
                     "scene_source": "opus",
                 }
             elif step == "preflight-sheet":
-                sh = wd / "contact_sheet_12.jpg"
-                sh.write_bytes(b"\xff\xd8\xff")
+                out_p = Path(payload.get("out_image") or (wd / "contact_sheet_12.jpg"))
+                is_vlm_try = "vlm_try" in out_p.name
+                out_p.write_bytes(b"\xff\xd8\xffVLM" if is_vlm_try else b"\xff\xd8\xffORIG")
+                pf_ok = not (is_vlm_try and self.fail_vlm_repair == "sheet")
                 res = {
-                    "ok": True,
+                    "ok": pf_ok,
                     "step": "preflight-sheet",
-                    "sheet_path": str(sh),
+                    "sheet_path": str(out_p),
                     "preflight": {
-                        "ok": True, "errors": [], "max_subs": 1,
+                        "ok": pf_ok, "errors": ([] if pf_ok else ["clipped_world_text"]), "max_subs": 1,
                         "beat_mad": [{"mad": 3.5}],
                         "camera_telemetry": {"min_zoom": 0.68, "max_zoom": 1.42},
                     },
@@ -946,11 +948,13 @@ async def test_vlm_systemd_isolation_flux_costs_and_vlm_repair_flow(tmp_path: Pa
             elif step == "repair-scene":
                 if payload.get("revert_pre_vlm"):
                     res = {"ok": True, "reverted": True}
-                elif self.fail_vlm_repair:
+                elif self.fail_vlm_repair is True:
                     (wd / "world.pre_vlm_repair.js").write_text("// backup", encoding="utf-8")
                     res = {"ok": False, "status": "scene_failed", "error": "bad repair"}
                 else:
-                    res = {"ok": True, "scene_source": "opus_vlm_repaired"}
+                    if payload.get("backup_pre_vlm"):
+                        (wd / "world.pre_vlm_repair.js").write_text("// backup", encoding="utf-8")
+                    res = {"ok": True, "scene_source": "neon_vlm_repaired"}
             else:
                 res = {"ok": True}
             self._res[unit] = res
@@ -986,7 +990,8 @@ async def test_vlm_systemd_isolation_flux_costs_and_vlm_repair_flow(tmp_path: Pa
 
     j_done = await st.get_video_job(jid)
     assert j_done is not None and j_done.state == "preview_ready"
-    assert j_done.scene_source == "opus_vlm_repaired"
+    assert j_done.scene_source == "neon_vlm_repaired"
+    assert Path(j_done.sheet_path).read_bytes() == b"\xff\xd8\xffVLM"
     assert abs(j_done.cost_usd - 0.07) < 1e-6
     vc = await st.video_costs_since("2020-01-01T00:00:00+00:00")
     assert vc["runs"] == 1 and abs(vc["cost_usd"] - 0.04) < 1e-6
@@ -1020,6 +1025,28 @@ async def test_vlm_systemd_isolation_flux_costs_and_vlm_repair_flow(tmp_path: Pa
     assert j2 is not None and j2.state == "preview_ready"
     assert any(s["step"] == "repair-scene" and s["payload"].get("revert_pre_vlm") for s in steps_called)
     assert "откат" in bot.sent_photos[-1]["caption"]
+
+    # 4. При провале префлайта после VLM-repair исходный чистый contact_sheet_12.jpg НЕ затирается!
+    steps_called.clear()
+    ctx3 = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=VlmRunner(fail_vlm_repair="sheet"),  # type: ignore[arg-type]
+        jobs_dir=tmp_path / "jobs3",
+        use_opus=True,
+        enable_vlm_qc=True,
+    )
+    jid3 = await st.create_video_job(user_id=ADMIN_ID, source_text="Perseus 3", state="script_edit")
+    await st.update_video_job(jid3, script_json=json.dumps({"voiceover_ru": "Тест", "hud_title": "P3", "beats": []}))
+    assert await ctx3.start_preview_step(bot, ADMIN_ID, jid3) is True
+    await _drain_bg()
+    j3 = await st.get_video_job(jid3)
+    assert j3 is not None and j3.state == "preview_ready"
+    assert Path(j3.sheet_path).read_bytes() == b"\xff\xd8\xffORIG"
+    assert not list(Path(j3.work_dir).glob("contact_sheet_vlm_try_*.jpg"))
+    assert any(s["step"] == "repair-scene" and s["payload"].get("revert_pre_vlm") for s in steps_called)
 
 
 @pytest.mark.asyncio
