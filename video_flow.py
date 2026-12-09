@@ -298,7 +298,7 @@ def build_systemd_run_cmd(
             "-p", "PrivateTmp=yes",
             "-p", "ReadOnlyPaths=/root",
             "-p", f"ReadWritePaths={work_dir}",
-            "-p", "InaccessiblePaths=-/etc/essayist-video.env -/root/essayist-bot/.env -/root/twidgest-bot/.env -/root/.claude",
+            "-p", "InaccessiblePaths=-/etc/essayist-video.env -/root/essayist-bot/.env -/root/twidgest-bot/.env -/root/.claude -/root/.gemini",
         ])
     elif step == "vlm-critique":
         # VLM-критик с `--restricted --tools Read`: БЕЗ EnvironmentFile, скрываем все `.env`
@@ -1193,7 +1193,7 @@ class VideoFlowContext:
         theme_tag = "📒 Тетрадь" if job_theme == "paper" else "🌌 Тёмный"
         await bot.send_message(
             chat_id,
-            f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через Opus "
+            f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через Neon "
             f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
             parse_mode="HTML",
         )
@@ -1249,7 +1249,7 @@ class VideoFlowContext:
         if await self.st.update_video_job_if_state(job_id, ("previewing",), **fields):
             sent = await bot.send_message(
                 chat_id,
-                f"⚠️ <b>Видео #{job_id}: Opus не смог собрать сцену Canvas</b>\n"
+                f"⚠️ <b>Видео #{job_id}: Neon не смог собрать сцену Canvas</b>\n"
                 f"<i>{html.escape(err[:280])}</i>\n\n"
                 f"Молчаливый шаблон отключён. Озвучка уже сохранена в кэше — нажми кнопку ниже, "
                 f"чтобы пересобрать только сцену за <b>$0.00 TTS</b>.",
@@ -1378,7 +1378,7 @@ class VideoFlowContext:
                 if not job or job.state != "previewing":
                     return
                 if not rep_res.get("ok") or rep_res.get("status") == "scene_failed":
-                    err = str(rep_res.get("error") or "Self-repair Opus не прошёл")[:350]
+                    err = str(rep_res.get("error") or "Self-repair Neon не прошёл")[:350]
                     await self._fail_to_scene_failed(bot, chat_id, job_id, err)
                     return
                 if rep_res.get("scene_source"):
@@ -1479,7 +1479,7 @@ class VideoFlowContext:
                     if not job or job.state != "previewing":
                         return
                     if not rep_res.get("ok") or rep_res.get("status") == "scene_failed":
-                        err_rep = str(rep_res.get("error") or f"Self-repair Opus не прошёл ({err_txt[:140]})")[:350]
+                        err_rep = str(rep_res.get("error") or f"Self-repair Neon не прошёл ({err_txt[:140]})")[:350]
                         await self._fail_to_scene_failed(bot, chat_id, job_id, err_rep)
                         return
                     if rep_res.get("scene_source"):
@@ -1868,7 +1868,7 @@ class VideoFlowContext:
         await bot.send_message(
             chat_id,
             f"🎲 Видео #{job_id}: пишу другой дубль голоса (<code>seed={picked_seed}</code>) "
-            f"и подгоняю тайминг через time-warp без Opus{'' if live else ' [MOCK $0]'}…",
+            f"и подгоняю тайминг через time-warp без пересборки сцены{'' if live else ' [MOCK $0]'}…",
             parse_mode="HTML",
         )
         payload = {
