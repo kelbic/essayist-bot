@@ -458,8 +458,8 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🇬🇧 EN · 🌌 Dark", callback_data=f"vid:lang:{job_id}:en"),
             ],
             [
-                InlineKeyboardButton(text="🇷🇺 RU · 📒 Тетрадь", callback_data=f"vid:lang:{job_id}:ru:paper"),
-                InlineKeyboardButton(text="🇬🇧 EN · 📒 Paper", callback_data=f"vid:lang:{job_id}:en:paper"),
+                InlineKeyboardButton(text="🇷🇺 RU · 📄 Бумага", callback_data=f"vid:lang:{job_id}:ru:paper"),
+                InlineKeyboardButton(text="🇬🇧 EN · 📄 Paper", callback_data=f"vid:lang:{job_id}:en:paper"),
             ],
             [
                 InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vid:back_fmt:{job_id}"),
@@ -493,7 +493,7 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
         if len(var_row) >= 2:
             rows.append(var_row)
     cur_theme = "paper" if str((script or {}).get("theme") or "dark").strip().lower() == "paper" else "dark"
-    theme_btn_txt = "🌌 Стиль: Тёмный ($0)" if cur_theme == "paper" else "📒 Стиль: Тетрадь ($0)"
+    theme_btn_txt = "🌌 Стиль: Тёмный ($0)" if cur_theme == "paper" else "📄 Стиль: Бумага ($0)"
     rows.extend(
         [
             [InlineKeyboardButton(text="🎙 Озвучка + 12 кадров (~$0.04)", callback_data=f"vid:prev:{job_id}")],
@@ -512,7 +512,7 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
 
 def _kb_preview_ready(job_id: int, *, theme: str = "dark") -> InlineKeyboardMarkup:
     cur_theme = "paper" if str(theme or "dark").strip().lower() == "paper" else "dark"
-    flip_lbl = "🌌 В Тёмный ($0 TTS)" if cur_theme == "paper" else "📒 В Тетрадь ($0 TTS)"
+    flip_lbl = "🌌 В Тёмный ($0 TTS)" if cur_theme == "paper" else "📄 В Бумагу ($0 TTS)"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🚀 Собрать MP4 ($0.00, ~90с)", callback_data=f"vid:render:{job_id}")],
@@ -583,7 +583,7 @@ def _format_script_card(
     lang_norm = "en" if str(script.get("lang") or "ru").strip().lower() == "en" else "ru"
     lang_badge = "🇬🇧 EN" if lang_norm == "en" else "🇷🇺 RU"
     theme_norm = "paper" if str(script.get("theme") or "dark").strip().lower() == "paper" else "dark"
-    theme_badge = "📒 Тетрадь" if theme_norm == "paper" else "🌌 Тёмный"
+    theme_badge = "📄 Бумага" if theme_norm == "paper" else "🌌 Тёмный"
     vo = _extract_script_voiceover(script)[:1400]
     wc = len(vo.split())
     hud = str(script.get("hud_title") or "CANVAS V2").strip()[:60]
@@ -929,7 +929,7 @@ class VideoFlowContext:
         job_lang = "en" if str(getattr(job, "lang", "ru") or "ru").strip().lower() == "en" else "ru"
         job_theme = "paper" if str(getattr(job, "theme", "dark") or "dark").strip().lower() == "paper" else "dark"
         lang_tag = "🇬🇧 EN" if job_lang == "en" else "🇷🇺 RU"
-        theme_tag = "📒 Тетрадь" if job_theme == "paper" else "🌌 Тёмный"
+        theme_tag = "📄 Бумага" if job_theme == "paper" else "🌌 Тёмный"
         await bot.send_message(chat_id, f"✍️ Видео #{job_id} ({lang_tag} · {theme_tag}): {mode_lbl}…")
 
         media_paths = job.media_paths()
@@ -1190,7 +1190,7 @@ class VideoFlowContext:
         assert job is not None
         wd = Path(job.work_dir)
         job_theme = "paper" if str(getattr(job, "theme", "dark") or "dark").strip().lower() == "paper" else "dark"
-        theme_tag = "📒 Тетрадь" if job_theme == "paper" else "🌌 Тёмный"
+        theme_tag = "📄 Бумага" if job_theme == "paper" else "🌌 Тёмный"
         await bot.send_message(
             chat_id,
             f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через Neon "
@@ -2826,7 +2826,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 f"🎬 <b>Видео #{job_id} — язык и визуальный стиль</b> ($0.00)\n"
                 f"<i>{html.escape(_safe_excerpt(job.source_text or '[фото]', 200))}</i>\n\n"
                 f"• <b>🌌 Тёмный</b> — Vox / космос / NASA Blue Marble\n"
-                f"• <b>📒 Тетрадь</b> — кремовый лист в линейку, чертежи и схемы чернилами",
+                f"• <b>📄 Бумага</b> — тёплый точечный лист (dot-grid), чертежи и схемы чернилами",
                 kb=_kb_choose_lang(job_id),
             )
             return
@@ -2844,7 +2844,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 return
             await ctx.st.update_video_job(job_id, lang=lang_pick, theme=theme_pick)
             lang_lbl = "🇬🇧 English" if lang_pick == "en" else "🇷🇺 Русский"
-            theme_lbl = "📒 Тетрадь" if theme_pick == "paper" else "🌌 Тёмный"
+            theme_lbl = "📄 Бумага" if theme_pick == "paper" else "🌌 Тёмный"
             await cq.answer(f"{lang_lbl} · {theme_lbl} — пишу сценарий…")
             if await ctx.start_script_step(
                 cq.bot,
@@ -2859,7 +2859,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             cur_sc = job.script_dict() or {}
             cur_theme = "paper" if str(getattr(job, "theme", "") or cur_sc.get("theme") or "dark").strip().lower() == "paper" else "dark"
             new_theme = "dark" if cur_theme == "paper" else "paper"
-            new_lbl = "📒 Тетрадь" if new_theme == "paper" else "🌌 Тёмный"
+            new_lbl = "📄 Бумага" if new_theme == "paper" else "🌌 Тёмный"
             if job.state == "script_edit":
                 updated_sc = dict(cur_sc)
                 updated_sc["theme"] = new_theme

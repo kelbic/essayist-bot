@@ -1616,7 +1616,7 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert jp is not None and jp.lang == "ru" and jp.theme == "paper" and jp.state == "script_edit"
     assert runner.launches[-1]["request_payload"]["theme"] == "paper"
     card_p = vf._format_script_card(jid_p, {**(jp.script_dict() or {}), "theme": "paper"}, assets_count=0)
-    assert "📒 Тетрадь" in card_p
+    assert "📄 Бумага" in card_p
     # Переключатель `vid:theme:<id>` на script_edit мгновенно ($0.00, 0 воркеров) переключает paper -> dark
     l_cnt = len(runner.launches)
     await cb_handler(_FakeCQ(f"vid:theme:{jid_p}"))
