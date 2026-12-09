@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import argparse
+import filecmp
 import json
 import os
 import shutil
@@ -40,18 +41,10 @@ from pathlib import Path
 from typing import Any
 
 # Синхронизировано с /root/essayist-bot/store.py
-PROTECTED_STATES = frozenset({
-    "scripting",
-    "previewing",
-    "revoicing",
-    "rendering",
-    "dubbing_en",
-    "script_edit",
-    "preview_ready",
-    "needs_source_text",
-})
+# Белый список состояний, которые разрешено чистить (всё остальное — включая новые/неизвестные
+# статусы, `choose_format` и `orphan` — по умолчанию защищено от удаления!).
+CLEANABLE_STATES = frozenset({"done", "failed", "cancelled", "routed_essay"})
 CANCELLED_STATES = frozenset({"cancelled", "routed_essay"})
-TERMINAL_STATES = frozenset({"done", "failed", "cancelled", "routed_essay", "choose_format"})
 
 SCRATCH_FILES = ("pad_48k.wav", "sfx_48k.wav")
 SCRATCH_GLOBS = ("*.tmp.mp4", "*.part")
@@ -200,10 +193,10 @@ def _parse_iso_ts(val: str | None) -> float | None:
 
 
 def _load_db_jobs(db_path: Path) -> dict[int, dict[str, Any]]:
-    """Читает `video_jobs` в строго read-only режиме (никогда не блокирует запись бота)."""
-    out: dict[int, dict[str, Any]] = {}
+    """Читает `video_jobs` в строго read-only режиме (fail-safe при отсутствии или ошибке БД)."""
     if not db_path.is_file():
-        return out
+        return {-1: {"db_error": True, "reason": "missing_db"}}
+    out: dict[int, dict[str, Any]] = {}
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
@@ -218,9 +211,23 @@ def _load_db_jobs(db_path: Path) -> dict[int, dict[str, Any]]:
         finally:
             conn.close()
     except sqlite3.Error:
-        # При любой ошибке чтения БД считаем все задачи защищёнными (fail-safe!)
-        return {-1: {"db_error": True}}
+        return {-1: {"db_error": True, "reason": "sqlite_error"}}
     return out
+
+
+def _recheck_job_cleanable(db_path: Path, job_id: int, allowed_states: frozenset[str]) -> bool:
+    """Перепроверяет актуальный статус задачи в БД прямо перед удалением (защита от гонки с ботом)."""
+    if not db_path.is_file():
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+        try:
+            row = conn.execute("SELECT state FROM video_jobs WHERE id=?", (int(job_id),)).fetchone()
+            return bool(row and str(row[0] or "") in allowed_states)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
 
 
 def _job_id_from_dirname(name: str) -> int | None:
@@ -243,7 +250,9 @@ def _already_removed(path: Path, removed: set[Path]) -> bool:
 
 
 def _remove_file(path: Path, root: Path, cfg: GCConfig, stats: GCStats, tag: str) -> int:
-    if not path.is_file() or not _safe_within(path, root) or _already_removed(path, stats._removed_paths):
+    if not path.is_file() or not _safe_within(path, root):
+        return 0
+    if cfg.dry_run and _already_removed(path, stats._removed_paths):
         return 0
     sz = _path_size_bytes(path)
     if not cfg.dry_run:
@@ -251,21 +260,23 @@ def _remove_file(path: Path, root: Path, cfg: GCConfig, stats: GCStats, tag: str
             path.unlink()
         except OSError:
             return 0
-    stats._removed_paths.add(path)
+    else:
+        stats._removed_paths.add(path)
     stats.files_removed += 1
     stats.actions.append(f"[{tag}] rm file {path} ({sz / 1048576:.2f} MB)")
     return sz
 
 
 def _remove_dir(path: Path, root: Path, cfg: GCConfig, stats: GCStats, tag: str) -> int:
-    if not path.is_dir() or not _safe_within(path, root) or _already_removed(path, stats._removed_paths):
+    if not path.is_dir() or not _safe_within(path, root):
         return 0
-    # Вычитаем файлы внутри, которые уже были учтены на предыдущей ступени (важно для --dry-run)
+    if cfg.dry_run and _already_removed(path, stats._removed_paths):
+        return 0
     sz = 0
     for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
         for fn in filenames:
             fp = Path(dirpath) / fn
-            if not fp.is_symlink() and not _already_removed(fp, stats._removed_paths):
+            if not fp.is_symlink() and (not cfg.dry_run or not _already_removed(fp, stats._removed_paths)):
                 try:
                     sz += fp.stat().st_size
                 except OSError:
@@ -274,8 +285,11 @@ def _remove_dir(path: Path, root: Path, cfg: GCConfig, stats: GCStats, tag: str)
         try:
             shutil.rmtree(path)
         except OSError:
-            return 0
-    stats._removed_paths.add(path)
+            # Пересчитываем реально освобождённое при частичной ошибке
+            rem = _path_size_bytes(path) if path.exists() else 0
+            return max(0, sz - rem)
+    else:
+        stats._removed_paths.add(path)
     stats.dirs_removed += 1
     stats.actions.append(f"[{tag}] rm dir {path} ({sz / 1048576:.2f} MB)")
     return sz
@@ -298,14 +312,14 @@ def _clean_scratch_in_job(job_dir: Path, root: Path, cfg: GCConfig, stats: GCSta
             if child.is_dir() and any(child.name.startswith(pref) for pref in SCRATCH_DIR_PREFIXES):
                 freed += _remove_dir(child, root, cfg, stats, "scratch")
 
-    # 2. Дубликат en/final_en.mp4 (только если в корне джобы есть валидный final_en.mp4)
+    # 2. Дубликат en/final_en.mp4 (только при точном байтовом совпадении с корневым final_en.mp4)
     root_en = job_dir / "final_en.mp4"
     nested_en = job_dir / "en" / "final_en.mp4"
     if (
         root_en.is_file()
         and nested_en.is_file()
         and _path_size_bytes(root_en) > 0
-        and _path_size_bytes(root_en) == _path_size_bytes(nested_en)
+        and filecmp.cmp(str(root_en), str(nested_en), shallow=False)
     ):
         freed += _remove_file(nested_en, root, cfg, stats, "scratch-dedup")
     return freed
@@ -357,22 +371,30 @@ def run_gc(cfg: GCConfig, now_ts: float | None = None) -> GCStats:
     stats.jobs_dir_before_mb = _path_size_bytes(root) / (1024 * 1024)
 
     # Собираем все директории job_* с их статусом, временем и размером
+    job_dirs = [
+        entry for entry in sorted(root.iterdir(), key=lambda p: p.name)
+        if entry.is_dir() and not entry.is_symlink() and _job_id_from_dirname(entry.name) is not None
+    ]
+    if job_dirs and not db_jobs:
+        raise RuntimeError(f"Fail-safe abort: DB {cfg.db_path} has 0 video_jobs while {len(job_dirs)} job dirs exist")
+
     candidates: list[dict[str, Any]] = []
-    for entry in sorted(root.iterdir(), key=lambda p: p.name):
-        if not entry.is_dir() or entry.is_symlink():
-            continue
+    for entry in job_dirs:
         jid = _job_id_from_dirname(entry.name)
-        if jid is None:
-            continue
+        assert jid is not None
         stats.jobs_scanned += 1
         meta = db_jobs.get(jid)
-        state = str(meta["state"]) if meta else "orphan"
+        if not meta:
+            # Сирота без записи в БД — по умолчанию не трогаем (fail-safe!)
+            stats.jobs_skipped_active += 1
+            continue
+        state = str(meta["state"])
         fs_mtime = _latest_mtime(entry)
-        db_ts = meta["updated_ts"] if (meta and meta.get("updated_ts")) else 0.0
+        db_ts = meta["updated_ts"] if meta.get("updated_ts") else 0.0
         eff_ts = max(fs_mtime, float(db_ts))
         age_s = max(0.0, now - eff_ts)
 
-        if state in PROTECTED_STATES:
+        if state not in CLEANABLE_STATES:
             stats.jobs_skipped_active += 1
             continue
 
@@ -397,11 +419,17 @@ def run_gc(cfg: GCConfig, now_ts: float | None = None) -> GCStats:
     # --- Ступень 1: промежутки (scratch) и отменённые задачи ---
     for c in candidates:
         if c["age_s"] >= cfg.scratch_hours * 3600.0:
+            if not cfg.dry_run and not _recheck_job_cleanable(cfg.db_path, c["id"], CLEANABLE_STATES):
+                stats.jobs_skipped_active += 1
+                continue
             freed = _clean_scratch_in_job(c["path"], root, cfg, stats)
             stats.scratch_bytes_freed += freed
             c["size_b"] = max(0, c["size_b"] - freed)
 
         if c["state"] in CANCELLED_STATES and c["age_s"] >= cfg.cancelled_hours * 3600.0:
+            if not cfg.dry_run and not _recheck_job_cleanable(cfg.db_path, c["id"], CANCELLED_STATES):
+                stats.jobs_skipped_active += 1
+                continue
             freed = _clean_heavy_media_in_job(c["path"], root, cfg, stats, "cancelled")
             stats.cancelled_bytes_freed += freed
             c["size_b"] = max(0, c["size_b"] - freed)
@@ -411,11 +439,15 @@ def run_gc(cfg: GCConfig, now_ts: float | None = None) -> GCStats:
         if c["id"] in keep_recent_ids:
             continue
         if c["age_s"] >= cfg.purge_days * 86400.0:
+            if not cfg.dry_run and not _recheck_job_cleanable(cfg.db_path, c["id"], CLEANABLE_STATES):
+                continue
             freed = _remove_dir(c["path"], root, cfg, stats, "purge")
             stats.purge_bytes_freed += freed
             c["size_b"] = max(0, c["size_b"] - freed)
             c["purged"] = True
         elif c["age_s"] >= cfg.media_ttl_days * 86400.0:
+            if not cfg.dry_run and not _recheck_job_cleanable(cfg.db_path, c["id"], CLEANABLE_STATES):
+                continue
             freed = _clean_heavy_media_in_job(c["path"], root, cfg, stats, "ttl-media")
             stats.ttl_media_bytes_freed += freed
             c["size_b"] = max(0, c["size_b"] - freed)
@@ -443,6 +475,8 @@ def run_gc(cfg: GCConfig, now_ts: float | None = None) -> GCStats:
                 break
             if c["age_s"] < cfg.scratch_hours * 3600.0:
                 continue
+            if not cfg.dry_run and not _recheck_job_cleanable(cfg.db_path, c["id"], CLEANABLE_STATES):
+                continue
             freed = _clean_heavy_media_in_job(c["path"], root, cfg, stats, "quota-media")
             stats.quota_bytes_freed += freed
             c["size_b"] = max(0, c["size_b"] - freed)
@@ -453,6 +487,8 @@ def run_gc(cfg: GCConfig, now_ts: float | None = None) -> GCStats:
             if current_total_b <= cap_b:
                 break
             if c["age_s"] < cfg.cancelled_hours * 3600.0:
+                continue
+            if not cfg.dry_run and not _recheck_job_cleanable(cfg.db_path, c["id"], CLEANABLE_STATES):
                 continue
             freed = _remove_dir(c["path"], root, cfg, stats, "quota-purge")
             stats.quota_bytes_freed += freed

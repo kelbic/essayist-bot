@@ -254,3 +254,17 @@ def test_stale_tmp_cleanup_and_corrupt_db_failsafe(tmp_path: Path) -> None:
     bad_db.write_text("not sqlite")
     with pytest.raises(RuntimeError, match="Fail-safe abort"):
         gc.run_gc(gc.GCConfig(video_jobs_dir=jobs_dir, db_path=bad_db, clean_tmp=False), now_ts=now)
+
+    # Отсутствующая БД -> fail-safe прерывание
+    with pytest.raises(RuntimeError, match="Fail-safe abort"):
+        gc.run_gc(gc.GCConfig(video_jobs_dir=jobs_dir, db_path=tmp_path / "missing.db", clean_tmp=False), now_ts=now)
+
+    # Неизвестное (будущее) состояние в БД и сироты без записи защищены по белому списку!
+    j_unk = _make_standard_job(jobs_dir, 91, now - 40 * 86400)
+    j_orph = _make_standard_job(jobs_dir, 92, now - 40 * 86400)
+    db2 = tmp_path / "essayist_allowlist.db"
+    _init_db(db2, [(91, "future_new_state", now - 40 * 86400, j_unk)])
+    st2 = gc.run_gc(gc.GCConfig(video_jobs_dir=jobs_dir, db_path=db2, clean_tmp=False), now_ts=now)
+    assert st2.jobs_skipped_active == 2
+    assert (j_unk / "essayist_video_91.mp4").is_file()
+    assert (j_orph / "essayist_video_92.mp4").is_file()

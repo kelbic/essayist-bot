@@ -233,11 +233,13 @@ def _is_live_cartoon_fal_enabled() -> bool:
 
 def _norm_theme(theme: Any) -> str:
     t = str(theme or "dark").strip().lower()
-    return t if t in ("dark", "paper", "cinema", "story", "cartoon") else "dark"
+    return t if t in ("dark", "paper", "cinema", "story", "cartoon", "three3d") else "dark"
 
 
 def _theme_badge(theme: Any) -> str:
     t = _norm_theme(theme)
+    if t == "three3d":
+        return "🧊 3D Док"
     if t == "paper":
         return "📄 Бумага"
     if t == "cinema":
@@ -297,7 +299,9 @@ def build_systemd_run_cmd(
     live_flux: bool = False,
     live_veo: bool = False,
     memory_max: str = "1024M",
+    memory_high: str | None = None,
     memory_swap_max: str = "256M",
+    cpu_weight: int | None = None,
     oom_score_adjust: int = 200,
     runtime_max_sec: int = 480,
 ) -> list[str]:
@@ -315,6 +319,10 @@ def build_systemd_run_cmd(
         "-p", "Environment=HOME=/root",
         "-p", "Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin",
     ]
+    if memory_high:
+        cmd.extend(["-p", f"MemoryHigh={memory_high}"])
+    if cpu_weight is not None:
+        cmd.extend(["-p", f"CPUWeight={int(cpu_weight)}"])
     if private_network:
         # Изоляция ФС для Chromium с недоверенным JS: запрещаем запись везде, кроме work_dir,
         # и скрываем файлы с секретами/OAuth (`-` = безопасно, если путь отсутствует).
@@ -373,6 +381,9 @@ class SystemdWorkerRunner:
         live_flux: bool = False,
         live_veo: bool = False,
         memory_max: str = "1024M",
+        memory_high: str | None = None,
+        memory_swap_max: str = "256M",
+        cpu_weight: int | None = None,
         runtime_max_sec: int = 480,
     ) -> None:
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -382,6 +393,19 @@ class SystemdWorkerRunner:
         os.replace(tmp_req, req_path)
         if result_path.exists():
             result_path.unlink(missing_ok=True)
+
+        # Авто-бюджет памяти/CPU для Three.js WebGL (SwiftShader) на Chromium-шагах (`preflight-sheet`, `render`)
+        eff_mem_max = memory_max
+        eff_mem_high = memory_high
+        eff_swap_max = memory_swap_max
+        eff_cpu_weight = cpu_weight
+        if private_network and step in ("preflight-sheet", "render"):
+            sd_chk = _try_read_json(work_dir / "story_data.json") or {}
+            if _norm_theme(sd_chk.get("theme")) == "three3d":
+                eff_mem_high = eff_mem_high or "1350M"
+                eff_mem_max = "1650M"
+                eff_swap_max = "512M"
+                eff_cpu_weight = 60 if eff_cpu_weight is None else eff_cpu_weight
 
         cmd = build_systemd_run_cmd(
             unit_name=unit_name,
@@ -393,7 +417,10 @@ class SystemdWorkerRunner:
             live_tts=live_tts,
             live_flux=live_flux,
             live_veo=live_veo,
-            memory_max=memory_max,
+            memory_max=eff_mem_max,
+            memory_high=eff_mem_high,
+            memory_swap_max=eff_swap_max,
+            cpu_weight=eff_cpu_weight,
             runtime_max_sec=runtime_max_sec,
         )
         proc = await asyncio.create_subprocess_exec(
@@ -484,6 +511,10 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
+                InlineKeyboardButton(text="🇷🇺 RU · 🧊 3D Док (10-12с, ~$0.04)", callback_data=f"vid:lang:{job_id}:ru:three3d"),
+                InlineKeyboardButton(text="🇬🇧 EN · 🧊 3D Doc (10-12s, ~$0.04)", callback_data=f"vid:lang:{job_id}:en:three3d"),
+            ],
+            [
                 InlineKeyboardButton(text="🇷🇺 RU · 🌌 Тёмный", callback_data=f"vid:lang:{job_id}:ru"),
                 InlineKeyboardButton(text="🇬🇧 EN · 🌌 Dark", callback_data=f"vid:lang:{job_id}:en"),
             ],
@@ -542,15 +573,19 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
     else:
         theme_btn_txt = "📄 Стиль: Бумага ($0)"
     prev_btn_txt = (
-        "🎨 Озвучка + 4 кадра (~$0.19)"
-        if cur_theme == "cartoon"
+        "🧊 Озвучка + 3D-превью (~$0.04)"
+        if cur_theme == "three3d"
         else (
-            "🎬 Озвучка + 4 кино-кадра (~$0.19)"
-            if cur_theme == "cinema"
+            "🎨 Озвучка + 4 кадра (~$0.19)"
+            if cur_theme == "cartoon"
             else (
-                "🎭 Озвучка + Сюжет Opus (~$0.04)"
-                if cur_theme == "story"
-                else "🎙 Озвучка + 12 кадров (~$0.04)"
+                "🎬 Озвучка + 4 кино-кадра (~$0.19)"
+                if cur_theme == "cinema"
+                else (
+                    "🎭 Озвучка + Сюжет Opus (~$0.04)"
+                    if cur_theme == "story"
+                    else "🎙 Озвучка + 12 кадров (~$0.04)"
+                )
             )
         )
     )
@@ -2191,10 +2226,13 @@ class VideoFlowContext:
             if live_veo_flag:
                 r_kwargs["live_veo"] = True
         else:
+            is_3d_ren = _norm_theme(getattr(job, "theme", "dark")) == "three3d"
+            fps_lbl = "24fps · Three.js 3D" if is_3d_ren else "30fps"
+            mem_lbl = "1650M" if is_3d_ren else "1024M"
             await bot.send_message(
                 chat_id,
-                f"🚀 Видео #{job_id}: рендерю финальный MP4 <code>1080×1920 @ 30fps</code> "
-                f"(<code>{unit_name}</code>, <code>PrivateNetwork=yes</code>, <code>MemoryMax=1024M</code>)… ~90с.",
+                f"🚀 Видео #{job_id}: рендерю финальный MP4 <code>1080×1920 @ {fps_lbl}</code> "
+                f"(<code>{unit_name}</code>, <code>PrivateNetwork=yes</code>, <code>MemoryMax={mem_lbl}</code>)… ~90–120с.",
                 parse_mode="HTML",
             )
             r_kwargs = dict(
@@ -2204,8 +2242,8 @@ class VideoFlowContext:
                 request_payload={"out_mp4": str(out_mp4)},
                 result_path=res_path,
                 private_network=True,
-                memory_max="1024M",
-                runtime_max_sec=720 if _norm_theme(getattr(job, "theme", "dark")) == "story" else 600,
+                memory_max=mem_lbl,
+                runtime_max_sec=720 if _norm_theme(getattr(job, "theme", "dark")) in ("story", "three3d") else 600,
             )
         try:
             async with GLOBAL_WORKER_SEM:

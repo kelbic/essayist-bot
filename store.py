@@ -867,7 +867,7 @@ class Store:
             scene_source=str(d.get("scene_source") or ""),
             tts_model=str(d.get("tts_model") or "eleven_multilingual_v2"),
             lang=("en" if str(d.get("lang") or "ru").strip().lower() == "en" else "ru"),
-            theme=(str(d.get("theme") or "dark").strip().lower() if str(d.get("theme") or "dark").strip().lower() in ("dark", "paper", "cinema", "story", "cartoon") else "dark"),
+            theme=(str(d.get("theme") or "dark").strip().lower() if str(d.get("theme") or "dark").strip().lower() in ("dark", "paper", "cinema", "story", "cartoon", "three3d") else "dark"),
         )
 
     async def create_video_job(
@@ -886,7 +886,7 @@ class Store:
     ) -> int:
         now = _now()
         lang_norm = "en" if str(lang or "ru").strip().lower() == "en" else "ru"
-        theme_norm = str(theme or "dark").strip().lower() if str(theme or "dark").strip().lower() in ("dark", "paper", "cinema", "story", "cartoon") else "dark"
+        theme_norm = str(theme or "dark").strip().lower() if str(theme or "dark").strip().lower() in ("dark", "paper", "cinema", "story", "cartoon", "three3d") else "dark"
         media_json = json.dumps(list(media_paths or []), ensure_ascii=False)
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")
