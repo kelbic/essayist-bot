@@ -3064,21 +3064,22 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 cq.message,
                 f"🎬 <b>Видео #{job_id} — язык и визуальный стиль</b> ($0.00)\n"
                 f"<i>{html.escape(_safe_excerpt(job.source_text or '[фото]', 200))}</i>\n\n"
-                f"• <b>🌌 Тёмный</b> — Vox / космос / NASA Blue Marble ($0.04)\n"
-                f"• <b>📄 Бумага</b> — тёплый точечный лист (dot-grid), схемы чернилами ($0.04)\n"
-                f"• <b>🎨 Мульт</b> — живой 3D-мультфильм: 4 кадра Flux ($0.02) → Veo 3.1 Lite (~$0.48)",
+                f"• <b>🧊 3D Док (10-12с)</b> — Three.js 3D + X-Ray пролёт внутрь ($0.04)\n"
+                f"• <b>📄 Бумага</b> — тёплый dot-grid лист, крупные схемы чернилами ($0.04)\n"
+                f"• <b>🌌 Тёмный</b> — редакционный дашборд на фото-подложке / NASA ($0.04)\n"
+                f"• <b>🎭 Сюжет</b> — свободный 2D-мультфильм с героями ($0.04)\n"
+                f"• <b>🎬 Кино</b> — 35mm фото Nano Banana + живая графика (~$0.19)\n"
+                f"• <b>🎨 Мульт</b> — бумажная акварель Nano Banana → Veo 3.1 (~$0.66)",
                 kb=_kb_choose_lang(job_id),
             )
             return
 
         if action == "lang" and len(parts) >= 4:
             lang_pick = parts[3].strip().lower()
-            theme_pick = parts[4].strip().lower() if len(parts) >= 5 else "dark"
+            theme_pick = _norm_theme(parts[4].strip().lower() if len(parts) >= 5 else "dark")
             if lang_pick not in ("ru", "en"):
                 await cq.answer("Неверный язык", show_alert=True)
                 return
-            if theme_pick not in ("dark", "paper", "cinema", "story", "cartoon"):
-                theme_pick = "dark"
             if job.state not in ("choose_lang", "choose_format", "failed"):
                 await cq.answer(f"Выбор языка недоступен ({job.state})", show_alert=True)
                 return

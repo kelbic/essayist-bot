@@ -1717,3 +1717,28 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert any("Сюжет Opus" in b.text for row in kb_sc_st.inline_keyboard for b in row)
     kb_pr_st = vf._kb_preview_ready(jid_st, theme="story")
     assert any("Собрать MP4 ($0.00" in b.text for row in kb_pr_st.inline_keyboard for b in row)
+
+    # 10. Шаблон C `🧊 3D Док` (`three3d`, 10-12с): проверка, что клик по кнопке НЕ сбрасывается в dark!
+    jid_3d = await st.create_video_job(user_id=ADMIN_ID, source_text="Вояджер-1 за 26 млрд км от Земли", state="choose_format")
+    await cb_handler(_FakeCQ(f"vid:go:{jid_3d}"))
+    lang_cbs_3d = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
+    assert f"vid:lang:{jid_3d}:ru:three3d" in lang_cbs_3d and f"vid:lang:{jid_3d}:en:three3d" in lang_cbs_3d
+    await cb_handler(_FakeCQ(f"vid:lang:{jid_3d}:ru:three3d"))
+    await _drain_bg()
+    j3d = await st.get_video_job(jid_3d)
+    assert j3d is not None and j3d.lang == "ru" and j3d.theme == "three3d" and j3d.state == "script_edit"
+    assert runner.launches[-1]["request_payload"]["theme"] == "three3d"
+    kb_sc_3d = vf._kb_script_edit(jid_3d, script={"theme": "three3d"})
+    assert any("3D-превью" in b.text for row in kb_sc_3d.inline_keyboard for b in row)
+    cmd_3d = vf.build_systemd_run_cmd(
+        unit_name="essvid-3d-test",
+        step="render",
+        work_dir=tmp_path,
+        request_path=tmp_path / "r.json",
+        result_path=tmp_path / "o.json",
+        private_network=True,
+        memory_max="1650M",
+        memory_high="1350M",
+        cpu_weight=60,
+    )
+    assert "MemoryMax=1650M" in cmd_3d and "MemoryHigh=1350M" in cmd_3d and "CPUWeight=60" in cmd_3d
