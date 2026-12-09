@@ -1702,3 +1702,18 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert any("4 кино-кадра" in b.text for row in kb_sc_cin.inline_keyboard for b in row)
     kb_pr_cin = vf._kb_preview_ready(jid_cin, theme="cinema")
     assert any("Собрать MP4 ($0.00" in b.text for row in kb_pr_cin.inline_keyboard for b in row)
+
+    # 9. Шаблон B `🎭 Сюжет` (`story`): свободный процедурный Canvas 2D (Opus high, $0 T2I/Veo)
+    jid_st = await st.create_video_job(user_id=ADMIN_ID, source_text="Simba and Sky fly to Hawaii", state="choose_format")
+    await cb_handler(_FakeCQ(f"vid:go:{jid_st}"))
+    lang_cbs_st = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
+    assert f"vid:lang:{jid_st}:ru:story" in lang_cbs_st and f"vid:lang:{jid_st}:en:story" in lang_cbs_st
+    await cb_handler(_FakeCQ(f"vid:lang:{jid_st}:en:story"))
+    await _drain_bg()
+    jst = await st.get_video_job(jid_st)
+    assert jst is not None and jst.lang == "en" and jst.theme == "story" and jst.state == "script_edit"
+    assert runner.launches[-1]["request_payload"]["theme"] == "story"
+    kb_sc_st = vf._kb_script_edit(jid_st, script={"theme": "story"})
+    assert any("Сюжет Opus" in b.text for row in kb_sc_st.inline_keyboard for b in row)
+    kb_pr_st = vf._kb_preview_ready(jid_st, theme="story")
+    assert any("Собрать MP4 ($0.00" in b.text for row in kb_pr_st.inline_keyboard for b in row)

@@ -233,7 +233,7 @@ def _is_live_cartoon_fal_enabled() -> bool:
 
 def _norm_theme(theme: Any) -> str:
     t = str(theme or "dark").strip().lower()
-    return t if t in ("dark", "paper", "cinema", "cartoon") else "dark"
+    return t if t in ("dark", "paper", "cinema", "story", "cartoon") else "dark"
 
 
 def _theme_badge(theme: Any) -> str:
@@ -242,6 +242,8 @@ def _theme_badge(theme: Any) -> str:
         return "📄 Бумага"
     if t == "cinema":
         return "🎬 Кино"
+    if t == "story":
+        return "🎭 Сюжет"
     if t == "cartoon":
         return "🎨 Мульт"
     return "🌌 Тёмный"
@@ -494,6 +496,10 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🇬🇧 EN · 🎬 Cinema (~$0.19)", callback_data=f"vid:lang:{job_id}:en:cinema"),
             ],
             [
+                InlineKeyboardButton(text="🇷🇺 RU · 🎭 Сюжет (~$0.04)", callback_data=f"vid:lang:{job_id}:ru:story"),
+                InlineKeyboardButton(text="🇬🇧 EN · 🎭 Story (~$0.04)", callback_data=f"vid:lang:{job_id}:en:story"),
+            ],
+            [
                 InlineKeyboardButton(text="🇷🇺 RU · 🎨 Мульт (~$0.66)", callback_data=f"vid:lang:{job_id}:ru:cartoon"),
                 InlineKeyboardButton(text="🇬🇧 EN · 🎨 Cartoon (~$0.66)", callback_data=f"vid:lang:{job_id}:en:cartoon"),
             ],
@@ -541,7 +547,11 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
         else (
             "🎬 Озвучка + 4 кино-кадра (~$0.19)"
             if cur_theme == "cinema"
-            else "🎙 Озвучка + 12 кадров (~$0.04)"
+            else (
+                "🎭 Озвучка + Сюжет Opus (~$0.04)"
+                if cur_theme == "story"
+                else "🎙 Озвучка + 12 кадров (~$0.04)"
+            )
         )
     )
     rows.extend(
@@ -654,7 +664,8 @@ def _format_script_card(
     hud = str(script.get("hud_title") or "CANVAS V2").strip()[:60]
     beats = list(script.get("beats") or [])
     beat_lines = []
-    for b in beats[:6]:
+    max_show_beats = 10 if theme_norm == "story" else 6
+    for b in beats[:max_show_beats]:
         idx = b.get("index", len(beat_lines) + 1)
         bt = html.escape(str(b.get("title") or "")[:36])
         bv = html.escape(str(b.get("visual") or "")[:115])
@@ -1165,14 +1176,15 @@ class VideoFlowContext:
         job_theme = _norm_theme(getattr(job, "theme", "") or script.get("theme") or "dark")
         is_cartoon = job_theme == "cartoon"
         is_cinema = job_theme == "cinema"
+        is_story = job_theme == "story"
         live_flux = (
             _is_live_cartoon_fal_enabled()
             if (is_cartoon or is_cinema)
-            else (_is_live_flux_enabled() and self.enable_flux)
+            else (False if is_story else (_is_live_flux_enabled() and self.enable_flux))
         )
         sp = script.get("stage_plan") if isinstance(script.get("stage_plan"), dict) else {}
         zone_cnt = max(4, min(5, len(sp.get("zones") or [])))
-        est_flux = len(script.get("beats") or []) if (is_cartoon or is_cinema) else (zone_cnt if self.enable_flux else 0)
+        est_flux = 0 if is_story else (len(script.get("beats") or []) if (is_cartoon or is_cinema) else (zone_cnt if self.enable_flux else 0))
         mq_cnt = len([q for q in (script.get("media_queries") or []) if str(q or "").strip()])
         if is_cartoon:
             await bot.send_message(
@@ -1186,6 +1198,13 @@ class VideoFlowContext:
                 chat_id,
                 f"🎬 Видео #{job_id} (<b>Кино · 35mm + графика</b>): синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
                 f"{'' if live else ' [MOCK $0]'}, снимаю {max(3, est_flux)} кино-кадра через <code>Google Nano Banana</code> (~$0.16) и накладываю живую документальную анимацию…",
+                parse_mode="HTML",
+            )
+        elif is_story:
+            await bot.send_message(
+                chat_id,
+                f"🎭 Видео #{job_id} (<b>Сюжет · Opus 2D</b>): синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
+                f"{'' if live else ' [MOCK $0]'} и пишу свободную процедурную 2D-анимацию по словам (<b>$0.00 T2I</b>)…",
                 parse_mode="HTML",
             )
         else:
@@ -1227,7 +1246,7 @@ class VideoFlowContext:
                 private_network=False,
                 live_tts=live,
                 memory_max="768M",
-                runtime_max_sec=560,
+                runtime_max_sec=640 if is_story else 560,
             )
             if live_flux:
                 launch_kwargs["live_flux"] = True
@@ -1376,7 +1395,7 @@ class VideoFlowContext:
             meta = dict(gen_meta or {})
 
             if stage in ("pgen", "rscene"):
-                gen_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=590.0)
+                gen_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=670.0)
                 tts_cost = float(gen_res.get("cost_usd") or 0.0)
                 tts_chars = int(gen_res.get("tts_chars") or 0)
                 if tts_cost > 0 or tts_chars > 0:
@@ -2186,7 +2205,7 @@ class VideoFlowContext:
                 result_path=res_path,
                 private_network=True,
                 memory_max="1024M",
-                runtime_max_sec=600,
+                runtime_max_sec=720 if _norm_theme(getattr(job, "theme", "dark")) == "story" else 600,
             )
         try:
             async with GLOBAL_WORKER_SEM:
@@ -2201,7 +2220,7 @@ class VideoFlowContext:
 
     async def _await_render(self, bot: Bot, chat_id: int, job_id: int, unit_name: str, res_path: Path) -> None:
         try:
-            res = await self.runner.wait_result(unit_name, res_path, max_wait_s=640.0)
+            res = await self.runner.wait_result(unit_name, res_path, max_wait_s=750.0)
             job = await self.st.get_video_job(job_id)
             if not job or job.state != "rendering":
                 return
@@ -2485,7 +2504,7 @@ class VideoFlowContext:
                 unit_name, res_path, stage = r_unit, r_res_p, "render"
 
             if stage == "render":
-                r_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=620.0)
+                r_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=750.0)
                 job = await self.st.get_video_job(job_id)
                 if not job or job.state != "dubbing_en":
                     return
@@ -3020,7 +3039,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if lang_pick not in ("ru", "en"):
                 await cq.answer("Неверный язык", show_alert=True)
                 return
-            if theme_pick not in ("dark", "paper", "cinema", "cartoon"):
+            if theme_pick not in ("dark", "paper", "cinema", "story", "cartoon"):
                 theme_pick = "dark"
             if job.state not in ("choose_lang", "choose_format", "failed"):
                 await cq.answer(f"Выбор языка недоступен ({job.state})", show_alert=True)
