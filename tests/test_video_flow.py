@@ -1801,3 +1801,194 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert m_dash is not None and m_dash.group(1).startswith("Компания Sudo AI")
     m_ru_typo = vf._LITERAL_TEXT_RE.match("нет, возьми мой текст дословноЖ В тестах Sudo AI участвовали GPT-4o и Claude 3.5 Sonnet.")
     assert m_ru_typo is not None and "GPT-4o и Claude 3.5 Sonnet" in m_ru_typo.group(1)
+
+
+@pytest.mark.asyncio
+async def test_pavelmosk_video_tester_access_and_isolation(tmp_path: Path, monkeypatch):
+    """Тестировщик `@pavelmosk` получает полный доступ к видео по `@username` (с автопривязкой `user_id` в SQLite),
+    посторонние пользователи игнорируются, а каналы и задачи суперадмина надёжно изолированы."""
+    st = store.Store(str(tmp_path / "essayist.db"), str(tmp_path / "publish.jsonl"))
+    await st.init()
+    await st.seed_default_video_testers(list(vf.DEFAULT_VIDEO_TESTER_USERNAMES), note="тестирование видео")
+    bot = FakeBot()
+
+    def _on_launch(kw: dict):
+        step = kw["step"]
+        if step == "script":
+            return {
+                "ok": True,
+                "step": "script",
+                "script": {
+                    "lang": "ru",
+                    "voiceover_ru": "Пыль Сахары кормит Амазонию фосфором через океан.",
+                    "hud_title": "САХАРА // ФОСФОР",
+                    "hud_tag": "НАУКА",
+                    "beats": [
+                        {"index": 1, "title": "ХУК", "visual": "пустыня и облако пыли", "sfx_hint": "whoosh"},
+                        {"index": 2, "title": "ФИНАЛ", "visual": "зелёная Амазония", "sfx_hint": "chime"},
+                    ],
+                },
+            }
+        if step == "render":
+            out_p = Path(kw["request_payload"]["out_mp4"])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(b"\x00\x00\x00\x18ftypmp42TESTER")
+            return {"ok": True, "step": "render", "mp4_path": str(out_p), "render": {"duration_s": 11.5, "size_mb": 1.8, "fps": 30}}
+        return {"ok": True, "step": step}
+
+    admin_channel = SimpleNamespace(channel_id=42, title="Admin Private Channel", niche="AI")
+
+    async def _list_channels(uid: int):
+        return [admin_channel] if uid == ADMIN_ID else []
+
+    run_essay_mock = AsyncMock()
+    runner = FakeRunner(_on_launch)
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=_list_channels,
+        run_essay_cb=run_essay_mock,
+        runner=runner,
+        jobs_dir=tmp_path / "jobs",
+        use_opus=False,
+    )
+    ctx.sync_testers_from_rows(await st.list_video_testers())
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    async def _drain_bg():
+        for _ in range(40):
+            await asyncio.sleep(0.01)
+            if not vf._BG_TASKS:
+                break
+        if vf._BG_TASKS:
+            await asyncio.gather(*list(vf._BG_TASKS), return_exceptions=True)
+
+    # 1. Посторонний пользователь без допуска полностью игнорируется ($0.00, 0 задач)
+    STRANGER_ID = 666111222
+    m_stranger = make_message(bot, text="Сделай мне бесплатное видео", uid=STRANGER_ID, mid=10)
+    m_stranger.from_user.username = "random_stranger"
+    assert not ctx.is_video_user(m_stranger.from_user)
+    await ctx.handle_grouped_input([m_stranger])
+    assert await st.get_video_job(1) is None
+    assert m_stranger._answers == []
+
+    # 2. `@PavelMosk` (регистронезависимо, ранее неизвестный user_id) пишет тему -> задача создаётся, uid привязан в БД!
+    PAVEL_ID = 777888999
+    m_pavel = make_message(bot, text="Как пыль Сахары кормит Амазонию", uid=PAVEL_ID, mid=20)
+    m_pavel.from_user.username = "PavelMosk"
+    assert ctx.is_video_user(m_pavel.from_user)
+    await ctx.handle_grouped_input([m_pavel])
+
+    j_pavel = await st.get_video_job(1)
+    assert j_pavel is not None and j_pavel.user_id == PAVEL_ID and j_pavel.state == "choose_format"
+    testers = await st.list_video_testers()
+    pavel_row = next(r for r in testers if r["username"] == "pavelmosk")
+    assert pavel_row["user_id"] == PAVEL_ID and pavel_row["enabled"] == 1
+
+    # Даже если позже в Telegram скрыт username, доступ по привязанному числовому user_id сохраняется
+    ctx.sync_testers_from_rows(testers)
+    assert ctx.is_video_user(SimpleNamespace(id=PAVEL_ID, username=None))
+
+    cq_answers: list[str] = []
+
+    def _make_cq(data: str, uid: int, uname: str | None = None):
+        class _Msg:
+            chat = SimpleNamespace(id=uid, type="private")
+            photo = None
+            audio = None
+            video = None
+
+            async def edit_text(self, text: str, reply_markup=None, **_kw):
+                pass
+
+            async def edit_reply_markup(self, reply_markup=None, **_kw):
+                pass
+
+            async def answer(self, txt: str, **kw):
+                bot.sent_messages.append({"mid": bot._next_mid(), "chat_id": uid, "text": txt, **kw})
+
+        class _CQ:
+            def __init__(self):
+                self.from_user = SimpleNamespace(id=uid, username=uname)
+                self.data = data
+                self.message = _Msg()
+                self.bot = bot
+
+            async def answer(self, text: str = "", **_kw):
+                cq_answers.append(text)
+
+        return _CQ()
+
+    # 3. Если `@pavelmosk` нажмёт «📝 Разбор-эссе», каналы суперадмина НЕ светятся и задача возвращается в `choose_format`
+    await cb_handler(_make_cq("vid:essay:1", PAVEL_ID, "pavelmosk"))
+    assert run_essay_mock.await_count == 0
+    assert (await st.get_video_job(1)).state == "choose_format"
+    assert "нет подключённых каналов" in bot.sent_messages[-1]["text"]
+
+    # 4. `@pavelmosk` проходит сценарий -> правит сцену -> рендерит MP4 без Veo -> получает кэшированный EN-дубль
+    await cb_handler(_make_cq("vid:go:1", PAVEL_ID, "pavelmosk"))
+    await cb_handler(_make_cq("vid:lang:1:ru:cartoon", PAVEL_ID, "pavelmosk"))
+    await _drain_bg()
+    j_pavel = await st.get_video_job(1)
+    assert j_pavel is not None and j_pavel.state == "script_edit" and j_pavel.theme == "cartoon"
+
+    m_pavel_edit = make_message(bot, text="Сцена 1: Ветер поднимает облако фосфора над дюнами", uid=PAVEL_ID, mid=21)
+    m_pavel_edit.from_user.username = "pavelmosk"
+    await ctx.handle_grouped_input([m_pavel_edit])
+    assert (await st.get_video_job(1)).script_dict()["beats"][0]["visual"] == "Ветер поднимает облако фосфора над дюнами"
+
+    wd_pavel = Path(j_pavel.work_dir)
+    wd_pavel.mkdir(parents=True, exist_ok=True)
+    await st.update_video_job(1, state="preview_ready")
+    await cb_handler(_make_cq("vid:render_noveo:1", PAVEL_ID, "pavelmosk"))
+    await _drain_bg()
+    assert (await st.get_video_job(1)).state == "done"
+    assert bot.sent_videos[-1]["chat_id"] == PAVEL_ID
+
+    (wd_pavel / "final_en.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42ENPAVEL" * 900)
+    vids_before = len(bot.sent_videos)
+    await cb_handler(_make_cq("vid:duben:1", PAVEL_ID, "pavelmosk"))
+    assert len(bot.sent_videos) == vids_before + 1
+    assert bot.sent_videos[-1]["chat_id"] == PAVEL_ID
+
+    # 5. Изоляция чужих задач: `@pavelmosk` НЕ может управлять задачей суперадмина (а суперадмин — может всеми)
+    admin_jid = await st.create_video_job(user_id=ADMIN_ID, source_text="Секретный драфт админа", state="choose_format")
+    cq_answers.clear()
+    await cb_handler(_make_cq(f"vid:go:{admin_jid}", PAVEL_ID, "pavelmosk"))
+    assert cq_answers[-1] == "Задача не найдена"
+    assert (await st.get_video_job(admin_jid)).state == "choose_format"
+
+    # 6. Отзыв доступа (`/vrevoke @pavelmosk` или по `user_id`) мгновенно закрывает вход без дублей в таблице
+    await st.set_video_tester(PAVEL_ID, False)
+    rows_after_revoke = await st.list_video_testers()
+    assert len(rows_after_revoke) == 1 and rows_after_revoke[0]["enabled"] == 0
+    ctx.sync_testers_from_rows(rows_after_revoke)
+    assert not ctx.is_video_user(SimpleNamespace(id=PAVEL_ID, username="pavelmosk"))
+
+    # 7. Админ-команды `bot.py`: `/vgrant`, `/vusers`, `/vrevoke` и `/start` тестера работают live без рестарта
+    import bot as bot_mod
+    from aiogram.filters import CommandObject
+
+    monkeypatch.setattr(bot_mod, "st", st)
+    monkeypatch.setattr(bot_mod, "ADMIN", ADMIN_ID)
+    monkeypatch.setattr(bot_mod, "_video_ctx", ctx)
+
+    m_vg = make_message(bot, text="/vgrant @pavelmosk тест видео", uid=ADMIN_ID, mid=50)
+    await bot_mod.cmd_vgrant(m_vg, CommandObject(prefix="/", command="vgrant", args="@pavelmosk тест видео"))
+    assert "@pavelmosk" in m_vg._answers[-1]["text"]
+    assert ctx.is_video_user(SimpleNamespace(id=PAVEL_ID, username="pavelmosk"))
+
+    m_vu = make_message(bot, text="/vusers", uid=ADMIN_ID, mid=51)
+    await bot_mod.cmd_vusers(m_vu, CommandObject(prefix="/", command="vusers", args=""))
+    assert "✅ @pavelmosk" in m_vu._answers[-1]["text"] and str(PAVEL_ID) in m_vu._answers[-1]["text"]
+
+    m_start_pavel = make_message(bot, text="/start", uid=PAVEL_ID, mid=52)
+    m_start_pavel.from_user.username = "pavelmosk"
+    await bot_mod.cmd_start(m_start_pavel, CommandObject(prefix="/", command="start", args=None))
+    assert "🎬 Доступ к генерации видео открыт" in m_start_pavel._answers[-1]["text"]
+
+    m_vr = make_message(bot, text="/vrevoke @pavelmosk", uid=ADMIN_ID, mid=53)
+    await bot_mod.cmd_vrevoke(m_vr, CommandObject(prefix="/", command="vrevoke", args="@pavelmosk"))
+    assert "🚫" in m_vr._answers[-1]["text"]
+    assert not ctx.is_video_user(SimpleNamespace(id=PAVEL_ID, username="pavelmosk"))

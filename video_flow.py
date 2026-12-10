@@ -1,4 +1,4 @@
-"""Диалоговый видео-пайплайн Canvas v2 в `essayist-bot` (строго `ADMIN_USER_ID`, private chat).
+"""Диалоговый видео-пайплайн Canvas v2 в `essayist-bot` (`ADMIN_USER_ID` + допущенные тестеры, private chat).
 
 Реализует развилку без лишней траты токенов на лонгрид:
 - Вход (`$0.00`): текст / ссылка / forward / фото / альбом (`media_group_id` debounce 1.5с)
@@ -66,6 +66,24 @@ MAX_ASSETS_PER_JOB = 4
 SHORT_SOURCE_ENRICH_MAX_WORDS = 50
 DEFAULT_TTS_MODEL = "eleven_multilingual_v2"
 FALLBACK_TTS_MODEL = "eleven_v4"
+DEFAULT_VIDEO_TESTER_USERNAMES: tuple[str, ...] = ("pavelmosk",)
+
+
+def _parse_video_allowed_env(raw: str = "") -> tuple[set[int], set[str]]:
+    """Разбирает `VIDEO_ALLOWED_USERS` (через запятую/пробел: `@username` или числовые `user_id`)."""
+    ids: set[int] = set()
+    names: set[str] = set()
+    for tok in re.split(r"[,;\s]+", (raw or "").strip()):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if tok.lstrip("-").isdigit():
+            ids.add(int(tok))
+        else:
+            u = tok.lstrip("@").strip().lower()
+            if u:
+                names.add(u)
+    return ids, names
 
 _URL_STRIP_RE = re.compile(r"https?://\S+", re.I)
 _BRACKET_HDR_RE = re.compile(r"\[[^\]]{2,80}\]")
@@ -566,8 +584,10 @@ def _apply_theme_to_script(script: dict[str, Any] | None, new_theme: str) -> dic
 
 def _swap_cached_en_mp4_for_theme(wd: Path, old_theme: str, new_theme: str) -> None:
     """Архивирует/восстанавливает `final_en.mp4` при смене шаблона, чтобы `🇬🇧 EN-дубль` рендерил актуальный шаблон."""
-    old_t = _norm_theme(old_theme)
-    new_t = _norm_theme(new_theme)
+    old_raw = str(old_theme or "").strip().lower()
+    new_raw = str(new_theme or "").strip().lower()
+    old_t = "cartoon_noveo" if old_raw == "cartoon_noveo" else _norm_theme(old_raw)
+    new_t = "cartoon_noveo" if new_raw == "cartoon_noveo" else _norm_theme(new_raw)
     if old_t == new_t or not wd.is_dir():
         return
     cur_en = wd / "final_en.mp4"
@@ -985,7 +1005,56 @@ class VideoFlowContext:
     essayist_db: str = ""
     enrich_short_cb: Callable[[str], Awaitable[tuple[str, float, int, int]]] | None = None
     unfurl_text_cb: Callable[[str], Awaitable[str]] | None = None
+    allowed_user_ids: set[int] = field(default_factory=set)
+    allowed_usernames: set[str] = field(default_factory=lambda: set(DEFAULT_VIDEO_TESTER_USERNAMES))
     _mg_buffers: dict[str, _MediaGroupBuffer] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        env_ids, env_names = _parse_video_allowed_env(os.environ.get("VIDEO_ALLOWED_USERS", ""))
+        self.allowed_user_ids.update(env_ids)
+        self.allowed_usernames.update(env_names)
+
+    def sync_testers_from_rows(self, rows: list[dict[str, Any]]) -> None:
+        """Синхронизирует in-memory whitelist с таблицей `video_testers` (без рестарта бота)."""
+        env_ids, env_names = _parse_video_allowed_env(os.environ.get("VIDEO_ALLOWED_USERS", ""))
+        new_ids: set[int] = set(env_ids)
+        new_names: set[str] = set(env_names)
+        for r in rows or []:
+            if not r.get("enabled"):
+                continue
+            uname = str(r.get("username") or "").lstrip("@").strip().lower()
+            if uname:
+                new_names.add(uname)
+            raw_uid = r.get("user_id")
+            if raw_uid is not None and str(raw_uid).lstrip("-").isdigit():
+                uid_i = int(raw_uid)
+                if uid_i != 0:
+                    new_ids.add(uid_i)
+        self.allowed_user_ids = new_ids
+        self.allowed_usernames = new_names
+
+    def is_video_user(self, user: Any) -> bool:
+        """Проверяет доступ пользователя к видео-контуру (админ или тестер по `user_id`/`@username`)."""
+        uid = getattr(user, "id", None)
+        if not uid:
+            return False
+        uid_i = int(uid)
+        if self.admin_id > 0 and uid_i == self.admin_id:
+            return True
+        if uid_i in self.allowed_user_ids:
+            return True
+        uname = (getattr(user, "username", None) or "").strip().lstrip("@").lower()
+        if uname and uname in self.allowed_usernames:
+            self.allowed_user_ids.add(uid_i)
+            return True
+        return False
+
+    def can_manage_job(self, user: Any, job: store.VideoJob | None) -> bool:
+        """Проверяет право управлять задачей (владелец задачи или суперадмин)."""
+        if job is None or not self.is_video_user(user):
+            return False
+        uid_i = int(user.id)
+        return job.user_id == uid_i or (self.admin_id > 0 and uid_i == self.admin_id)
 
     def make_work_dir(self, job_id: int) -> Path:
         wd = self.jobs_dir / f"job_{job_id}"
@@ -2574,10 +2643,18 @@ class VideoFlowContext:
             except Exception:
                 pass
 
-    async def start_dub_en_step(self, bot: Bot, chat_id: int, job_id: int) -> bool:
+    async def start_dub_en_step(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job_id: int,
+        *,
+        caller_uid: int | None = None,
+    ) -> bool:
         """Запускает EN-дубль готового RU-видео (`done -> dubbing_en -> done`, `$0.00` Flux / `$0.00` scene)."""
         job0 = await self.st.get_video_job(job_id)
-        if not job0 or job0.user_id != self.admin_id:
+        eff_uid = int(caller_uid if caller_uid is not None else chat_id)
+        if not job0 or (job0.user_id != eff_uid and not (self.admin_id > 0 and eff_uid == self.admin_id)):
             await bot.send_message(chat_id, f"⚠️ Задача #{job_id} не найдена.")
             return False
         wd0 = Path(job0.work_dir) if job0.work_dir else None
@@ -2842,7 +2919,11 @@ class VideoFlowContext:
             return
         chans = await self.list_channels_cb(uid)
         if not chans:
-            await message.answer("У тебя нет подключённых каналов для разбора-эссе.")
+            await self.st.update_video_job(job_id, state="choose_format")
+            await message.answer(
+                "У тебя нет подключённых каналов для разбора-эссе — можно собрать 🎬 Видеоролик:",
+                reply_markup=_kb_choose_format(job_id),
+            )
             return
         if len(chans) == 1:
             ch = chans[0]
@@ -2868,9 +2949,12 @@ class VideoFlowContext:
         if not messages:
             return
         primary = messages[0]
-        uid = primary.from_user.id if primary.from_user else 0
-        if uid != self.admin_id or primary.chat.type != "private":
+        user_obj = primary.from_user
+        uid = int(user_obj.id) if user_obj and getattr(user_obj, "id", None) else 0
+        if not user_obj or not self.is_video_user(user_obj) or primary.chat.type != "private":
             return
+        if uid != self.admin_id and getattr(user_obj, "username", None):
+            await self.st.bind_video_tester_uid(user_obj.username, uid)
 
         texts = [
             (m.text or m.caption or "").strip()
@@ -3214,17 +3298,24 @@ class VideoFlowContext:
 def create_video_router(ctx: VideoFlowContext) -> Router:
     """Создаёт изолированный `aiogram.Router` (подключать ПОСЛЕ всех штатных хэндлеров `bot.py`)."""
     router = Router(name="essayist_video_flow")
-    admin_filter = (F.from_user.id == ctx.admin_id) & (F.chat.type == "private")
+
+    def _is_vid_msg(message: Message) -> bool:
+        return bool(message.chat and message.chat.type == "private" and ctx.is_video_user(message.from_user))
+
+    def _is_vid_cb(cq: CallbackQuery) -> bool:
+        return bool(ctx.is_video_user(cq.from_user))
 
     async def _enqueue_message(message: Message) -> None:
         mg_id = message.media_group_id
         if not mg_id:
             await ctx.handle_grouped_input([message])
             return
-        buf = ctx._mg_buffers.get(mg_id)
+        uid_key = message.from_user.id if message.from_user else 0
+        buf_key = f"{uid_key}:{mg_id}"
+        buf = ctx._mg_buffers.get(buf_key)
         if buf is None:
             buf = _MediaGroupBuffer()
-            ctx._mg_buffers[mg_id] = buf
+            ctx._mg_buffers[buf_key] = buf
         buf.messages.append(message)
         if buf.task is not None and not buf.task.done():
             buf.task.cancel()
@@ -3239,16 +3330,18 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 b.messages.sort(key=lambda m: m.message_id)
                 await ctx.handle_grouped_input(b.messages)
 
-        buf.task = _track_task(_flush(mg_id))
+        buf.task = _track_task(_flush(buf_key))
 
-    @router.message(admin_filter, Command("v", "e"))
+    @router.message(_is_vid_msg, Command("v", "e"))
     async def cmd_ve(message: Message) -> None:
         await _enqueue_message(message)
 
-    @router.callback_query(F.from_user.id == ctx.admin_id, F.data.startswith("vid:"))
+    @router.callback_query(_is_vid_cb, F.data.startswith("vid:"))
     async def cb_video(cq: CallbackQuery) -> None:
-        if not cq.from_user or cq.from_user.id != ctx.admin_id:
+        if not cq.from_user or not ctx.is_video_user(cq.from_user):
             return
+        if cq.from_user.id != ctx.admin_id and getattr(cq.from_user, "username", None):
+            await ctx.st.bind_video_tester_uid(cq.from_user.username, cq.from_user.id)
         parts = (cq.data or "").split(":")
         if len(parts) < 3:
             await cq.answer("Некорректная кнопка", show_alert=True)
@@ -3260,11 +3353,11 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             await cq.answer("Некорректный ID задачи", show_alert=True)
             return
         job = await ctx.st.get_video_job(job_id)
-        if not job or job.user_id != ctx.admin_id:
+        if not ctx.can_manage_job(cq.from_user, job):
             await cq.answer("Задача не найдена", show_alert=True)
             return
 
-        chat_id = cq.message.chat.id if cq.message else ctx.admin_id
+        chat_id = cq.message.chat.id if cq.message else cq.from_user.id
 
         if action == "cancel":
             old_unit = job.unit_name
@@ -3460,7 +3553,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             await cq.answer("Ветка разбора-эссе")
             await _safe_edit_markup(cq.message, kb=None)
             if cq.message is not None:
-                await ctx.start_essay_branch(cq.message, ctx.admin_id, job_id)
+                await ctx.start_essay_branch(cq.message, cq.from_user.id, job_id)
             return
 
         if action == "ech" and len(parts) >= 4:
@@ -3480,7 +3573,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             await cq.answer("Запускаю разбор-эссе…")
             await _safe_edit_markup(cq.message, f"📝 Задача <b>#{job_id}</b> отправлена в разбор-эссе (канал {ch_id}).", kb=None)
             if cq.message is not None:
-                await ctx.run_essay_cb(cq.message, ctx.admin_id, ch_id, job.source_text)
+                await ctx.run_essay_cb(cq.message, cq.from_user.id, ch_id, job.source_text)
             return
 
         if action == "var" and len(parts) >= 4:
@@ -3601,7 +3694,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         if action == "duben":
             await cq.answer("Запускаю EN-дубль…")
-            await ctx.start_dub_en_step(cq.bot, chat_id, job_id)
+            await ctx.start_dub_en_step(cq.bot, chat_id, job_id, caller_uid=cq.from_user.id)
             return
 
         if action == "retry" and len(parts) >= 4:
@@ -3630,8 +3723,8 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         await cq.answer("Неизвестное действие", show_alert=True)
 
-    # Catch-all входящих сообщений админа в ЛС (НЕ трогает слэш-команды, кроме фото с подписью /v или /e!)
-    @router.message(admin_filter, (F.text & ~F.text.startswith("/")) | F.photo)
+    # Catch-all входящих сообщений админа и тестеров в ЛС (НЕ трогает слэш-команды, кроме фото с подписью /v или /e!)
+    @router.message(_is_vid_msg, (F.text & ~F.text.startswith("/")) | F.photo)
     async def on_admin_incoming(message: Message) -> None:
         await _enqueue_message(message)
 

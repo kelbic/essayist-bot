@@ -268,6 +268,14 @@ CREATE TABLE IF NOT EXISTS video_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_video_jobs_user_state ON video_jobs(user_id, state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_video_jobs_card ON video_jobs(user_id, card_msg_id);
+CREATE TABLE IF NOT EXISTS video_testers (
+    key        TEXT PRIMARY KEY,
+    username   TEXT NOT NULL DEFAULT '',
+    user_id    INTEGER,
+    enabled    INTEGER NOT NULL DEFAULT 1,
+    note       TEXT,
+    granted_at TEXT NOT NULL
+);
 """
 
 
@@ -1048,3 +1056,73 @@ class Store:
                 (float(delta_usd), _now(), int(job_id)),
             )
             await db.commit()
+
+    # ------------------------------------------------ Допуски тестировщиков видео (@username / user_id)
+    @staticmethod
+    def _norm_tester_target(target: str | int) -> tuple[str, str, int | None]:
+        raw = str(target or "").strip()
+        if raw.lstrip("-").isdigit():
+            uid = int(raw)
+            return f"id:{uid}", "", uid
+        uname = raw.lstrip("@").strip().lower()
+        return f"u:{uname}", uname, None
+
+    async def seed_default_video_testers(self, usernames: list[str] | tuple[str, ...], note: str = "video-tester") -> None:
+        now = _now()
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            for u in usernames:
+                key, uname, _ = self._norm_tester_target(u)
+                if not uname:
+                    continue
+                await db.execute(
+                    "INSERT OR IGNORE INTO video_testers(key, username, user_id, enabled, note, granted_at) "
+                    "VALUES(?, ?, NULL, 1, ?, ?)",
+                    (key, uname, note, now),
+                )
+            await db.commit()
+
+    async def set_video_tester(self, target: str | int, enabled: bool, note: str | None = None) -> dict:
+        key, uname, uid = self._norm_tester_target(target)
+        if not uname and uid is None:
+            raise ValueError("Пустой username/user_id")
+        now = _now()
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            if not enabled and uid is not None:
+                # Если отзывают по user_id — выключаем и запись с привязанным username без дубля
+                cur = await db.execute("UPDATE video_testers SET enabled=0 WHERE user_id=? OR key=?", (uid, key))
+                if cur.rowcount > 0:
+                    await db.commit()
+                    return {"key": key, "username": uname, "user_id": uid, "enabled": enabled}
+            await db.execute(
+                "INSERT INTO video_testers(key, username, user_id, enabled, note, granted_at) "
+                "VALUES(?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET enabled=excluded.enabled, "
+                "note=COALESCE(excluded.note, video_testers.note), "
+                "user_id=COALESCE(excluded.user_id, video_testers.user_id)",
+                (key, uname, uid, 1 if enabled else 0, note, now),
+            )
+            await db.commit()
+        return {"key": key, "username": uname, "user_id": uid, "enabled": enabled}
+
+    async def bind_video_tester_uid(self, username: str, user_id: int) -> None:
+        uname = str(username or "").lstrip("@").strip().lower()
+        if not uname or not user_id:
+            return
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute(
+                "UPDATE video_testers SET user_id=? WHERE key=? AND (user_id IS NULL OR user_id != ?)",
+                (int(user_id), f"u:{uname}", int(user_id)),
+            )
+            await db.commit()
+
+    async def list_video_testers(self) -> list[dict]:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                "SELECT key, username, user_id, enabled, note, granted_at FROM video_testers ORDER BY granted_at ASC"
+            )).fetchall()
+        return [dict(r) for r in rows]

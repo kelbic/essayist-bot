@@ -523,16 +523,27 @@ async def cmd_start(message: Message, command: CommandObject) -> None:
     if not _is_admin(uid):
         just_granted = await st.ensure_trial(uid)  # авто-триал, ровно один раз
 
+    is_vid_tester = bool(_video_ctx is not None and not _is_admin(uid) and _video_ctx.is_video_user(message.from_user))
+    if is_vid_tester and getattr(message.from_user, "username", None):
+        await st.bind_video_tester_uid(message.from_user.username, uid)
+    vid_guide = (
+        "\n\n🎬 Доступ к генерации видео открыт:\n"
+        "• Просто пришли текст, ссылку, пересланный пост или фото в этот чат (или /v <тема>)\n"
+        "• Выбери язык (🇷🇺 RU / 🇬🇧 EN), один из 3 вариантов хука и любой из 6 шаблонов "
+        "(📄 Бумага, 🌌 Тёмный, 🧊 3D Док, 🎭 Сюжет, 🎬 Кино, 🎨 Мульт с Veo или без Veo)\n"
+        "• Править сценарий или конкретную сцену можно прямо текстом в ответ (например: «Сцена 2: ...»)"
+    ) if is_vid_tester else ""
+
     deeplink = parse_essay_deeplink(command.args if command else None)
     if deeplink is not None:
         await _handle_deeplink_essay(message, uid, deeplink)
         return
     if await auth.is_entitled(st, uid, ADMIN):
         suffix = ""
-        if just_granted:
+        if just_granted and not is_vid_tester:
             suffix = (f"\n\n🎁 Включил триал: 7 дней и 20 разборов — без карты. "
                       f"Дальше — {PRICE_STARS_ESSAY}⭐ за {PAID_DAYS} дней.")
-        elif not _is_admin(uid):
+        elif not _is_admin(uid) and not is_vid_tester:
             plan, used, quota, exp = await st.quota_state(uid)
             dleft = _days_left(exp) if exp else None
             if quota >= 0:
@@ -545,7 +556,10 @@ async def cmd_start(message: Message, command: CommandObject) -> None:
             "• /essay <id> — собрать разбор по теме канала (или своей)\n"
             "• /timer — автоподбор: вкл/выкл и частота по каналам\n\n"
             "Чтобы автоподбор постил, бот должен быть админом твоего канала с правом Post Messages."
+            + vid_guide
             + suffix)
+    elif is_vid_tester:
+        await message.answer("Привет! Это Essayist." + vid_guide)
     else:
         await message.answer(
             "Привет! Это Essayist — бот авторских разборов для каналов.\n\n"
@@ -804,6 +818,79 @@ async def cmd_grants(message: Message, command: CommandObject) -> None:
     await message.answer("Допуски Essayist Pro:\n" + "\n".join(lines))
 
 
+async def _sync_video_testers_live() -> list[dict]:
+    rows = await st.list_video_testers()
+    if _video_ctx is not None:
+        _video_ctx.sync_testers_from_rows(rows)
+    return rows
+
+
+@dp.message(Command("vgrant"))
+async def cmd_vgrant(message: Message, command: CommandObject) -> None:
+    if not _is_admin(message.from_user.id):
+        return
+    tokens = (command.args or "").split()
+    if not tokens:
+        await message.answer("Формат: /vgrant <@username | user_id> [заметка]")
+        return
+    target = tokens[0].strip()
+    note = " ".join(tokens[1:]).strip() or None
+    try:
+        rec = await st.set_video_tester(target, True, note=note)
+    except ValueError:
+        await message.answer("Формат: /vgrant <@username | user_id> [заметка]")
+        return
+    await _sync_video_testers_live()
+    lbl = f"@{rec['username']}" if rec["username"] else str(rec["user_id"])
+    await message.answer(
+        f"✅ Доступ к генерации видео открыт: {lbl}"
+        + (f" — {note}" if note else "")
+        + "\nПользователь может сразу писать боту текст/ссылку/фото или /v <тема>."
+    )
+
+
+@dp.message(Command("vrevoke"))
+async def cmd_vrevoke(message: Message, command: CommandObject) -> None:
+    if not _is_admin(message.from_user.id):
+        return
+    target = (command.args or "").strip()
+    if not target:
+        await message.answer("Формат: /vrevoke <@username | user_id>")
+        return
+    try:
+        rec = await st.set_video_tester(target, False)
+    except ValueError:
+        await message.answer("Формат: /vrevoke <@username | user_id>")
+        return
+    await _sync_video_testers_live()
+    lbl = f"@{rec['username']}" if rec["username"] else str(rec["user_id"])
+    await message.answer(f"🚫 Доступ к генерации видео отозван: {lbl}")
+
+
+@dp.message(Command("vusers"))
+async def cmd_vusers(message: Message, command: CommandObject) -> None:
+    if not _is_admin(message.from_user.id):
+        return
+    rows = await _sync_video_testers_live()
+    if not rows:
+        await message.answer("Список тестировщиков видео пуст.")
+        return
+    lines = []
+    for r in rows:
+        mark = "✅" if r.get("enabled") else "🚫"
+        uname = f"@{r['username']}" if r.get("username") else ""
+        uid_val = r.get("user_id")
+        if uname and uid_val:
+            who = f"{uname} (id={uid_val})"
+        elif uname:
+            who = f"{uname} (ещё не писал боту)"
+        else:
+            who = f"id={uid_val}"
+        note = f" — {r['note']}" if r.get("note") else ""
+        lines.append(f"{mark} {who}{note}")
+    await message.answer("🎬 Допуски к генерации видео:\n" + "\n".join(lines))
+
+
 @dp.message(Command("help"))
 async def cmd_help(message: Message, command: CommandObject) -> None:
     uid = message.from_user.id
@@ -825,10 +912,21 @@ async def cmd_help(message: Message, command: CommandObject) -> None:
             f"• /grant <user_id> [дни|forever] [заметка] — выдать доступ (по умолчанию {TRIAL_DAYS} дн.)\n"
             "• /revoke <user_id> — снять доступ\n"
             "• /grants — список допусков со сроками\n"
+            "• /vgrant <@username|user_id> [заметка] — открыть доступ к генерации видео\n"
+            "• /vrevoke <@username|user_id> — отозвать доступ к видео\n"
+            "• /vusers — список тестировщиков видео\n"
             "• /costs [дни] — расходы (эссе + видео TTS)\n"
             "• /v <текст> — сразу в ветку 🎬 Видеоролик (Canvas v2)\n"
             "• /e <текст> — сразу в ветку 📝 Разбор-эссе\n"
             "• Любое пересланное сообщение/фото в ЛС — развилка 🎬 | 📝 ($0.00)")
+    elif _video_ctx is not None and _video_ctx.is_video_user(message.from_user):
+        if getattr(message.from_user, "username", None):
+            await st.bind_video_tester_uid(message.from_user.username, uid)
+        base += (
+            "\n\n🎬 Генерация видео:\n"
+            "• Пришли текст, ссылку, пересланный пост или фото в ЛС → нажми «🎬 Видеоролик»\n"
+            "• /v <тема или текст> — сразу перейти к написанию сценария\n"
+            "• После сценария доступны 6 шаблонов (Бумага, Тёмный, 3D Док, Сюжет, Кино, Мульт) и правки текстом")
     await message.answer(base)
 
 
@@ -1645,8 +1743,14 @@ async def main() -> None:
     if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN не задан в .env")
     await st.init()
+    await st.seed_default_video_testers(
+        list(video_flow.DEFAULT_VIDEO_TESTER_USERNAMES),
+        note="тестирование видео",
+    )
     await crosslinks.ensure_crosslinks_table(TWIDGEST_DB)
     vctx = _ensure_video_router()
+    if vctx is not None:
+        vctx.sync_testers_from_rows(await st.list_video_testers())
     bot = Bot(token)
     if vctx is not None:
         rec = await vctx.recover_inflight_jobs(bot)
