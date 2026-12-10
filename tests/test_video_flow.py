@@ -1654,24 +1654,23 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     # На карточке Шага 1 доступны все 6 шаблонов (`paper`, `dark`, `three3d`, `story`, `cinema`, `cartoon`) за $0.00!
     kb_step1 = vf._kb_script_edit(jid_p, script=jp.script_dict())
     step1_btns = {b.callback_data: b.text for row in kb_step1.inline_keyboard for b in row}
-    for t_expected, cost_sub in (
-        ("paper", "~$0.04"),
-        ("dark", "~$0.04"),
-        ("three3d", "~$0.04"),
-        ("story", "~$0.04"),
-        ("cinema", "~$0.19"),
-        ("cartoon", "~$0.66"),
-    ):
+    for t_expected in ("paper", "dark", "three3d", "story", "cinema", "cartoon"):
         cb_k = f"vid:theme:{jid_p}:{t_expected}"
-        assert cb_k in step1_btns and cost_sub in step1_btns[cb_k]
+        assert cb_k in step1_btns and "~$" in step1_btns[cb_k]
+
+    # Динамический расчёт цены `🎨 Мульт`: на длинном 55-словном сценарии (4 бита, ~24с) смета честная (~$0.92), а не заниженная ~$0.66
+    short_costs = vf._estimate_template_cost_tails({"voiceover_ru": " ".join(["слово"] * 35), "beats": [{}, {}, {}, {}]})
+    long_costs = vf._estimate_template_cost_tails({"voiceover_ru": " ".join(["модель"] * 55), "beats": [{}, {}, {}, {}]})
+    assert short_costs["cartoon"][0] == " (~$0.67)"
+    assert long_costs["cartoon"][0] == " (~$0.92)"
 
     l_cnt = len(runner.launches)
     for t_pick, expected_btn_sub in (
         ("dark", "12 кадров"),
-        ("cinema", "4 кино-кадра"),
+        ("cinema", "кино-кадр"),
         ("story", "Сюжет Opus"),
         ("three3d", "3D-превью"),
-        ("cartoon", "4 кадра"),
+        ("cartoon", "кадр"),
         ("paper", "12 кадров"),
     ):
         await cb_handler(_FakeCQ(f"vid:theme:{jid_p}:{t_pick}"))
@@ -1691,8 +1690,8 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     picker_kb = edited[-1][1]
     picker_btns = {b.callback_data: b.text for row in picker_kb.inline_keyboard for b in row}
     assert f"vid:theme:{jid_p}:three3d" in picker_btns and "($0)" in picker_btns[f"vid:theme:{jid_p}:three3d"]
-    assert "~$0.16" in picker_btns[f"vid:theme:{jid_p}:cinema"]
-    assert "~$0.64" in picker_btns[f"vid:theme:{jid_p}:cartoon"]
+    assert "~$" in picker_btns[f"vid:theme:{jid_p}:cinema"]
+    assert "~$" in picker_btns[f"vid:theme:{jid_p}:cartoon"]
     assert f"vid:tback:{jid_p}:prev" in picker_btns
     # Кнопка «⬅️ Назад» возвращает клавиатуру Шага 2
     await cb_handler(_FakeCQ(f"vid:tback:{jid_p}:prev"))

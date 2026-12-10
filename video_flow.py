@@ -599,33 +599,68 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
 
 _VARIANT_NUM_EMOJI: tuple[str, ...] = ("1️⃣", "2️⃣", "3️⃣")
 
-_TEMPLATE_GRID: tuple[tuple[tuple[str, str, str, str], ...], ...] = (
+_TEMPLATE_BASE_ROWS: tuple[tuple[tuple[str, str], ...], ...] = (
     (
-        ("paper", "📄 Бумага", " (~$0.04)", " ($0)"),
-        ("dark", "🌌 Тёмный", " (~$0.04)", " ($0)"),
+        ("paper", "📄 Бумага"),
+        ("dark", "🌌 Тёмный"),
     ),
     (
-        ("three3d", "🧊 3D Док", " (~$0.04)", " ($0)"),
-        ("story", "🎭 Сюжет", " (~$0.04)", " ($0)"),
+        ("three3d", "🧊 3D Док"),
+        ("story", "🎭 Сюжет"),
     ),
     (
-        ("cinema", "🎬 Кино", " (~$0.19)", " (~$0.16)"),
-        ("cartoon", "🎨 Мульт", " (~$0.66)", " (~$0.64)"),
+        ("cinema", "🎬 Кино"),
+        ("cartoon", "🎨 Мульт"),
     ),
 )
+
+
+def _estimate_template_cost_tails(script: dict[str, Any] | None = None) -> dict[str, tuple[str, str]]:
+    """Динамически оценивает `(full_cost_tail, post_tts_rebuild_tail)` по длине озвучки и числу сцен."""
+    sc = script if isinstance(script, dict) else {}
+    lang_s = str(sc.get("lang") or "ru").strip().lower()
+    vo = str(sc.get("voiceover_en") if lang_s == "en" else (sc.get("voiceover_ru") or sc.get("voiceover_en") or "")).strip()
+    wc = len(vo.split()) if vo else 0
+    tts_usd = max(0.03, round((len(vo) / 1000.0) * 0.11, 2)) if vo else 0.04
+    beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
+    n_cartoon = max(3, min(6, len(beats) or 4))
+    n_cinema = max(3, min(5, len(beats) or 4))
+    est_dur_s = max(10.0, wc / 2.30) if wc >= 10 else 15.5
+    avg_beat_s = est_dur_s / float(n_cartoon)
+    veo_sec_per_shot = 4 if avg_beat_s <= 4.65 else (6 if avg_beat_s <= 6.85 else 8)
+    veo_usd = n_cartoon * veo_sec_per_shot * 0.03
+    kf_cartoon_usd = n_cartoon * 0.0398
+    kf_cinema_usd = n_cinema * 0.0398
+
+    tts_lbl = f" (~${tts_usd:.2f})"
+    cin_full = f" (~${tts_usd + kf_cinema_usd:.2f})"
+    cin_rb = f" (~${kf_cinema_usd:.2f})"
+    car_full = f" (~${tts_usd + kf_cartoon_usd + veo_usd:.2f})"
+    car_rb = f" (~${kf_cartoon_usd + veo_usd:.2f})"
+    return {
+        "paper": (tts_lbl, " ($0)"),
+        "dark": (tts_lbl, " ($0)"),
+        "three3d": (tts_lbl, " ($0)"),
+        "story": (tts_lbl, " ($0)"),
+        "cinema": (cin_full, cin_rb),
+        "cartoon": (car_full, car_rb),
+    }
 
 
 def _build_theme_grid_rows(
     job_id: int,
     *,
     cur_theme: str,
+    script: dict[str, Any] | None = None,
     show_rebuild_cost: bool = False,
 ) -> list[list[InlineKeyboardButton]]:
     t_cur = _norm_theme(cur_theme)
+    costs = _estimate_template_cost_tails(script)
     grid_rows: list[list[InlineKeyboardButton]] = []
-    for row_spec in _TEMPLATE_GRID:
+    for row_spec in _TEMPLATE_BASE_ROWS:
         btn_row: list[InlineKeyboardButton] = []
-        for t_id, lbl, full_cost, rebuild_cost in row_spec:
+        for t_id, lbl in row_spec:
+            full_cost, rebuild_cost = costs.get(t_id, (" (~$0.04)", " ($0)"))
             mark = "✅ " if t_id == t_cur else ""
             if show_rebuild_cost:
                 cost_tail = "" if t_id == t_cur else rebuild_cost
@@ -646,9 +681,10 @@ def _kb_theme_picker(
     *,
     cur_theme: str = "paper",
     origin: str = "prev",
+    script: dict[str, Any] | None = None,
 ) -> InlineKeyboardMarkup:
     orig = origin if origin in ("prev", "done", "fail") else "prev"
-    rows = _build_theme_grid_rows(job_id, cur_theme=cur_theme, show_rebuild_cost=True)
+    rows = _build_theme_grid_rows(job_id, cur_theme=cur_theme, script=script, show_rebuild_cost=True)
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vid:tback:{job_id}:{orig}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -674,20 +710,31 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
         if len(var_row) >= 2:
             rows.append(var_row)
     cur_theme = _norm_theme((script or {}).get("theme") or "paper")
-    rows.extend(_build_theme_grid_rows(job_id, cur_theme=cur_theme, show_rebuild_cost=False))
+    rows.extend(_build_theme_grid_rows(job_id, cur_theme=cur_theme, script=script, show_rebuild_cost=False))
+    beats_list = [b for b in ((script or {}).get("beats") or []) if isinstance(b, dict)]
+    n_car = max(3, min(6, len(beats_list) or 4))
+    n_cin = max(3, min(5, len(beats_list) or 4))
+    vo_s = str(
+        (script or {}).get("voiceover_en")
+        if str((script or {}).get("lang") or "ru").strip().lower() == "en"
+        else ((script or {}).get("voiceover_ru") or (script or {}).get("voiceover_en") or "")
+    ).strip()
+    tts_est = max(0.03, round((len(vo_s) / 1000.0) * 0.11, 2)) if vo_s else 0.04
+    car_word = "кадра" if n_car in (3, 4) else "кадров"
+    cin_word = "кино-кадра" if n_cin in (3, 4) else "кино-кадров"
     prev_btn_txt = (
-        "🧊 Озвучка + 3D-превью (~$0.04)"
+        f"🧊 Озвучка + 3D-превью (~${tts_est:.2f})"
         if cur_theme == "three3d"
         else (
-            "🎨 Озвучка + 4 кадра (~$0.19)"
+            f"🎨 Озвучка + {n_car} {car_word} (~${tts_est + n_car * 0.0398:.2f})"
             if cur_theme == "cartoon"
             else (
-                "🎬 Озвучка + 4 кино-кадра (~$0.19)"
+                f"🎬 Озвучка + {n_cin} {cin_word} (~${tts_est + n_cin * 0.0398:.2f})"
                 if cur_theme == "cinema"
                 else (
-                    "🎭 Озвучка + Сюжет Opus (~$0.04)"
+                    f"🎭 Озвучка + Сюжет Opus (~${tts_est:.2f})"
                     if cur_theme == "story"
-                    else "🎙 Озвучка + 12 кадров (~$0.04)"
+                    else f"🎙 Озвучка + 12 кадров (~${tts_est:.2f})"
                 )
             )
         )
@@ -3226,7 +3273,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             await cq.answer("Выбери визуальный шаблон ($0.00 TTS)")
             await _safe_edit_markup(
                 cq.message,
-                kb=_kb_theme_picker(job_id, cur_theme=cur_theme, origin=origin),
+                kb=_kb_theme_picker(job_id, cur_theme=cur_theme, origin=origin, script=cur_sc),
             )
             return
 
