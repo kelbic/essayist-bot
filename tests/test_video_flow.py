@@ -1653,9 +1653,17 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
 
     # На карточке Шага 1 доступны все 6 шаблонов (`paper`, `dark`, `three3d`, `story`, `cinema`, `cartoon`) за $0.00!
     kb_step1 = vf._kb_script_edit(jid_p, script=jp.script_dict())
-    step1_cbs = [b.callback_data for row in kb_step1.inline_keyboard for b in row]
-    for t_expected in ("paper", "dark", "three3d", "story", "cinema", "cartoon"):
-        assert f"vid:theme:{jid_p}:{t_expected}" in step1_cbs
+    step1_btns = {b.callback_data: b.text for row in kb_step1.inline_keyboard for b in row}
+    for t_expected, cost_sub in (
+        ("paper", "~$0.04"),
+        ("dark", "~$0.04"),
+        ("three3d", "~$0.04"),
+        ("story", "~$0.04"),
+        ("cinema", "~$0.19"),
+        ("cartoon", "~$0.66"),
+    ):
+        cb_k = f"vid:theme:{jid_p}:{t_expected}"
+        assert cb_k in step1_btns and cost_sub in step1_btns[cb_k]
 
     l_cnt = len(runner.launches)
     for t_pick, expected_btn_sub in (
@@ -1681,8 +1689,11 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     await st.update_video_job(jid_p, state="preview_ready", preview_mp3_path=str(wd_p / "preview_audio.mp3"))
     await cb_handler(_FakeCQ(f"vid:tmenu:{jid_p}:prev"))
     picker_kb = edited[-1][1]
-    picker_cbs = [b.callback_data for row in picker_kb.inline_keyboard for b in row]
-    assert f"vid:theme:{jid_p}:three3d" in picker_cbs and f"vid:tback:{jid_p}:prev" in picker_cbs
+    picker_btns = {b.callback_data: b.text for row in picker_kb.inline_keyboard for b in row}
+    assert f"vid:theme:{jid_p}:three3d" in picker_btns and "($0)" in picker_btns[f"vid:theme:{jid_p}:three3d"]
+    assert "~$0.16" in picker_btns[f"vid:theme:{jid_p}:cinema"]
+    assert "~$0.64" in picker_btns[f"vid:theme:{jid_p}:cartoon"]
+    assert f"vid:tback:{jid_p}:prev" in picker_btns
     # Кнопка «⬅️ Назад» возвращает клавиатуру Шага 2
     await cb_handler(_FakeCQ(f"vid:tback:{jid_p}:prev"))
     back_cbs = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]

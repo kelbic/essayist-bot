@@ -599,16 +599,18 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
 
 _VARIANT_NUM_EMOJI: tuple[str, ...] = ("1️⃣", "2️⃣", "3️⃣")
 
-_TEMPLATE_GRID: tuple[tuple[tuple[str, str, str], ...], ...] = (
+_TEMPLATE_GRID: tuple[tuple[tuple[str, str, str, str], ...], ...] = (
     (
-        ("paper", "📄 Бумага", ""),
-        ("dark", "🌌 Тёмный", ""),
-        ("three3d", "🧊 3D Док", ""),
+        ("paper", "📄 Бумага", " (~$0.04)", " ($0)"),
+        ("dark", "🌌 Тёмный", " (~$0.04)", " ($0)"),
     ),
     (
-        ("story", "🎭 Сюжет", ""),
-        ("cinema", "🎬 Кино", " ~$0.16"),
-        ("cartoon", "🎨 Мульт", " ~$0.16"),
+        ("three3d", "🧊 3D Док", " (~$0.04)", " ($0)"),
+        ("story", "🎭 Сюжет", " (~$0.04)", " ($0)"),
+    ),
+    (
+        ("cinema", "🎬 Кино", " (~$0.19)", " (~$0.16)"),
+        ("cartoon", "🎨 Мульт", " (~$0.66)", " (~$0.64)"),
     ),
 )
 
@@ -623,9 +625,12 @@ def _build_theme_grid_rows(
     grid_rows: list[list[InlineKeyboardButton]] = []
     for row_spec in _TEMPLATE_GRID:
         btn_row: list[InlineKeyboardButton] = []
-        for t_id, lbl, rebuild_cost in row_spec:
+        for t_id, lbl, full_cost, rebuild_cost in row_spec:
             mark = "✅ " if t_id == t_cur else ""
-            cost_tail = rebuild_cost if (show_rebuild_cost and t_id != t_cur and rebuild_cost) else ""
+            if show_rebuild_cost:
+                cost_tail = "" if t_id == t_cur else rebuild_cost
+            else:
+                cost_tail = full_cost
             btn_row.append(
                 InlineKeyboardButton(
                     text=f"{mark}{lbl}{cost_tail}",
