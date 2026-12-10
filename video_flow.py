@@ -198,7 +198,10 @@ _ACK_NOISE_RE = re.compile(
     re.I,
 )
 _PREFIX_CMD_RE = re.compile(r"^/(v|e)(?:@\w+)?(?:\s+(.*))?$", re.S | re.I)
-_LITERAL_TEXT_RE = re.compile(r"^(?:текст|text)\s*:\s*(.+)$", re.S | re.I)
+_LITERAL_TEXT_RE = re.compile(
+    r"^(?:(?:нет[,.!\s]+)?(?:возьми\s+(?:мой\s+)?текст\s+дословно|дословно)|текст|text)\s*[:\-—Ж;]\s*(.+)$",
+    re.S | re.I,
+)
 
 # Список фоновых asyncio.Task (чтобы GC не собирал незавершённые задачи)
 _BG_TASKS: set[asyncio.Task] = set()
@@ -507,32 +510,84 @@ def _kb_choose_format(job_id: int) -> InlineKeyboardMarkup:
     )
 
 
+_THEME_PALETTES: dict[str, dict[str, str]] = {
+    "paper": {
+        "bg0": "#f4efe4",
+        "bg1": "#ebe4d5",
+        "accent": "#c84b24",
+        "accent2": "#2463a6",
+        "warn": "#c46b1a",
+        "danger": "#b83333",
+        "ink": "#1e2026",
+    },
+    "cinema": {
+        "bg0": "#0a0c10",
+        "bg1": "#141820",
+        "accent": "#f5ecd8",
+        "accent2": "#e8b059",
+        "warn": "#f4c87a",
+        "danger": "#ff6b5a",
+        "ink": "#f7f3e8",
+    },
+    "story": {
+        "bg0": "#f8f2e4",
+        "bg1": "#dbeeff",
+        "accent": "#e07a3d",
+        "accent2": "#2f7cb8",
+        "warn": "#c84b24",
+        "danger": "#c83e3e",
+        "ink": "#1e2026",
+    },
+    "dark": {
+        "bg0": "#07101c",
+        "bg1": "#111f33",
+        "accent": "#3ee6b0",
+        "accent2": "#6ce5ff",
+        "warn": "#ffd98a",
+        "danger": "#ff6b5a",
+        "ink": "#eef7ff",
+    },
+}
+
+
+def _apply_theme_to_script(script: dict[str, Any] | None, new_theme: str) -> dict[str, Any]:
+    """Обновляет `theme` и каноническую палитру сценария (включая `variants[]`) без переписывания озвучки."""
+    t_norm = _norm_theme(new_theme)
+    updated = json.loads(json.dumps(script or {}, ensure_ascii=False))
+    updated["theme"] = t_norm
+    pal = dict(_THEME_PALETTES.get(t_norm) or _THEME_PALETTES["dark"])
+    updated["palette"] = pal
+    if isinstance(updated.get("variants"), list):
+        for v in updated["variants"]:
+            if isinstance(v, dict):
+                v["theme"] = t_norm
+    return updated
+
+
+def _swap_cached_en_mp4_for_theme(wd: Path, old_theme: str, new_theme: str) -> None:
+    """Архивирует/восстанавливает `final_en.mp4` при смене шаблона, чтобы `🇬🇧 EN-дубль` рендерил актуальный шаблон."""
+    old_t = _norm_theme(old_theme)
+    new_t = _norm_theme(new_theme)
+    if old_t == new_t or not wd.is_dir():
+        return
+    cur_en = wd / "final_en.mp4"
+    old_slot = wd / f"final_en_{old_t}.mp4"
+    new_slot = wd / f"final_en_{new_t}.mp4"
+    try:
+        if cur_en.is_file():
+            os.replace(cur_en, old_slot)
+        if new_slot.is_file():
+            shutil.copy2(new_slot, cur_en)
+    except OSError:
+        pass
+
+
 def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🇷🇺 RU · 🧊 3D Док (10-12с, ~$0.04)", callback_data=f"vid:lang:{job_id}:ru:three3d"),
-                InlineKeyboardButton(text="🇬🇧 EN · 🧊 3D Doc (10-12s, ~$0.04)", callback_data=f"vid:lang:{job_id}:en:three3d"),
-            ],
-            [
-                InlineKeyboardButton(text="🇷🇺 RU · 🌌 Тёмный", callback_data=f"vid:lang:{job_id}:ru"),
-                InlineKeyboardButton(text="🇬🇧 EN · 🌌 Dark", callback_data=f"vid:lang:{job_id}:en"),
-            ],
-            [
-                InlineKeyboardButton(text="🇷🇺 RU · 📄 Бумага", callback_data=f"vid:lang:{job_id}:ru:paper"),
-                InlineKeyboardButton(text="🇬🇧 EN · 📄 Paper", callback_data=f"vid:lang:{job_id}:en:paper"),
-            ],
-            [
-                InlineKeyboardButton(text="🇷🇺 RU · 🎬 Кино (~$0.19)", callback_data=f"vid:lang:{job_id}:ru:cinema"),
-                InlineKeyboardButton(text="🇬🇧 EN · 🎬 Cinema (~$0.19)", callback_data=f"vid:lang:{job_id}:en:cinema"),
-            ],
-            [
-                InlineKeyboardButton(text="🇷🇺 RU · 🎭 Сюжет (~$0.04)", callback_data=f"vid:lang:{job_id}:ru:story"),
-                InlineKeyboardButton(text="🇬🇧 EN · 🎭 Story (~$0.04)", callback_data=f"vid:lang:{job_id}:en:story"),
-            ],
-            [
-                InlineKeyboardButton(text="🇷🇺 RU · 🎨 Мульт (~$0.66)", callback_data=f"vid:lang:{job_id}:ru:cartoon"),
-                InlineKeyboardButton(text="🇬🇧 EN · 🎨 Cartoon (~$0.66)", callback_data=f"vid:lang:{job_id}:en:cartoon"),
+                InlineKeyboardButton(text="🇷🇺 Русский", callback_data=f"vid:lang:{job_id}:ru"),
+                InlineKeyboardButton(text="🇬🇧 English", callback_data=f"vid:lang:{job_id}:en"),
             ],
             [
                 InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vid:back_fmt:{job_id}"),
@@ -543,6 +598,54 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
 
 
 _VARIANT_NUM_EMOJI: tuple[str, ...] = ("1️⃣", "2️⃣", "3️⃣")
+
+_TEMPLATE_GRID: tuple[tuple[tuple[str, str, str], ...], ...] = (
+    (
+        ("paper", "📄 Бумага", ""),
+        ("dark", "🌌 Тёмный", ""),
+        ("three3d", "🧊 3D Док", ""),
+    ),
+    (
+        ("story", "🎭 Сюжет", ""),
+        ("cinema", "🎬 Кино", " ~$0.16"),
+        ("cartoon", "🎨 Мульт", " ~$0.16"),
+    ),
+)
+
+
+def _build_theme_grid_rows(
+    job_id: int,
+    *,
+    cur_theme: str,
+    show_rebuild_cost: bool = False,
+) -> list[list[InlineKeyboardButton]]:
+    t_cur = _norm_theme(cur_theme)
+    grid_rows: list[list[InlineKeyboardButton]] = []
+    for row_spec in _TEMPLATE_GRID:
+        btn_row: list[InlineKeyboardButton] = []
+        for t_id, lbl, rebuild_cost in row_spec:
+            mark = "✅ " if t_id == t_cur else ""
+            cost_tail = rebuild_cost if (show_rebuild_cost and t_id != t_cur and rebuild_cost) else ""
+            btn_row.append(
+                InlineKeyboardButton(
+                    text=f"{mark}{lbl}{cost_tail}",
+                    callback_data=f"vid:theme:{job_id}:{t_id}",
+                )
+            )
+        grid_rows.append(btn_row)
+    return grid_rows
+
+
+def _kb_theme_picker(
+    job_id: int,
+    *,
+    cur_theme: str = "paper",
+    origin: str = "prev",
+) -> InlineKeyboardMarkup:
+    orig = origin if origin in ("prev", "done", "fail") else "prev"
+    rows = _build_theme_grid_rows(job_id, cur_theme=cur_theme, show_rebuild_cost=True)
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vid:tback:{job_id}:{orig}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> InlineKeyboardMarkup:
@@ -565,13 +668,8 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
             var_row.append(InlineKeyboardButton(text=f"{mark}{num_em} {short_lbl}", callback_data=cb_data))
         if len(var_row) >= 2:
             rows.append(var_row)
-    cur_theme = _norm_theme((script or {}).get("theme") or "dark")
-    if cur_theme == "paper":
-        theme_btn_txt = "🌌 Стиль: Тёмный ($0)"
-    elif cur_theme == "cartoon":
-        theme_btn_txt = "📄 Стиль: Бумага ($0)"
-    else:
-        theme_btn_txt = "📄 Стиль: Бумага ($0)"
+    cur_theme = _norm_theme((script or {}).get("theme") or "paper")
+    rows.extend(_build_theme_grid_rows(job_id, cur_theme=cur_theme, show_rebuild_cost=False))
     prev_btn_txt = (
         "🧊 Озвучка + 3D-превью (~$0.04)"
         if cur_theme == "three3d"
@@ -593,13 +691,10 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
         [
             [InlineKeyboardButton(text=prev_btn_txt, callback_data=f"vid:prev:{job_id}")],
             [
-                InlineKeyboardButton(text=theme_btn_txt, callback_data=f"vid:theme:{job_id}"),
                 InlineKeyboardButton(text="🔄 Другой угол", callback_data=f"vid:angle:{job_id}"),
-            ],
-            [
                 InlineKeyboardButton(text="📝 Конвертировать в эссе", callback_data=f"vid:essay:{job_id}"),
-                InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
             ],
+            [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -613,21 +708,21 @@ def _kb_preview_ready(job_id: int, *, theme: str = "dark", veo_est_cost_usd: flo
             inline_keyboard=[
                 [InlineKeyboardButton(text=f"🎬 Оживить в видео ({est_s})", callback_data=f"vid:render:{job_id}")],
                 [
+                    InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
                     InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}"),
-                    InlineKeyboardButton(text="🎲 Дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}"),
                 ],
                 [
+                    InlineKeyboardButton(text="🎲 Дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}"),
                     InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
-                    InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
                 ],
+                [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
             ]
         )
-    flip_lbl = "🌌 В Тёмный ($0 TTS)" if cur_theme == "paper" else "📄 В Бумагу ($0 TTS)"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🚀 Собрать MP4 ($0.00, ~90с)", callback_data=f"vid:render:{job_id}")],
             [
-                InlineKeyboardButton(text=flip_lbl, callback_data=f"vid:theme:{job_id}"),
+                InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
                 InlineKeyboardButton(text="🎲 Дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}"),
             ],
             [
@@ -638,21 +733,22 @@ def _kb_preview_ready(job_id: int, *, theme: str = "dark", veo_est_cost_usd: flo
     )
 
 
-def _kb_done(job_id: int, *, has_en: bool = False, lang: str = "ru") -> InlineKeyboardMarkup | None:
-    if str(lang or "ru").strip().lower() == "en":
-        return None
-    label = "🇬🇧 Отправить EN-дубль ($0.00 кэш)" if has_en else "🇬🇧 EN-дубль (~$0.04 TTS, $0.00 Flux)"
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=label, callback_data=f"vid:duben:{job_id}")],
-        ]
-    )
+def _kb_done(job_id: int, *, has_en: bool = False, lang: str = "ru") -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if str(lang or "ru").strip().lower() != "en":
+        label = "🇬🇧 Отправить EN-дубль ($0.00 кэш)" if has_en else "🇬🇧 EN-дубль (~$0.04 TTS, $0.00 Flux)"
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"vid:duben:{job_id}")])
+    rows.append([InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:done")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _kb_scene_failed(job_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🔄 Пересобрать сцену ($0.00 TTS)", callback_data=f"vid:rebuild_scene:{job_id}")],
+            [
+                InlineKeyboardButton(text="🔄 Пересобрать сцену ($0 TTS)", callback_data=f"vid:rebuild_scene:{job_id}"),
+                InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:fail"),
+            ],
             [
                 InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
                 InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
@@ -702,13 +798,10 @@ def _format_script_card(
     max_show_beats = 10 if theme_norm == "story" else 6
     for b in beats[:max_show_beats]:
         idx = b.get("index", len(beat_lines) + 1)
-        bt = html.escape(str(b.get("title") or "")[:36])
-        bv = html.escape(str(b.get("visual") or "")[:115])
-        sfx = html.escape(str(b.get("sfx_hint") or "whoosh")[:20])
-        smod = str(b.get("scene_module") or "").strip()[:22]
-        mod_tag = f" [<code>{html.escape(smod)}</code>]" if smod else ""
+        bt = html.escape(str(b.get("title") or "")[:38])
+        bv = html.escape(str(b.get("visual") or "")[:185])
         ed_mark = " ✏️" if b.get("user_edited") else ""
-        beat_lines.append(f"{idx}. <b>{bt}</b>{ed_mark}{mod_tag} ({sfx}) — {bv}")
+        beat_lines.append(f"{idx}. <b>{bt}</b>{ed_mark} — {bv}")
     assets_note = f" · 🖼 фото: {assets_count}" if assets_count else ""
     sp = script.get("stage_plan") if isinstance(script.get("stage_plan"), dict) else {}
     arch = str(sp.get("archetype") or "").strip()
@@ -1318,7 +1411,7 @@ class VideoFlowContext:
 
         ok, att, unit_name, res_path = await self._claim_or_notify(
             job_id,
-            ("scene_failed", "preview_ready", "script_edit", "failed"),
+            ("scene_failed", "preview_ready", "script_edit", "done", "failed"),
             "previewing",
             "rscene",
             _notify,
@@ -1335,14 +1428,35 @@ class VideoFlowContext:
         if is_cartoon_rb:
             await bot.send_message(
                 chat_id,
-                f"🔄 Видео #{job_id} ({theme_tag}): перерисовываю milestone-кадры раскадровки через <code>Google Nano Banana</code> "
+                f"🔄 Видео #{job_id} ({theme_tag}): рисую milestone-кадры раскадровки через <code>Google Nano Banana</code> "
                 f"(<b>~$0.16 Nano Banana · $0.00 TTS</b>)…",
+                parse_mode="HTML",
+            )
+        elif job_theme == "cinema":
+            await bot.send_message(
+                chat_id,
+                f"🔄 Видео #{job_id} ({theme_tag}): собираю 35mm кино-кадры + живую анимацию "
+                f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
+                parse_mode="HTML",
+            )
+        elif job_theme == "three3d":
+            await bot.send_message(
+                chat_id,
+                f"🔄 Видео #{job_id} ({theme_tag}): собираю 3D-сцену Three.js + рентген-план "
+                f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
+                parse_mode="HTML",
+            )
+        elif job_theme == "story":
+            await bot.send_message(
+                chat_id,
+                f"🔄 Видео #{job_id} ({theme_tag}): рисую процедурный 2D-мультфильм через Opus "
+                f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
                 parse_mode="HTML",
             )
         else:
             await bot.send_message(
                 chat_id,
-                f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через Sonnet "
+                f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через Opus "
                 f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
                 parse_mode="HTML",
             )
@@ -1911,7 +2025,8 @@ class VideoFlowContext:
         plates_s = f" · {' / '.join(plate_parts)}" if plate_parts else ""
         vlm_s = f"\n👁 VLM QC: <code>{html.escape(str(meta['vlm_status'])[:95])}</code>" if meta.get("vlm_status") else ""
 
-        if mp3_p.is_file():
+        is_scene_rebuild = str(meta.get("step") or "") == "rebuild-scene"
+        if mp3_p.is_file() and not is_scene_rebuild:
             await bot.send_audio(
                 chat_id,
                 audio=FSInputFile(str(mp3_p)),
@@ -1938,23 +2053,23 @@ class VideoFlowContext:
             veo_est = float(cp_c.get("veo_est_cost_usd") or 0.48)
             veo_sec = int(cp_c.get("total_video_sec") or 16)
 
+        theme_lbl_cur = _theme_badge(job_theme_cur)
         if job_theme_cur == "cartoon":
             c_shots = int(meta.get("cartoon_shots") or pf.get("cartoon_shots") or 4)
             caption = (
-                f"🎨 <b>2D-анимация #{job_id} · Шаг 2/3 — Раскадровка готова</b>\n"
+                f"🎨 <b>2D-анимация #{job_id} · {theme_lbl_cur} · Шаг 2/3 — Раскадровка готова</b>\n"
                 f"• Кадров Nano Banana: <b>{c_shots}</b> ({dur_s:.1f}с) · Расход сейчас: <b>{cost_s}</b>\n"
                 f"• Оживление <code>Veo 3.1 Lite 9:16</code> ({veo_sec}с, без аудио): <b>~${veo_est:.2f}</b>{note_blk}\n\n"
-                f"<i>Если стиль и кадры нравятся — жми «🎬 Оживить в видео». "
-                f"Не зашли кадры? Нажми «🔄 Перерисовать кадры (~$0.16)» — Veo ещё не оплачивался.</i>"
+                f"<i>Если стиль и кадры нравятся — жми «🎬 Оживить в видео», либо нажми «🎨 Другой шаблон ($0 TTS)».</i>"
             )[:1020]
         else:
             caption = (
-                f"🖼 <b>Видео #{job_id} · Шаг 2/3 — Превью готово</b>\n"
+                f"🖼 <b>Видео #{job_id} · {theme_lbl_cur} · Шаг 2/3 — Превью готово</b>\n"
                 f"Сцена: <code>{html.escape(src_lbl)}</code> · 0 JS-ошибок · 0 чёрных · "
                 f"maxSubs={pf.get('max_subs', 1)} · {mad_s}{cam_s}{plates_s}{vlm_s}\n"
                 f"Расход: <b>{cost_s}</b>{note_blk}\n\n"
-                f"<i>• Поправить конкретную сцену (<b>$0.00 TTS</b>): <code>Сцена 5: Вояджер упирается в куб</code>\n"
-                f"• Фикс ударения: ответь словом с заглавной ударной (<code>винЯт</code>).</i>"
+                f"<i>• Сменить шаблон за <b>$0.00 TTS</b>: кнопка «🎨 Другой шаблон»\n"
+                f"• Правка сцены: <code>Сцена 2: ...</code> · Ударение: <code>винЯт</code>.</i>"
             )[:1020]
 
         if sheet_p.is_file():
@@ -2201,8 +2316,9 @@ class VideoFlowContext:
         job = await self.st.get_video_job(job_id)
         assert job is not None
         wd = Path(job.work_dir)
-        out_mp4 = wd / f"essayist_video_{job_id}.mp4"
-        is_cartoon_r = _norm_theme(getattr(job, "theme", "dark")) == "cartoon"
+        ren_theme = _norm_theme(getattr(job, "theme", "dark"))
+        out_mp4 = wd / f"essayist_video_{job_id}_{ren_theme}.mp4"
+        is_cartoon_r = ren_theme == "cartoon"
         if is_cartoon_r:
             sd_r = _try_read_json(wd / "story_data.json") or {}
             cp_r = sd_r.get("cartoon_plan") if isinstance(sd_r.get("cartoon_plan"), dict) else {}
@@ -2308,8 +2424,9 @@ class VideoFlowContext:
                 if _norm_theme(getattr(job, "theme", "dark")) == "cartoon"
                 else ""
             )
+            done_theme_lbl = _theme_badge(getattr(job, "theme", "dark"))
             cap = (
-                f"🎬 <b>Видео #{job_id} готово</b>\n"
+                f"🎬 <b>Видео #{job_id} готово ({done_theme_lbl})</b>\n"
                 f"• {float(info.get('duration_s') or 0):.2f}с · {float(info.get('size_mb') or 0):.2f} МБ · "
                 f"1080×1920 @ {info.get('fps', 30)}fps\n"
                 f"{veo_line}"
@@ -3061,24 +3178,21 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if not ok:
                 await cq.answer(f"Уже обработано ({reason})", show_alert=True)
                 return
-            await cq.answer("Выбери язык и стиль ролика")
+            await cq.answer("Выбери язык сценария")
             await _safe_edit_markup(
                 cq.message,
-                f"🎬 <b>Видео #{job_id} — язык и визуальный стиль</b> ($0.00)\n"
+                f"🎬 <b>Видео #{job_id} — выбери язык сценария</b> ($0.00)\n"
                 f"<i>{html.escape(_safe_excerpt(job.source_text or '[фото]', 200))}</i>\n\n"
-                f"• <b>🧊 3D Док (10-12с)</b> — Three.js 3D + X-Ray пролёт внутрь ($0.04)\n"
-                f"• <b>📄 Бумага</b> — тёплый dot-grid лист, крупные схемы чернилами ($0.04)\n"
-                f"• <b>🌌 Тёмный</b> — редакционный дашборд на фото-подложке / NASA ($0.04)\n"
-                f"• <b>🎭 Сюжет</b> — свободный 2D-мультфильм с героями ($0.04)\n"
-                f"• <b>🎬 Кино</b> — 35mm фото Nano Banana + живая графика (~$0.19)\n"
-                f"• <b>🎨 Мульт</b> — бумажная акварель Nano Banana → Veo 3.1 (~$0.66)",
+                f"Сначала напишем сценарий (3 варианта хука), а визуальный шаблон "
+                f"(<b>📄 Бумага</b>, <b>🌌 Тёмный</b>, <b>🧊 3D Док</b>, <b>🎭 Сюжет</b>, <b>🎬 Кино</b>, <b>🎨 Мульт</b>) "
+                f"можно выбрать после сценария и менять на любом шаге за <b>$0.00 TTS</b>.",
                 kb=_kb_choose_lang(job_id),
             )
             return
 
         if action == "lang" and len(parts) >= 4:
             lang_pick = parts[3].strip().lower()
-            theme_pick = _norm_theme(parts[4].strip().lower() if len(parts) >= 5 else "dark")
+            theme_pick = _norm_theme(parts[4].strip().lower() if len(parts) >= 5 else "paper")
             if lang_pick not in ("ru", "en"):
                 await cq.answer("Неверный язык", show_alert=True)
                 return
@@ -3087,8 +3201,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 return
             await ctx.st.update_video_job(job_id, lang=lang_pick, theme=theme_pick)
             lang_lbl = "🇬🇧 English" if lang_pick == "en" else "🇷🇺 Русский"
-            theme_lbl = _theme_badge(theme_pick)
-            await cq.answer(f"{lang_lbl} · {theme_lbl} — пишу сценарий…")
+            await cq.answer(f"{lang_lbl} — пишу сценарий…")
             if await ctx.start_script_step(
                 cq.bot,
                 chat_id,
@@ -3098,24 +3211,58 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
+        if action == "tmenu":
+            origin = parts[3].strip().lower() if len(parts) >= 4 else "prev"
+            if job.state not in ("preview_ready", "scene_failed", "done"):
+                await cq.answer(f"Выбор шаблона сейчас недоступен ({job.state})", show_alert=True)
+                return
+            cur_sc = job.script_dict() or {}
+            cur_theme = _norm_theme(getattr(job, "theme", "") or cur_sc.get("theme") or "paper")
+            await cq.answer("Выбери визуальный шаблон ($0.00 TTS)")
+            await _safe_edit_markup(
+                cq.message,
+                kb=_kb_theme_picker(job_id, cur_theme=cur_theme, origin=origin),
+            )
+            return
+
+        if action == "tback":
+            origin = parts[3].strip().lower() if len(parts) >= 4 else "prev"
+            cur_sc = job.script_dict() or {}
+            cur_theme = _norm_theme(getattr(job, "theme", "") or cur_sc.get("theme") or "paper")
+            if job.state == "done" or origin == "done":
+                has_en_b = bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file())
+                kb_back = _kb_done(job_id, has_en=has_en_b, lang=getattr(job, "lang", "ru"))
+            elif job.state == "scene_failed" or origin == "fail":
+                kb_back = _kb_scene_failed(job_id)
+            else:
+                veo_est_b = 0.0
+                if cur_theme == "cartoon" and job.work_dir:
+                    sd_b = _try_read_json(Path(job.work_dir) / "story_data.json") or {}
+                    cp_b = sd_b.get("cartoon_plan") if isinstance(sd_b.get("cartoon_plan"), dict) else {}
+                    veo_est_b = float(cp_b.get("veo_est_cost_usd") or 0.48)
+                kb_back = _kb_preview_ready(job_id, theme=cur_theme, veo_est_cost_usd=veo_est_b)
+            await cq.answer("Назад")
+            await _safe_edit_markup(cq.message, kb=kb_back)
+            return
+
         if action == "theme":
             cur_sc = job.script_dict() or {}
-            cur_theme = _norm_theme(getattr(job, "theme", "") or cur_sc.get("theme") or "dark")
-            new_theme = "dark" if cur_theme == "paper" else "paper"
+            cur_theme = _norm_theme(getattr(job, "theme", "") or cur_sc.get("theme") or "paper")
+            if len(parts) >= 4 and parts[3].strip():
+                raw_target = parts[3].strip().lower()
+                if raw_target not in ("dark", "paper", "cinema", "story", "cartoon", "three3d"):
+                    await cq.answer("Неизвестный шаблон", show_alert=True)
+                    return
+                new_theme = _norm_theme(raw_target)
+            else:
+                new_theme = "dark" if cur_theme == "paper" else "paper"
             new_lbl = _theme_badge(new_theme)
+
             if job.state == "script_edit":
-                updated_sc = dict(cur_sc)
-                updated_sc["theme"] = new_theme
-                if new_theme == "paper":
-                    updated_sc["palette"] = {
-                        "bg0": "#f4efe4", "bg1": "#ebe4d5", "accent": "#c84b24",
-                        "accent2": "#2463a6", "warn": "#c46b1a", "danger": "#b83333", "ink": "#1e2026",
-                    }
-                else:
-                    updated_sc["palette"] = {
-                        "bg0": "#07101c", "bg1": "#111f33", "accent": "#3ee6b0",
-                        "accent2": "#6ce5ff", "warn": "#ffd98a", "danger": "#ff6b5a", "ink": "#eef7ff",
-                    }
+                if new_theme == cur_theme and cur_sc.get("theme") == new_theme:
+                    await cq.answer(f"Уже выбран шаблон {new_lbl}")
+                    return
+                updated_sc = _apply_theme_to_script(cur_sc, new_theme)
                 await ctx.st.update_video_job(
                     job_id,
                     theme=new_theme,
@@ -3124,20 +3271,25 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 wd_t = Path(job.work_dir) if job.work_dir else ctx.make_work_dir(job_id)
                 wd_t.mkdir(parents=True, exist_ok=True)
                 (wd_t / "script.json").write_text(json.dumps(updated_sc, ensure_ascii=False, indent=2), encoding="utf-8")
-                await cq.answer(f"Стиль: {new_lbl} ($0.00)")
+                await cq.answer(f"Шаблон: {new_lbl} ($0.00)")
                 await _safe_edit_markup(
                     cq.message,
                     _format_script_card(job_id, updated_sc, assets_count=len(job.media_paths())),
                     kb=_kb_script_edit(job_id, script=updated_sc),
                 )
                 return
-            if job.state in ("preview_ready", "scene_failed"):
+
+            if job.state in ("preview_ready", "scene_failed", "done"):
+                if new_theme == cur_theme and job.state in ("preview_ready", "done") and len(parts) >= 4:
+                    await cq.answer(f"Этот ролик уже собран в шаблоне {new_lbl} — выбери другой", show_alert=True)
+                    return
                 wd_t = Path(job.work_dir) if job.work_dir else ctx.make_work_dir(job_id)
                 if not (wd_t / "voice_clean_48k.wav").is_file():
                     await cq.answer("Нет кэша озвучки — сначала запусти превью", show_alert=True)
                     return
-                updated_sc = dict(cur_sc)
-                updated_sc["theme"] = new_theme
+                was_done = job.state == "done"
+                updated_sc = _apply_theme_to_script(cur_sc, new_theme)
+                _swap_cached_en_mp4_for_theme(wd_t, cur_theme, new_theme)
                 await ctx.st.update_video_job(
                     job_id,
                     theme=new_theme,
@@ -3145,11 +3297,15 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 )
                 wd_t.mkdir(parents=True, exist_ok=True)
                 (wd_t / "script.json").write_text(json.dumps(updated_sc, ensure_ascii=False, indent=2), encoding="utf-8")
-                await cq.answer(f"Пересобираю в стиле {new_lbl} ($0.00 TTS)…")
+                await cq.answer(f"Собираю превью в шаблоне {new_lbl} ($0.00 TTS)…")
                 if await ctx.start_rebuild_scene_step(cq.bot, chat_id, job_id):
-                    await _safe_edit_markup(cq.message, kb=None)
+                    if was_done:
+                        # Оставляем готовое MP4-видео предыдущего шаблона нетронутым в чате (только убираем открытую сетку пикера)
+                        await _safe_edit_markup(cq.message, kb=None)
+                    else:
+                        await _safe_edit_markup(cq.message, kb=None)
                 return
-            await cq.answer(f"Смена стиля недоступна ({job.state})", show_alert=True)
+            await cq.answer(f"Смена шаблона недоступна ({job.state})", show_alert=True)
             return
 
         if action == "back_fmt":
@@ -3268,7 +3424,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
-        if action == "rebuild_scene":
+        if action in ("rebuild_scene", "rscene"):
             await cq.answer("Пересобираю сцену ($0.00 TTS)…")
             if await ctx.start_rebuild_scene_step(cq.bot, chat_id, job_id):
                 await _safe_edit_markup(cq.message, kb=None)

@@ -1428,7 +1428,7 @@ async def test_default_flux_disabled_and_script_3_hook_variants_instant_swap(
 
     card_txt = vf._format_script_card(jid, script3)
     assert "Вариант 1/3 · КОНФЛИКТ" in card_txt
-    assert "terminal_stream" in card_txt
+    assert "1. <b>СБОЙ</b> — терминал" in card_txt
     assert "voyager spacecraft" in card_txt
     assert "МАСШТАБ" in card_txt and "АБСУРД" in card_txt
 
@@ -1504,6 +1504,11 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
             }
         if step == "rebuild-scene":
             return {"ok": True, "step": "rebuild-scene", "cost_usd": 0.0, "scene_source": "deterministic"}
+        if step == "render":
+            out_p = Path(kw["request_payload"]["out_mp4"])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(b"\x00\x00\x00\x18ftypmp42DARK")
+            return {"ok": True, "step": "render", "mp4_path": str(out_p), "render": {"duration_s": 12.0, "size_mb": 2.4, "fps": 30}}
         return {"ok": True, "step": step}
 
     runner = FakeRunner(_on_launch)
@@ -1556,22 +1561,25 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert runner.launches == []  # $0.00 до выбора языка!
     lang_kb = edited[-1][1]
     lang_cbs = [b.callback_data for row in lang_kb.inline_keyboard for b in row]
-    assert "vid:lang:1:ru" in lang_cbs and "vid:lang:1:en" in lang_cbs and "vid:back_fmt:1" in lang_cbs
+    # Шаг 0 теперь спрашивает ТОЛЬКО язык (без стены из 12 шаблонов до написания сценария!)
+    assert lang_cbs == ["vid:lang:1:ru", "vid:lang:1:en", "vid:back_fmt:1", "vid:cancel:1"]
 
     # Кнопка «⬅️ Назад» возвращает choose_format
     await cb_handler(_FakeCQ("vid:back_fmt:1"))
     assert (await st.get_video_job(1)).state == "choose_format"
 
-    # Снова `vid:go:1` -> выбираем `🇬🇧 English` (`vid:lang:1:en`)
+    # Снова `vid:go:1` -> выбираем `🇬🇧 English` (`vid:lang:1:en`) -> дефолтный шаблон `paper`
     await cb_handler(_FakeCQ("vid:go:1"))
     await cb_handler(_FakeCQ("vid:lang:1:en"))
     await _drain_bg()
     j_en = await st.get_video_job(1)
-    assert j_en is not None and j_en.lang == "en" and j_en.state == "script_edit"
+    assert j_en is not None and j_en.lang == "en" and j_en.theme == "paper" and j_en.state == "script_edit"
     assert runner.launches[-1]["step"] == "script"
     assert runner.launches[-1]["request_payload"]["lang"] == "en"
-    assert vf._kb_done(1, lang="en") is None
-    assert vf._kb_done(1, lang="ru") is not None
+    kb_done_en = vf._kb_done(1, lang="en")
+    kb_done_ru = vf._kb_done(1, lang="ru")
+    assert [b.callback_data for row in kb_done_en.inline_keyboard for b in row] == ["vid:tmenu:1:done"]
+    assert [b.callback_data for row in kb_done_ru.inline_keyboard for b in row] == ["vid:duben:1", "vid:tmenu:1:done"]
 
     # 2. Прямая правка сцены на script_edit (с опечаткой `Сценана 2:`) -> МГНОВЕННО, $0.00, БЕЗ запуска воркера!
     launches_before = len(runner.launches)
@@ -1632,50 +1640,104 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert len(runner.launches) == before_l
     assert (await st.get_video_job(jid_bad)).state == "script_edit"
 
-    # 6. Стиль `📒 Тетрадь` (`paper`): выбор при старте `vid:lang:<id>:ru:paper` + 1-клик тумблер `vid:theme:<id>`
+    # 6. Выбор любого из 6 шаблонов ПОСЛЕ написания сценария (Шаг 1 `script_edit` -> Шаг 2 `preview_ready` -> Шаг 3 `done`)
     jid_p = await st.create_video_job(user_id=ADMIN_ID, source_text="Зимой Земля ближе к Солнцу", state="choose_format")
     await cb_handler(_FakeCQ(f"vid:go:{jid_p}"))
-    lang_cbs_p = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
-    assert f"vid:lang:{jid_p}:ru:paper" in lang_cbs_p and f"vid:lang:{jid_p}:en:paper" in lang_cbs_p
-    await cb_handler(_FakeCQ(f"vid:lang:{jid_p}:ru:paper"))
+    await cb_handler(_FakeCQ(f"vid:lang:{jid_p}:ru"))
     await _drain_bg()
     jp = await st.get_video_job(jid_p)
     assert jp is not None and jp.lang == "ru" and jp.theme == "paper" and jp.state == "script_edit"
     assert runner.launches[-1]["request_payload"]["theme"] == "paper"
     card_p = vf._format_script_card(jid_p, {**(jp.script_dict() or {}), "theme": "paper"}, assets_count=0)
     assert "📄 Бумага" in card_p
-    # Переключатель `vid:theme:<id>` на script_edit мгновенно ($0.00, 0 воркеров) переключает paper -> dark
+
+    # На карточке Шага 1 доступны все 6 шаблонов (`paper`, `dark`, `three3d`, `story`, `cinema`, `cartoon`) за $0.00!
+    kb_step1 = vf._kb_script_edit(jid_p, script=jp.script_dict())
+    step1_cbs = [b.callback_data for row in kb_step1.inline_keyboard for b in row]
+    for t_expected in ("paper", "dark", "three3d", "story", "cinema", "cartoon"):
+        assert f"vid:theme:{jid_p}:{t_expected}" in step1_cbs
+
     l_cnt = len(runner.launches)
-    await cb_handler(_FakeCQ(f"vid:theme:{jid_p}"))
-    assert len(runner.launches) == l_cnt
-    assert (await st.get_video_job(jid_p)).theme == "dark"
-    # На preview_ready с кэшем голоса `vid:theme:<id>` переключает обратно в paper и запускает rebuild-scene ($0.00 TTS!)
+    for t_pick, expected_btn_sub in (
+        ("dark", "12 кадров"),
+        ("cinema", "4 кино-кадра"),
+        ("story", "Сюжет Opus"),
+        ("three3d", "3D-превью"),
+        ("cartoon", "4 кадра"),
+        ("paper", "12 кадров"),
+    ):
+        await cb_handler(_FakeCQ(f"vid:theme:{jid_p}:{t_pick}"))
+        assert len(runner.launches) == l_cnt  # $0.00, 0 запусков воркера на Шаге 1!
+        j_now = await st.get_video_job(jid_p)
+        assert j_now is not None and j_now.theme == t_pick
+        kb_cur = vf._kb_script_edit(jid_p, script=j_now.script_dict())
+        assert any(expected_btn_sub in b.text for row in kb_cur.inline_keyboard for b in row)
+
+    # 7. Смена шаблона на Шаге 2 (`preview_ready` -> `🎨 Другой шаблон ($0 TTS)` -> `three3d`) запускает rebuild-scene без дубля MP3!
     wd_p = Path(jp.work_dir)
     wd_p.mkdir(parents=True, exist_ok=True)
     (wd_p / "voice_clean_48k.wav").write_bytes(b"RIFF0000WAVE")
-    await st.update_video_job(jid_p, state="preview_ready")
-    await cb_handler(_FakeCQ(f"vid:theme:{jid_p}"))
+    (wd_p / "preview_audio.mp3").write_bytes(b"ID3PREVIEW")
+    await st.update_video_job(jid_p, state="preview_ready", preview_mp3_path=str(wd_p / "preview_audio.mp3"))
+    await cb_handler(_FakeCQ(f"vid:tmenu:{jid_p}:prev"))
+    picker_kb = edited[-1][1]
+    picker_cbs = [b.callback_data for row in picker_kb.inline_keyboard for b in row]
+    assert f"vid:theme:{jid_p}:three3d" in picker_cbs and f"vid:tback:{jid_p}:prev" in picker_cbs
+    # Кнопка «⬅️ Назад» возвращает клавиатуру Шага 2
+    await cb_handler(_FakeCQ(f"vid:tback:{jid_p}:prev"))
+    back_cbs = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
+    assert f"vid:render:{jid_p}" in back_cbs and f"vid:tmenu:{jid_p}:prev" in back_cbs
+
+    audios_before_rb = len(bot.sent_audios)
+    await cb_handler(_FakeCQ(f"vid:theme:{jid_p}:three3d"))
     await _drain_bg()
-    assert (await st.get_video_job(jid_p)).theme == "paper"
+    assert (await st.get_video_job(jid_p)).theme == "three3d"
+    assert (await st.get_video_job(jid_p)).state == "preview_ready"
     steps_p = [x["step"] for x in runner.launches[l_cnt:]]
     assert steps_p and steps_p[0] == "rebuild-scene"
-    assert runner.launches[l_cnt]["request_payload"]["theme"] == "paper"
+    assert runner.launches[l_cnt]["request_payload"]["theme"] == "three3d"
+    assert len(bot.sent_audios) == audios_before_rb  # повторный MP3 не спамит в чат при $0 TTS ребилде сцены!
 
-    # 7. Стиль `🎨 Мульт` (`cartoon`): кнопки в выборе стиля, карточка раскадровки, render с private_network=False и учёт Veo-стоимости
+    # 8. Смена шаблона ПОСЛЕ рендера ролика (`state == "done"` -> `🎨 Другой шаблон ($0 TTS)` -> новый превью и отдельный MP4!)
+    (wd_p / "essayist_video_paper.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42PAPER")
+    (wd_p / "final_en.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42EN3D")
+    await st.update_video_job(jid_p, state="done", theme="three3d", mp4_path=str(wd_p / "essayist_video_paper.mp4"))
+    await cb_handler(_FakeCQ(f"vid:tmenu:{jid_p}:done"))
+    done_picker_cbs = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
+    assert f"vid:theme:{jid_p}:dark" in done_picker_cbs and f"vid:tback:{jid_p}:done" in done_picker_cbs
+
+    l_done = len(runner.launches)
+    await cb_handler(_FakeCQ(f"vid:theme:{jid_p}:dark"))
+    await _drain_bg()
+    j_after_done = await st.get_video_job(jid_p)
+    assert j_after_done is not None and j_after_done.theme == "dark" and j_after_done.state == "preview_ready"
+    assert runner.launches[l_done]["step"] == "rebuild-scene"
+    assert runner.launches[l_done]["request_payload"]["theme"] == "dark"
+    # Старый EN-кэш от `three3d` бережно заархивирован в `final_en_three3d.mp4`, чтобы не перепутать шаблоны!
+    assert not (wd_p / "final_en.mp4").exists()
+    assert (wd_p / "final_en_three3d.mp4").is_file()
+
+    # Финальный рендер во втором шаблоне пишет в `essayist_video_<id>_dark.mp4`, не затирая старый MP4
+    l_ren = len(runner.launches)
+    await cb_handler(_FakeCQ(f"vid:render:{jid_p}"))
+    await _drain_bg()
+    assert runner.launches[l_ren]["step"] == "render"
+    assert runner.launches[l_ren]["request_payload"]["out_mp4"].endswith(f"essayist_video_{jid_p}_dark.mp4")
+    assert (wd_p / "essayist_video_paper.mp4").is_file()
+    assert (wd_p / f"essayist_video_{jid_p}_dark.mp4").is_file()
+    assert (await st.get_video_job(jid_p)).state == "done"
+
+    # 9. Обратная совместимость прямых callback `vid:lang:<id>:<lang>:<theme>` и проверки `cartoon` / `three3d` systemd-run
     jid_c = await st.create_video_job(user_id=ADMIN_ID, source_text="Как робот переплыл океан", state="choose_format")
-    await cb_handler(_FakeCQ(f"vid:go:{jid_c}"))
-    lang_cbs_c = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
-    assert f"vid:lang:{jid_c}:ru:cartoon" in lang_cbs_c and f"vid:lang:{jid_c}:en:cartoon" in lang_cbs_c
     await cb_handler(_FakeCQ(f"vid:lang:{jid_c}:ru:cartoon"))
     await _drain_bg()
     jc = await st.get_video_job(jid_c)
     assert jc is not None and jc.lang == "ru" and jc.theme == "cartoon" and jc.state == "script_edit"
-    assert runner.launches[-1]["request_payload"]["theme"] == "cartoon"
     kb_prev_c = vf._kb_preview_ready(jid_c, theme="cartoon", veo_est_cost_usd=0.48)
     btn_txts = [b.text for row in kb_prev_c.inline_keyboard for b in row]
     assert any("Оживить в видео (~$0.48)" in t for t in btn_txts)
+    assert any("Другой шаблон ($0 TTS)" in t for t in btn_txts)
     assert any("Перерисовать кадры" in t for t in btn_txts)
-    # Проверка systemd-run команды для cartoon render (`--live-veo` подавляется под PYTEST_CURRENT_TEST, но аргумент принимается)
     cmd_c = vf.build_systemd_run_cmd(
         unit_name="essvid-99-render-1",
         step="render",
@@ -1688,48 +1750,6 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert "PrivateNetwork=no" in cmd_c
     assert "--live-veo" not in cmd_c  # в pytest защищено от платных вызовов!
 
-    # 8. Отдельный стиль `🎬 Кино` (`cinema`): кнопки в выборе стиля, 35mm Nano Banana кадры + Canvas 2D ($0 render)
-    jid_cin = await st.create_video_job(user_id=ADMIN_ID, source_text="Рынок новостроек Москвы", state="choose_format")
-    await cb_handler(_FakeCQ(f"vid:go:{jid_cin}"))
-    lang_cbs_cin = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
-    assert f"vid:lang:{jid_cin}:ru:cinema" in lang_cbs_cin and f"vid:lang:{jid_cin}:en:cinema" in lang_cbs_cin
-    await cb_handler(_FakeCQ(f"vid:lang:{jid_cin}:ru:cinema"))
-    await _drain_bg()
-    jcin = await st.get_video_job(jid_cin)
-    assert jcin is not None and jcin.lang == "ru" and jcin.theme == "cinema" and jcin.state == "script_edit"
-    assert runner.launches[-1]["request_payload"]["theme"] == "cinema"
-    kb_sc_cin = vf._kb_script_edit(jid_cin, script={"theme": "cinema"})
-    assert any("4 кино-кадра" in b.text for row in kb_sc_cin.inline_keyboard for b in row)
-    kb_pr_cin = vf._kb_preview_ready(jid_cin, theme="cinema")
-    assert any("Собрать MP4 ($0.00" in b.text for row in kb_pr_cin.inline_keyboard for b in row)
-
-    # 9. Шаблон B `🎭 Сюжет` (`story`): свободный процедурный Canvas 2D (Opus high, $0 T2I/Veo)
-    jid_st = await st.create_video_job(user_id=ADMIN_ID, source_text="Simba and Sky fly to Hawaii", state="choose_format")
-    await cb_handler(_FakeCQ(f"vid:go:{jid_st}"))
-    lang_cbs_st = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
-    assert f"vid:lang:{jid_st}:ru:story" in lang_cbs_st and f"vid:lang:{jid_st}:en:story" in lang_cbs_st
-    await cb_handler(_FakeCQ(f"vid:lang:{jid_st}:en:story"))
-    await _drain_bg()
-    jst = await st.get_video_job(jid_st)
-    assert jst is not None and jst.lang == "en" and jst.theme == "story" and jst.state == "script_edit"
-    assert runner.launches[-1]["request_payload"]["theme"] == "story"
-    kb_sc_st = vf._kb_script_edit(jid_st, script={"theme": "story"})
-    assert any("Сюжет Opus" in b.text for row in kb_sc_st.inline_keyboard for b in row)
-    kb_pr_st = vf._kb_preview_ready(jid_st, theme="story")
-    assert any("Собрать MP4 ($0.00" in b.text for row in kb_pr_st.inline_keyboard for b in row)
-
-    # 10. Шаблон C `🧊 3D Док` (`three3d`, 10-12с): проверка, что клик по кнопке НЕ сбрасывается в dark!
-    jid_3d = await st.create_video_job(user_id=ADMIN_ID, source_text="Вояджер-1 за 26 млрд км от Земли", state="choose_format")
-    await cb_handler(_FakeCQ(f"vid:go:{jid_3d}"))
-    lang_cbs_3d = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
-    assert f"vid:lang:{jid_3d}:ru:three3d" in lang_cbs_3d and f"vid:lang:{jid_3d}:en:three3d" in lang_cbs_3d
-    await cb_handler(_FakeCQ(f"vid:lang:{jid_3d}:ru:three3d"))
-    await _drain_bg()
-    j3d = await st.get_video_job(jid_3d)
-    assert j3d is not None and j3d.lang == "ru" and j3d.theme == "three3d" and j3d.state == "script_edit"
-    assert runner.launches[-1]["request_payload"]["theme"] == "three3d"
-    kb_sc_3d = vf._kb_script_edit(jid_3d, script={"theme": "three3d"})
-    assert any("3D-превью" in b.text for row in kb_sc_3d.inline_keyboard for b in row)
     cmd_3d = vf.build_systemd_run_cmd(
         unit_name="essvid-3d-test",
         step="render",
@@ -1742,3 +1762,9 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
         cpu_weight=60,
     )
     assert "MemoryMax=1650M" in cmd_3d and "MemoryHigh=1350M" in cmd_3d and "CPUWeight=60" in cmd_3d
+
+    # 10. Регрессия Видео #37: дословный ввод текста распознаёт `текст - ...` и `нет, возьми мой текст дословноЖ ...`
+    m_dash = vf._LITERAL_TEXT_RE.match("текст - Компания Sudo AI подключила девять LLM к Foundation Skills.")
+    assert m_dash is not None and m_dash.group(1).startswith("Компания Sudo AI")
+    m_ru_typo = vf._LITERAL_TEXT_RE.match("нет, возьми мой текст дословноЖ В тестах Sudo AI участвовали GPT-4o и Claude 3.5 Sonnet.")
+    assert m_ru_typo is not None and "GPT-4o и Claude 3.5 Sonnet" in m_ru_typo.group(1)
