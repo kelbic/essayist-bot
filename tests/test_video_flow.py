@@ -1656,13 +1656,24 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     step1_btns = {b.callback_data: b.text for row in kb_step1.inline_keyboard for b in row}
     for t_expected in ("paper", "dark", "three3d", "story", "cinema", "cartoon"):
         cb_k = f"vid:theme:{jid_p}:{t_expected}"
-        assert cb_k in step1_btns and "~$" in step1_btns[cb_k]
+        assert cb_k in step1_btns and "$" in step1_btns[cb_k]
 
-    # Динамический расчёт цены `🎨 Мульт`: на длинном 55-словном сценарии (4 бита, ~24с) смета честная (~$0.92), а не заниженная ~$0.66
+    # Динамический расчёт цены `🎨 Мульт` показывает обе опции: `($без_Veo/$с_Veo)`
     short_costs = vf._estimate_template_cost_tails({"voiceover_ru": " ".join(["слово"] * 35), "beats": [{}, {}, {}, {}]})
     long_costs = vf._estimate_template_cost_tails({"voiceover_ru": " ".join(["модель"] * 55), "beats": [{}, {}, {}, {}]})
-    assert short_costs["cartoon"][0] == " (~$0.67)"
-    assert long_costs["cartoon"][0] == " (~$0.92)"
+    assert short_costs["cartoon"][0] == " ($0.19/$0.67)"
+    assert long_costs["cartoon"][0] == " ($0.20/$0.92)"
+
+    # На Шаге 2 внутри `🎨 Мульт` доступны ОБЕ кнопки: `🎞 Собрать MP4 без Veo ($0.00)` и `🎬 Оживить через Veo`
+    kb_car_prev = vf._kb_preview_ready(jid_p, theme="cartoon", veo_est_cost_usd=0.48)
+    car_prev_cbs = {b.callback_data: b.text for row in kb_car_prev.inline_keyboard for b in row}
+    assert f"vid:render_noveo:{jid_p}" in car_prev_cbs and "без Veo ($0.00)" in car_prev_cbs[f"vid:render_noveo:{jid_p}"]
+    assert f"vid:render:{jid_p}" in car_prev_cbs and "Veo (~$0.48)" in car_prev_cbs[f"vid:render:{jid_p}"]
+
+    # На готовом MP4 без Veo доступна кнопка апгрейда тех же кадров через Veo
+    kb_car_done_nv = vf._kb_done(jid_p, has_en=False, lang="ru", can_upgrade_veo=True, veo_est_cost_usd=0.48)
+    car_done_cbs = [b.callback_data for row in kb_car_done_nv.inline_keyboard for b in row]
+    assert f"vid:render:{jid_p}" in car_done_cbs and f"vid:tmenu:{jid_p}:done" in car_done_cbs
 
     l_cnt = len(runner.launches)
     for t_pick, expected_btn_sub in (
@@ -1690,8 +1701,8 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     picker_kb = edited[-1][1]
     picker_btns = {b.callback_data: b.text for row in picker_kb.inline_keyboard for b in row}
     assert f"vid:theme:{jid_p}:three3d" in picker_btns and "($0)" in picker_btns[f"vid:theme:{jid_p}:three3d"]
-    assert "~$" in picker_btns[f"vid:theme:{jid_p}:cinema"]
-    assert "~$" in picker_btns[f"vid:theme:{jid_p}:cartoon"]
+    assert "$" in picker_btns[f"vid:theme:{jid_p}:cinema"]
+    assert "$" in picker_btns[f"vid:theme:{jid_p}:cartoon"]
     assert f"vid:tback:{jid_p}:prev" in picker_btns
     # Кнопка «⬅️ Назад» возвращает клавиатуру Шага 2
     await cb_handler(_FakeCQ(f"vid:tback:{jid_p}:prev"))
@@ -1745,9 +1756,21 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert jc is not None and jc.lang == "ru" and jc.theme == "cartoon" and jc.state == "script_edit"
     kb_prev_c = vf._kb_preview_ready(jid_c, theme="cartoon", veo_est_cost_usd=0.48)
     btn_txts = [b.text for row in kb_prev_c.inline_keyboard for b in row]
-    assert any("Оживить в видео (~$0.48)" in t for t in btn_txts)
+    assert any("без Veo ($0.00)" in t for t in btn_txts)
+    assert any("Оживить через Veo (~$0.48)" in t for t in btn_txts)
     assert any("Другой шаблон ($0 TTS)" in t for t in btn_txts)
     assert any("Перерисовать кадры" in t for t in btn_txts)
+
+    # Клик `🎞 Собрать MP4 без Veo ($0.00)` запускает офлайн-рендер (`private_network=True`, `no_veo=True`, отдельный `_cartoon_noveo.mp4`)!
+    await st.update_video_job(jid_c, state="preview_ready")
+    l_nv = len(runner.launches)
+    await cb_handler(_FakeCQ(f"vid:render_noveo:{jid_c}"))
+    await _drain_bg()
+    assert runner.launches[l_nv]["step"] == "render"
+    assert runner.launches[l_nv]["private_network"] is True
+    assert runner.launches[l_nv]["request_payload"]["no_veo"] is True
+    assert runner.launches[l_nv]["request_payload"]["out_mp4"].endswith(f"essayist_video_{jid_c}_cartoon_noveo.mp4")
+    assert (await st.get_video_job(jid_c)).state == "done"
     cmd_c = vf.build_systemd_run_cmd(
         unit_name="essvid-99-render-1",
         step="render",

@@ -635,8 +635,10 @@ def _estimate_template_cost_tails(script: dict[str, Any] | None = None) -> dict[
     tts_lbl = f" (~${tts_usd:.2f})"
     cin_full = f" (~${tts_usd + kf_cinema_usd:.2f})"
     cin_rb = f" (~${kf_cinema_usd:.2f})"
-    car_full = f" (~${tts_usd + kf_cartoon_usd + veo_usd:.2f})"
-    car_rb = f" (~${kf_cartoon_usd + veo_usd:.2f})"
+    car_noveo_full = tts_usd + kf_cartoon_usd
+    car_veo_full = car_noveo_full + veo_usd
+    car_full = f" (${car_noveo_full:.2f}/${car_veo_full:.2f})"
+    car_rb = f" (${kf_cartoon_usd:.2f}/${kf_cartoon_usd + veo_usd:.2f})"
     return {
         "paper": (tts_lbl, " ($0)"),
         "dark": (tts_lbl, " ($0)"),
@@ -758,7 +760,8 @@ def _kb_preview_ready(job_id: int, *, theme: str = "dark", veo_est_cost_usd: flo
         est_s = f"~${veo_est_cost_usd:.2f}" if veo_est_cost_usd > 0 else "~$0.48"
         return InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text=f"🎬 Оживить в видео ({est_s})", callback_data=f"vid:render:{job_id}")],
+                [InlineKeyboardButton(text="🎞 Собрать MP4 без Veo ($0.00)", callback_data=f"vid:render_noveo:{job_id}")],
+                [InlineKeyboardButton(text=f"🎬 Оживить через Veo ({est_s})", callback_data=f"vid:render:{job_id}")],
                 [
                     InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
                     InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}"),
@@ -785,8 +788,18 @@ def _kb_preview_ready(job_id: int, *, theme: str = "dark", veo_est_cost_usd: flo
     )
 
 
-def _kb_done(job_id: int, *, has_en: bool = False, lang: str = "ru") -> InlineKeyboardMarkup:
+def _kb_done(
+    job_id: int,
+    *,
+    has_en: bool = False,
+    lang: str = "ru",
+    can_upgrade_veo: bool = False,
+    veo_est_cost_usd: float = 0.0,
+) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
+    if can_upgrade_veo:
+        est_s = f"~${veo_est_cost_usd:.2f}" if veo_est_cost_usd > 0 else "~$0.48"
+        rows.append([InlineKeyboardButton(text=f"🎬 Оживить эти кадры через Veo ({est_s})", callback_data=f"vid:render:{job_id}")])
     if str(lang or "ru").strip().lower() != "en":
         label = "🇬🇧 Отправить EN-дубль ($0.00 кэш)" if has_en else "🇬🇧 EN-дубль (~$0.04 TTS, $0.00 Flux)"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"vid:duben:{job_id}")])
@@ -2109,10 +2122,11 @@ class VideoFlowContext:
         if job_theme_cur == "cartoon":
             c_shots = int(meta.get("cartoon_shots") or pf.get("cartoon_shots") or 4)
             caption = (
-                f"🎨 <b>2D-анимация #{job_id} · {theme_lbl_cur} · Шаг 2/3 — Раскадровка готова</b>\n"
+                f"🎨 <b>2D-иллюстрации #{job_id} · {theme_lbl_cur} · Шаг 2/3 — Раскадровка готова</b>\n"
                 f"• Кадров Nano Banana: <b>{c_shots}</b> ({dur_s:.1f}с) · Расход сейчас: <b>{cost_s}</b>\n"
-                f"• Оживление <code>Veo 3.1 Lite 9:16</code> ({veo_sec}с, без аудио): <b>~${veo_est:.2f}</b>{note_blk}\n\n"
-                f"<i>Если стиль и кадры нравятся — жми «🎬 Оживить в видео», либо нажми «🎨 Другой шаблон ($0 TTS)».</i>"
+                f"• Сборка MP4 с плавной камерой <b>без Veo</b>: <b>$0.00</b>\n"
+                f"• Полное оживление <code>Veo 3.1 Lite 9:16</code> ({veo_sec}с): <b>+~${veo_est:.2f}</b>{note_blk}\n\n"
+                f"<i>Можешь сразу собрать ролик за <b>$0.00 без Veo</b> либо оживить кадры через Veo.</i>"
             )[:1020]
         else:
             caption = (
@@ -2355,12 +2369,12 @@ class VideoFlowContext:
             except Exception:
                 pass
 
-    async def start_render_step(self, bot: Bot, chat_id: int, job_id: int) -> bool:
+    async def start_render_step(self, bot: Bot, chat_id: int, job_id: int, *, no_veo: bool = False) -> bool:
         async def _notify(txt: str) -> None:
             await bot.send_message(chat_id, txt)
 
         ok, att, unit_name, res_path = await self._claim_or_notify(
-            job_id, ("preview_ready",), "rendering", "render", _notify
+            job_id, ("preview_ready", "done"), "rendering", "render", _notify
         )
         if not ok:
             return False
@@ -2369,9 +2383,29 @@ class VideoFlowContext:
         assert job is not None
         wd = Path(job.work_dir)
         ren_theme = _norm_theme(getattr(job, "theme", "dark"))
-        out_mp4 = wd / f"essayist_video_{job_id}_{ren_theme}.mp4"
         is_cartoon_r = ren_theme == "cartoon"
-        if is_cartoon_r:
+        if is_cartoon_r and no_veo:
+            out_mp4 = wd / f"essayist_video_{job_id}_cartoon_noveo.mp4"
+            _swap_cached_en_mp4_for_theme(wd, "cartoon", "cartoon_noveo")
+            await bot.send_message(
+                chat_id,
+                f"🎞 Иллюстрации #{job_id}: собираю MP4 <code>1080×1920 @ 30fps</code> "
+                f"с плавным движением камеры Ken Burns <b>без Veo ($0.00)</b>… ~20–30с.",
+                parse_mode="HTML",
+            )
+            r_kwargs: dict[str, Any] = dict(
+                unit_name=unit_name,
+                step="render",
+                work_dir=wd,
+                request_payload={"out_mp4": str(out_mp4), "no_veo": True, "live_veo": False},
+                result_path=res_path,
+                private_network=True,
+                memory_max="1024M",
+                runtime_max_sec=360,
+            )
+        elif is_cartoon_r:
+            out_mp4 = wd / f"essayist_video_{job_id}_cartoon.mp4"
+            _swap_cached_en_mp4_for_theme(wd, "cartoon_noveo", "cartoon")
             sd_r = _try_read_json(wd / "story_data.json") or {}
             cp_r = sd_r.get("cartoon_plan") if isinstance(sd_r.get("cartoon_plan"), dict) else {}
             veo_est_r = float(cp_r.get("veo_est_cost_usd") or 0.48)
@@ -2383,11 +2417,11 @@ class VideoFlowContext:
                 f"({veo_sec_r}с, ~${veo_est_r:.2f}{'' if live_veo_flag else ' [MOCK $0]'}) и монтирую MP4… ~1.5–2 мин.",
                 parse_mode="HTML",
             )
-            r_kwargs: dict[str, Any] = dict(
+            r_kwargs = dict(
                 unit_name=unit_name,
                 step="render",
                 work_dir=wd,
-                request_payload={"out_mp4": str(out_mp4), "live_veo": live_veo_flag},
+                request_payload={"out_mp4": str(out_mp4), "no_veo": False, "live_veo": live_veo_flag},
                 result_path=res_path,
                 private_network=False,
                 memory_max="1536M",
@@ -2396,6 +2430,7 @@ class VideoFlowContext:
             if live_veo_flag:
                 r_kwargs["live_veo"] = True
         else:
+            out_mp4 = wd / f"essayist_video_{job_id}_{ren_theme}.mp4"
             is_3d_ren = _norm_theme(getattr(job, "theme", "dark")) == "three3d"
             fps_lbl = "24fps · Three.js 3D" if is_3d_ren else "30fps"
             mem_lbl = "1650M" if is_3d_ren else "1024M"
@@ -2470,15 +2505,21 @@ class VideoFlowContext:
                 return
 
             loud = info.get("loudness") or {}
-            veo_line = (
-                f"• Veo 3.1 Lite: {int(info.get('veo_total_sec') or 0)}с · "
-                f"${float(info.get('veo_cost_usd') or veo_cost):.2f} (кэш: {int(info.get('veo_cache_hits') or 0)})\n"
-                if _norm_theme(getattr(job, "theme", "dark")) == "cartoon"
-                else ""
-            )
+            is_no_veo_done = bool(res.get("no_veo") or info.get("no_veo"))
+            cur_done_theme = _norm_theme(getattr(job, "theme", "dark"))
+            if cur_done_theme == "cartoon":
+                if is_no_veo_done:
+                    veo_line = "• Анимация: камера Ken Burns по кадрам Nano Banana (<b>без Veo · $0.00</b>)\n"
+                else:
+                    veo_line = (
+                        f"• Veo 3.1 Lite: {int(info.get('veo_total_sec') or 0)}с · "
+                        f"${float(info.get('veo_cost_usd') or veo_cost):.2f} (кэш: {int(info.get('veo_cache_hits') or 0)})\n"
+                    )
+            else:
+                veo_line = ""
             done_theme_lbl = _theme_badge(getattr(job, "theme", "dark"))
             cap = (
-                f"🎬 <b>Видео #{job_id} готово ({done_theme_lbl})</b>\n"
+                f"🎬 <b>Видео #{job_id} готово ({done_theme_lbl}{' · без Veo' if is_no_veo_done else ''})</b>\n"
                 f"• {float(info.get('duration_s') or 0):.2f}с · {float(info.get('size_mb') or 0):.2f} МБ · "
                 f"1080×1920 @ {info.get('fps', 30)}fps\n"
                 f"{veo_line}"
@@ -2490,6 +2531,15 @@ class VideoFlowContext:
             # Сохраняем mp4_path заранее, но переводим в `done` ТОЛЬКО ПОСЛЕ успешной доставки!
             await self.st.update_video_job_if_state(job_id, ("rendering",), mp4_path=mp4_path)
             has_en_ready = bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file())
+            veo_up_est = 0.0
+            can_up_veo = False
+            if cur_done_theme == "cartoon" and is_no_veo_done and job.work_dir:
+                wd_d = Path(job.work_dir)
+                if not (wd_d / f"essayist_video_{job_id}_cartoon.mp4").is_file():
+                    sd_d = _try_read_json(wd_d / "story_data.json") or {}
+                    cp_d = sd_d.get("cartoon_plan") if isinstance(sd_d.get("cartoon_plan"), dict) else {}
+                    veo_up_est = float(cp_d.get("veo_est_cost_usd") or 0.48)
+                    can_up_veo = True
             await bot.send_video(
                 chat_id,
                 video=FSInputFile(str(mp4_p)),
@@ -2499,7 +2549,13 @@ class VideoFlowContext:
                 supports_streaming=True,
                 caption=cap,
                 parse_mode="HTML",
-                reply_markup=_kb_done(job_id, has_en=has_en_ready, lang=getattr(job, "lang", "ru")),
+                reply_markup=_kb_done(
+                    job_id,
+                    has_en=has_en_ready,
+                    lang=getattr(job, "lang", "ru"),
+                    can_upgrade_veo=can_up_veo,
+                    veo_est_cost_usd=veo_up_est,
+                ),
             )
             await self.st.update_video_job_if_state(
                 job_id, ("rendering",), state="done", mp4_path=mp4_path, unit_name="", error_text=""
@@ -3283,7 +3339,19 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             cur_theme = _norm_theme(getattr(job, "theme", "") or cur_sc.get("theme") or "paper")
             if job.state == "done" or origin == "done":
                 has_en_b = bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file())
-                kb_back = _kb_done(job_id, has_en=has_en_b, lang=getattr(job, "lang", "ru"))
+                is_nv_b = cur_theme == "cartoon" and str(getattr(job, "mp4_path", "") or "").endswith("_cartoon_noveo.mp4")
+                veo_up_b = 0.0
+                if is_nv_b and job.work_dir:
+                    sd_b0 = _try_read_json(Path(job.work_dir) / "story_data.json") or {}
+                    cp_b0 = sd_b0.get("cartoon_plan") if isinstance(sd_b0.get("cartoon_plan"), dict) else {}
+                    veo_up_b = float(cp_b0.get("veo_est_cost_usd") or 0.48)
+                kb_back = _kb_done(
+                    job_id,
+                    has_en=has_en_b,
+                    lang=getattr(job, "lang", "ru"),
+                    can_upgrade_veo=is_nv_b,
+                    veo_est_cost_usd=veo_up_b,
+                )
             elif job.state == "scene_failed" or origin == "fail":
                 kb_back = _kb_scene_failed(job_id)
             else:
@@ -3519,9 +3587,15 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 )
             return
 
+        if action == "render_noveo":
+            await cq.answer("Собираю MP4 без Veo ($0.00)…")
+            if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True):
+                await _safe_edit_markup(cq.message, kb=None)
+            return
+
         if action == "render":
             await cq.answer("Запускаю финальный рендер MP4…")
-            if await ctx.start_render_step(cq.bot, chat_id, job_id):
+            if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=False):
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
