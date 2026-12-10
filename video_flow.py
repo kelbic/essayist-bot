@@ -2400,7 +2400,7 @@ class VideoFlowContext:
                 request_payload={"out_mp4": str(out_mp4), "no_veo": True, "live_veo": False},
                 result_path=res_path,
                 private_network=True,
-                memory_max="1024M",
+                memory_max="1536M",
                 runtime_max_sec=360,
             )
         elif is_cartoon_r:
