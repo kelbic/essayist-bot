@@ -717,9 +717,8 @@ def _estimate_template_cost_tails(script: dict[str, Any] | None = None) -> dict[
     cin_full = f" (~${tts_usd + kf_cinema_usd:.2f})"
     cin_rb = f" (~${kf_cinema_usd:.2f})"
     car_noveo_full = tts_usd + kf_cartoon_usd
-    car_veo_full = car_noveo_full + veo_usd
-    car_full = f" (${car_noveo_full:.2f}/${car_veo_full:.2f})"
-    car_rb = f" (${kf_cartoon_usd:.2f}/${kf_cartoon_usd + veo_usd:.2f})"
+    car_full = f" (~${car_noveo_full:.2f})"
+    car_rb = f" (~${kf_cartoon_usd:.2f})"
     return {
         "paper": (tts_lbl, " ($0)"),
         "dark": (tts_lbl, " ($0)"),
@@ -871,12 +870,10 @@ def _kb_preview_ready(
     cur_theme = _norm_theme(theme)
     if vlm_fail:
         if cur_theme == "cartoon":
-            est_s = f"~${veo_est_cost_usd:.2f}" if veo_est_cost_usd > 0 else "~$0.48"
             return InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}")],
-                    [InlineKeyboardButton(text="⚠️ Собрать без Veo несмотря на FAIL", callback_data=f"vid:force_render_noveo:{job_id}")],
-                    [InlineKeyboardButton(text=f"⚠️ Оживить Veo ({est_s}) несмотря на FAIL", callback_data=f"vid:force_render:{job_id}")],
+                    [InlineKeyboardButton(text="⚠️ Собрать MP4 ($0.00 · Ken Burns) несмотря на FAIL", callback_data=f"vid:force_render_noveo:{job_id}")],
                     [
                         InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
                         InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
@@ -896,11 +893,9 @@ def _kb_preview_ready(
             ]
         )
     if cur_theme == "cartoon":
-        est_s = f"~${veo_est_cost_usd:.2f}" if veo_est_cost_usd > 0 else "~$0.48"
         return InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🎞 Собрать MP4 без Veo ($0.00)", callback_data=f"vid:render_noveo:{job_id}")],
-                [InlineKeyboardButton(text=f"🎬 Оживить через Veo ({est_s})", callback_data=f"vid:render:{job_id}")],
+                [InlineKeyboardButton(text="🚀 Собрать MP4 ($0.00 · Ken Burns)", callback_data=f"vid:render_noveo:{job_id}")],
                 [
                     InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
                     InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}"),
@@ -938,7 +933,7 @@ def _kb_done(
     rows: list[list[InlineKeyboardButton]] = []
     if can_upgrade_veo:
         est_s = f"~${veo_est_cost_usd:.2f}" if veo_est_cost_usd > 0 else "~$0.48"
-        rows.append([InlineKeyboardButton(text=f"🎬 Оживить эти кадры через Veo ({est_s})", callback_data=f"vid:render:{job_id}")])
+        rows.append([InlineKeyboardButton(text=f"✨ Апгрейд через Veo ({est_s})", callback_data=f"vid:upgrade_veo:{job_id}")])
     if str(lang or "ru").strip().lower() != "en":
         label = "🇬🇧 Отправить EN-дубль ($0.00 кэш)" if has_en else "🇬🇧 EN-дубль (~$0.04 TTS, $0.00 Flux)"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"vid:duben:{job_id}")])
@@ -1518,7 +1513,7 @@ class VideoFlowContext:
                 merged_media = auto_assets[:MAX_ASSETS_PER_JOB]
 
             ov_sc = job.job_overrides()
-            ov_sc["script_profile"] = str(script.get("script_profile") or "twidgest_digest")
+            ov_sc["script_profile"] = str(script.get("script_profile") or "hook_first")
             update_fields: dict[str, Any] = {
                 "state": "script_edit",
                 "script_json": json.dumps(script, ensure_ascii=False),
@@ -2717,7 +2712,7 @@ class VideoFlowContext:
         chat_id: int,
         job_id: int,
         *,
-        no_veo: bool = False,
+        no_veo: bool = True,
         force_vlm_override: bool = False,
     ) -> bool:
         async def _notify(txt: str) -> None:
@@ -4047,14 +4042,14 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             return
 
         if action == "force_render_noveo":
-            await cq.answer("Подтверждено — собираю MP4 без Veo…")
+            await cq.answer("Подтверждено — собираю MP4 без Veo ($0.00)…")
             if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True, force_vlm_override=True):
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
         if action == "force_render":
             await cq.answer("Подтверждено — запускаю финальный рендер MP4…")
-            if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=False, force_vlm_override=True):
+            if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True, force_vlm_override=True):
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
@@ -4064,9 +4059,15 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
+        if action == "upgrade_veo":
+            await cq.answer("Запускаю апгрейд анимации через Veo 3.1 Lite…")
+            if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=False):
+                await _safe_edit_markup(cq.message, kb=None)
+            return
+
         if action == "render":
             await cq.answer("Запускаю финальный рендер MP4…")
-            if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=False):
+            if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True):
                 await _safe_edit_markup(cq.message, kb=None)
             return
 

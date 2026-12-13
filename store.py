@@ -1235,7 +1235,7 @@ class Store:
         ov = job.job_overrides() if job else {}
         sc = job.script_dict() if job else None
         cp = _extract_concept_passport_dict(sc)
-        eff_profile = str(script_profile or ov.get("script_profile") or ov.get("__script_profile") or "twidgest_digest").strip()
+        eff_profile = str(script_profile or ov.get("script_profile") or ov.get("__script_profile") or "hook_first").strip()
         eff_caps = str(captions_mode or ov.get("captions_mode") or ov.get("__captions_mode") or "karaoke").strip()
         eff_theme = str(theme or (job.theme if job else "") or "").strip()
         eff_fmt = str(format_tag if format_tag is not None else cp["format_tag"]).strip()[:32]
