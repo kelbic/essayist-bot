@@ -2213,3 +2213,58 @@ async def test_wp0_timeouts_wp1_vlm_blocking_gate_all_paths_wp3_osint_and_wp9_vp
     await bot_mod.cmd_outliers(m_out, CommandObject(prefix="/", command="outliers", args=""))
     out_ans = m_out._answers[-1]["text"]
     assert "niche_lab" in out_ans and "15.0×" in out_ans and "mega_corp" not in out_ans
+
+
+@pytest.mark.asyncio
+async def test_job54_fal_422_honest_telegram_alert_and_duplicate_suppression(tmp_path: Path) -> None:
+    """$0.00 регресс #54: при `fal.ai HTTP 422` в `cartoon` бот пишет честную ошибку
+    `Nano Banana / fal.ai отклонил промпт иллюстрации (HTTP 422)` (БЕЗ `Sonnet` / `Canvas`)
+    и подавляет дублирующиеся одинаковые алерты в одну секунду.
+    """
+    st = store.Store(str(tmp_path / "ess_54.db"))
+    await st.init()
+    bot = FakeBot()
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        jobs_dir=tmp_path / "jobs_54",
+    )
+
+    err_422_a = (
+        'RuntimeError: fal.ai terminal result HTTP 422 (request_id=01a2711b-c497-7831-a1be-071fcaa283dc): '
+        '{"detail":[{"loc":["body"],"msg":"The model did not generate the expected output for this prompt. '
+        'This may occur for several reasons, including unsafe content"}]}'
+    )
+    err_422_b = (
+        'RuntimeError: fal.ai terminal result HTTP 422 (request_id=01a2711c-0ad1-78c0-81f9-19cadd2dbf55): '
+        '{"detail":[{"loc":["body"],"msg":"The model did not generate the expected output for this prompt. '
+        'This may occur for several reasons, including unsafe content"}]}'
+    )
+
+    # 1) Честный текст ошибки по реальному этапу/движку
+    msg_422, sig_a = ctx._format_scene_failure_alert(54, "cartoon", err_422_a)
+    _, sig_b = ctx._format_scene_failure_alert(54, "cartoon", err_422_b)
+    assert "Nano Banana / fal.ai отклонил промпт иллюстрации (HTTP 422)" in msg_422
+    assert "Sonnet" not in msg_422 and "Canvas" not in msg_422
+    assert sig_a == sig_b  # разные request_id дают один и тот же ключ дедупликации!
+
+    msg_canvas, _ = ctx._format_scene_failure_alert(55, "paper", "Preflight failed: blank frame")
+    assert "не смог собрать сцену Canvas" in msg_canvas
+
+    msg_3d, _ = ctx._format_scene_failure_alert(56, "three3d", "WebGL shader compile error")
+    assert "Three.js" in msg_3d and "Canvas" not in msg_3d
+
+    # 2) Подавление второго одинакового алерта при двойном сбое в одну секунду
+    jid = await st.create_video_job(user_id=ADMIN_ID, source_text="Brad Smith tweet", state="previewing", theme="cartoon")
+    await ctx._fail_to_scene_failed(bot, ADMIN_ID, jid, err_422_a)
+    assert len(bot.sent_messages) == 1
+    assert "Nano Banana / fal.ai отклонил промпт иллюстрации (HTTP 422)" in bot.sent_messages[0]["text"]
+    assert "Sonnet" not in bot.sent_messages[0]["text"]
+
+    # Сразу второй повтор с другим request_id=01a2711c в пределах окна дедупликации -> 0 лишних сообщений в Telegram!
+    await st.update_video_job(jid, state="previewing")
+    await ctx._fail_to_scene_failed(bot, ADMIN_ID, jid, err_422_b)
+    assert len(bot.sent_messages) == 1
+

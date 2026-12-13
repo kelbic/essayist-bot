@@ -1151,6 +1151,7 @@ class VideoFlowContext:
     allowed_user_ids: set[int] = field(default_factory=set)
     allowed_usernames: set[str] = field(default_factory=lambda: set(DEFAULT_VIDEO_TESTER_USERNAMES))
     _mg_buffers: dict[str, _MediaGroupBuffer] = field(default_factory=dict)
+    _recent_error_alerts: dict[tuple[int, str], float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         env_ids, env_names = _parse_video_allowed_env(os.environ.get("VIDEO_ALLOWED_USERS", ""))
@@ -1797,6 +1798,64 @@ class VideoFlowContext:
         _track_task(self._await_preview_pipeline(bot, chat_id, job_id, att, unit_name, res_path, stage="rscene"))
         return True
 
+    @staticmethod
+    def _format_scene_failure_alert(job_id: int, cur_theme: str, err: str) -> tuple[str, str]:
+        """Строит честный заголовок/текст ошибки по реальному движку/этапу + ключ дедупликации параллельных сбоев."""
+        cur_t = _norm_theme(cur_theme)
+        err_clean = str(err or "Неизвестный сбой сцены").strip()
+        err_low = err_clean.lower()
+        dedup_sig = re.sub(r"request_id=[^\s):;]+", "request_id=*", err_low)
+        dedup_sig = re.sub(r"essvid-\d+-[a-z0-9-]+", "essvid-*", dedup_sig)
+        dedup_sig = re.sub(r"\[кадр\w*[^\]]*\]", "[shots]", dedup_sig)[:180]
+
+        is_http_422 = "http 422" in err_low or (
+            ("fal.ai" in err_low or "nano banana" in err_low) and ("422" in err_low or "unsafe content" in err_low)
+        )
+        is_fal_media = is_http_422 or "fal.ai" in err_low or "nano banana" in err_low or (
+            cur_t == "cartoon" and "canvas" not in err_low and "preflight" not in err_low
+        )
+        if is_http_422:
+            head = f"⚠️ <b>Видео #{job_id}: Nano Banana / fal.ai отклонил промпт иллюстрации (HTTP 422)</b>"
+            tail = (
+                "Фильтр контента генератора иллюстраций отклонил описание кадра даже после авто-смягчения. "
+                "Озвучка уже сохранена в кэше (<b>$0.00 TTS</b>) — смягчи формулировку сцены («📝 Править текст»), "
+                "перерисуй кадры или выбери другой шаблон."
+            )
+        elif is_fal_media:
+            head = f"⚠️ <b>Видео #{job_id}: сбой генерации иллюстраций Nano Banana / fal.ai</b>"
+            tail = (
+                "Озвучка уже сохранена в кэше — нажми кнопку ниже, чтобы перерисовать кадры "
+                "за <b>$0.00 TTS</b>, или выбери другой шаблон."
+            )
+        elif cur_t == "three3d" and "fal.ai" not in err_low:
+            head = f"⚠️ <b>Видео #{job_id}: сбой сборки 3D-сцены Three.js</b>"
+            tail = (
+                "Озвучка уже сохранена в кэше — нажми кнопку ниже, чтобы пересобрать 3D-сцену "
+                "за <b>$0.00 TTS</b>."
+            )
+        else:
+            m_lbl = _active_scene_model(cur_t).capitalize()
+            head = f"⚠️ <b>Видео #{job_id}: {html.escape(m_lbl)} не смог собрать сцену Canvas</b>"
+            tail = (
+                "Молчаливый шаблон отключён. Озвучка уже сохранена в кэше — нажми кнопку ниже, "
+                "чтобы пересобрать только сцену за <b>$0.00 TTS</b>."
+            )
+        msg_html = f"{head}\n<i>{html.escape(err_clean[:280])}</i>\n\n{tail}"
+        return msg_html, f"{cur_t}:{dedup_sig}"
+
+    def _should_suppress_duplicate_alert(self, job_id: int, dedup_key: str, *, window_s: float = 15.0) -> bool:
+        """Подавляет дублирование одинаковых алертов в Telegram при параллельных кадрах / двойных сбоях в одну секунду."""
+        now = time.monotonic()
+        stale = [k for k, ts in self._recent_error_alerts.items() if now - ts > 120.0]
+        for k in stale:
+            self._recent_error_alerts.pop(k, None)
+        full_k = (int(job_id), str(dedup_key))
+        prev_ts = self._recent_error_alerts.get(full_k)
+        if prev_ts is not None and (now - prev_ts) < window_s:
+            return True
+        self._recent_error_alerts[full_k] = now
+        return False
+
     async def _fail_to_scene_failed(
         self,
         bot: Bot,
@@ -1817,13 +1876,13 @@ class VideoFlowContext:
         if await self.st.update_video_job_if_state(job_id, ("previewing",), **fields):
             cur_j = await self.st.get_video_job(job_id)
             cur_t = _norm_theme(getattr(cur_j, "theme", "dark") if cur_j else "dark")
-            m_lbl = _active_scene_model(cur_t).capitalize()
+            msg_html, dedup_key = self._format_scene_failure_alert(job_id, cur_t, err)
+            if self._should_suppress_duplicate_alert(job_id, dedup_key):
+                log.info("Видео #%d: подавлен дублирующийся алерт ошибки (%s)", job_id, dedup_key[:80])
+                return
             sent = await bot.send_message(
                 chat_id,
-                f"⚠️ <b>Видео #{job_id}: {html.escape(m_lbl)} не смог собрать сцену Canvas</b>\n"
-                f"<i>{html.escape(err[:280])}</i>\n\n"
-                f"Молчаливый шаблон отключён. Озвучка уже сохранена в кэше — нажми кнопку ниже, "
-                f"чтобы пересобрать только сцену за <b>$0.00 TTS</b>.",
+                msg_html,
                 parse_mode="HTML",
                 reply_markup=_kb_scene_failed(job_id),
             )
@@ -1908,11 +1967,22 @@ class VideoFlowContext:
                     elif await self.st.update_video_job_if_state(
                         job_id, ("previewing",), state="script_edit", unit_name="", error_text=err
                     ):
-                        await bot.send_message(
-                            chat_id,
-                            f"⚠️ Видео #{job_id}: сбой озвучки/сцены — {err}",
-                            reply_markup=_kb_retry_step(job_id, "preview"),
-                        )
+                        cur_t_fb = _norm_theme(getattr(job, "theme", "dark"))
+                        msg_fb, dedup_fb = self._format_scene_failure_alert(job_id, cur_t_fb, err)
+                        if not self._should_suppress_duplicate_alert(job_id, dedup_fb):
+                            if "http 422" in err.lower() or "fal.ai" in err.lower() or "nano banana" in err.lower():
+                                await bot.send_message(
+                                    chat_id,
+                                    msg_fb,
+                                    parse_mode="HTML",
+                                    reply_markup=_kb_retry_step(job_id, "preview"),
+                                )
+                            else:
+                                await bot.send_message(
+                                    chat_id,
+                                    f"⚠️ Видео #{job_id}: сбой озвучки/сцены — {err}",
+                                    reply_markup=_kb_retry_step(job_id, "preview"),
+                                )
                     return
 
                 meta = gen_res
