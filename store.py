@@ -77,7 +77,8 @@ def extract_concept_passport_dict(script_json: dict | None) -> dict[str, str]:
     import re as _re
 
     sc = script_json if isinstance(script_json, dict) else {}
-    if isinstance(sc.get("concept_passport"), dict) and sc["concept_passport"].get("concept_line"):
+    variants = sc.get("variants") if isinstance(sc.get("variants"), list) else []
+    if not variants and isinstance(sc.get("concept_passport"), dict) and sc["concept_passport"].get("concept_line"):
         cp0 = sc["concept_passport"]
         return {
             "format_tag": str(cp0.get("format_tag") or "digest_lead")[:32],
@@ -85,7 +86,6 @@ def extract_concept_passport_dict(script_json: dict | None) -> dict[str, str]:
             "hook_text": str(cp0.get("hook_text") or "")[:120],
             "concept_line": str(cp0.get("concept_line") or "")[:200],
         }
-    variants = sc.get("variants") if isinstance(sc.get("variants"), list) else []
     try:
         a_idx = max(0, min(len(variants) - 1, int(sc.get("active_variant") or 0))) if variants else 0
     except (TypeError, ValueError):
