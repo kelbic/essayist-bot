@@ -1076,10 +1076,25 @@ def _format_script_card(
         + html.escape(" · ".join(sync_warns[:2])[:220])
         if sync_warns else ""
     )
+    cp_card = store.extract_concept_passport_dict(script)
+    concept_card_line = (
+        f"\n📋 <b>Формула:</b> <code>{html.escape(cp_card['format_tag'])}</code> · "
+        f"{html.escape(cp_card['angle_label'])} · <i>«{html.escape(cp_card['hook_text'][:88])}»</i>"
+        if cp_card.get("hook_text") else ""
+    )
+    out_doc = script.get("source_outlier") if isinstance(script.get("source_outlier"), dict) else {}
+    outlier_line = ""
+    if out_doc and float(out_doc.get("multiplier") or 0) >= 5.0:
+        om = float(out_doc.get("multiplier") or 0)
+        ou = html.escape(str(out_doc.get("username") or "").lstrip("@")[:32])
+        omed = int(round(float(out_doc.get("author_median") or 0)))
+        olk = int(out_doc.get("likes") or 0)
+        obadge = "🔥 <b>Нишевый выброс ≥10×:</b>" if om >= 10.0 else "⚡ <b>Выше медианы автора:</b>"
+        outlier_line = f"\n{obadge} <b>{om:.1f}×</b> у @{ou} ({olk} лайков при медиане {omed})"
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
         f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · Шаг 1/3 — Сценарий</b>{active_var_badge}\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{vfit_warn}{fg_line}{sync_line}{ret_line}\n\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{outlier_line}{concept_card_line}{vfit_warn}{fg_line}{sync_line}{ret_line}\n\n"
         f"<b>Озвучка (<code>clone_clean · v2</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
         f"<b>План сцен ({len(beat_lines)}):</b>\n"
@@ -1641,7 +1656,7 @@ class VideoFlowContext:
             "timeout_s": scene_t,
             "retry_timeout_s": scene_r,
             "enable_flux": self.enable_flux,
-            "fetch_real_media": True,
+            "fetch_real_media": (job_theme != "paper"),
             "max_real_media": 2,
             "max_flux_calls": est_flux,
             "overrides_path": str(self.overrides_path) if self.overrides_path else None,
@@ -2897,11 +2912,18 @@ class VideoFlowContext:
             else:
                 veo_line = ""
             done_theme_lbl = _theme_badge(getattr(job, "theme", "dark"))
+            cp_done = store.extract_concept_passport_dict(job.script_dict())
+            done_formula_line = (
+                f"• Формула: <code>{html.escape(cp_done['format_tag'])}</code> · "
+                f"{html.escape(cp_done['angle_label'])} · <i>«{html.escape(cp_done['hook_text'][:74])}»</i>\n"
+                if cp_done.get("hook_text") else ""
+            )
             cap = (
                 f"🎬 <b>Видео #{job_id} готово ({done_theme_lbl}{' · без Veo' if is_no_veo_done else ''})</b>\n"
                 f"• {float(info.get('duration_s') or 0):.2f}с · {float(info.get('size_mb') or 0):.2f} МБ · "
                 f"1080×1920 @ {info.get('fps', 30)}fps\n"
                 f"{veo_line}"
+                f"{done_formula_line}"
                 f"• Рендер: {float(info.get('elapsed_s') or 0):.1f}с ({float(info.get('render_fps') or 0):.2f} fps) · "
                 f"cgroup peak: {info.get('cgroup_peak_mb', '?')} МБ\n"
                 f"• Звук: {loud.get('integrated_lufs', '-14.0')} LUFS / LRA {loud.get('lra_lu', '?')} / "

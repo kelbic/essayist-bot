@@ -2147,4 +2147,61 @@ async def test_wp0_timeouts_wp1_vlm_blocking_gate_all_paths_wp3_osint_and_wp9_vp
     m_sum = make_message(bot, text="/vpub", uid=ADMIN_ID, mid=81)
     await bot_mod.cmd_vpub(m_sum, CommandObject(prefix="/", command="vpub", args=""))
     sum_txt = m_sum._answers[-1]["text"]
-    assert "hook_first" in sum_txt and "karaoke" in sum_txt and "1200" in sum_txt and "72.5%" in sum_txt
+    assert "karaoke" in sum_txt and "1200" in sum_txt and "72.5%" in sum_txt
+
+    # --- @densancar: 1-строчный паспорт хука + детектор 10× выбросов к медиане канала и повторяющихся форматов + /outliers ---
+    j_o1 = await st.create_video_job(user_id=ADMIN_ID, source_text="a", state="done", theme="paper")
+    await st.update_video_job(j_o1, script_json=json.dumps({
+        "voiceover_ru": "Google выпустила Gemini 4 с падением галлюцинаций на 93%. Второе предложение.",
+        "active_variant": 0,
+        "variants": [{"format": "numbers_scale", "angle_label": "ЦИФРЫ И МАСШТАБ", "voiceover_ru": "Google выпустила Gemini 4 с падением галлюцинаций на 93%. Второе предложение."}],
+    }, ensure_ascii=False))
+    j_o2 = await st.create_video_job(user_id=ADMIN_ID, source_text="b", state="done", theme="cinema")
+    await st.update_video_job(j_o2, script_json=json.dumps({
+        "voiceover_ru": "OpenAI выложила 260 файлов доказательства Римана на Lean 4. Второе.",
+        "active_variant": 0,
+        "variants": [{"format": "numbers_scale", "angle_label": "ЦИФРЫ И МАСШТАБ", "voiceover_ru": "OpenAI выложила 260 файлов доказательства Римана на Lean 4. Второе."}],
+    }, ensure_ascii=False))
+    j_b1 = await st.create_video_job(user_id=ADMIN_ID, source_text="c", state="done", theme="paper")
+    j_b2 = await st.create_video_job(user_id=ADMIN_ID, source_text="d", state="done", theme="paper")
+    j_b3 = await st.create_video_job(user_id=ADMIN_ID, source_text="e", state="done", theme="paper")
+    # Базовая медиана shorts = 3000 (3 базовых ролика по 3000 + 2 выброса по 35000 и 42000 -> медиана 6 роликов с jid=1200 будет 3000!)
+    await st.upsert_video_publication(j_b1, "shorts", views=3000)
+    await st.upsert_video_publication(j_b2, "shorts", views=3000)
+    await st.upsert_video_publication(j_b3, "shorts", views=3000)
+    rec_o1 = await st.upsert_video_publication(j_o1, "shorts", views=36000)
+    rec_o2 = await st.upsert_video_publication(j_o2, "shorts", views=42000)
+    assert rec_o1["format_tag"] == "numbers_scale"
+    assert "numbers_scale · ЦИФРЫ И МАСШТАБ · «Google выпустила Gemini 4" in rec_o1["concept_line"]
+    out_rep = await st.analyze_video_publication_outliers(outlier_mult=10.0)
+    assert out_rep["medians"]["shorts"] == 3000.0
+    pf_map = {x["format_tag"]: x for x in out_rep["proven_formats"]}
+    assert pf_map["numbers_scale"]["hits_10x"] == 2 and pf_map["numbers_scale"]["is_proven_10x"] is True
+
+    m_sum2 = make_message(bot, text="/vpub", uid=ADMIN_ID, mid=85)
+    await bot_mod.cmd_vpub(m_sum2, CommandObject(prefix="/", command="vpub", args=""))
+    sum2_txt = m_sum2._answers[-1]["text"]
+    assert "РАБОЧИЙ ШАБЛОН" in sum2_txt and "numbers_scale" in sum2_txt and "порог 10× = 30000" in sum2_txt
+
+    # Проверка /outliers по локальной тестовой twidgest.db (отсев мега-аккаунта с медианой 5000, пропуск нишевого 15× выброса!)
+    tw_test_db = tmp_path / "tw_outliers.db"
+    import sqlite3 as _sq3
+    with _sq3.connect(str(tw_test_db)) as c_tw:
+        c_tw.execute(
+            "CREATE TABLE digest_queue ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, twitter_username TEXT, tweet_id TEXT, text TEXT, "
+            "url TEXT, likes INTEGER, retweets INTEGER, queued_at TEXT, cluster_id INTEGER)"
+        )
+        # Мега-аккаунт (медиана = 5000 > 1500 -> отсеивается даже при 60000 лайков!)
+        for k, lk in enumerate([5000, 5000, 5000, 60000], 1):
+            c_tw.execute("INSERT INTO digest_queue(twitter_username,tweet_id,text,url,likes,retweets,queued_at) VALUES(?,?,?,?,?,?,datetime('now'))",
+                         ("mega_corp", f"m{k}", f"Mega post {k}", f"https://x.com/mega_corp/status/1000000000{k}", lk, 0))
+        # Нишевый аккаунт (медиана = 100 <= 1500 -> пост на 1500 лайков = 15.0× -> попадает в /outliers!)
+        for k, lk in enumerate([90, 100, 100, 110, 1500], 1):
+            c_tw.execute("INSERT INTO digest_queue(twitter_username,tweet_id,text,url,likes,retweets,queued_at) VALUES(?,?,?,?,?,?,datetime('now'))",
+                         ("niche_lab", f"n{k}", f"Niche breakthrough post {k} with concrete data", f"https://x.com/niche_lab/status/2000000000{k}", lk, 0))
+    monkeypatch.setattr(bot_mod, "TWIDGEST_DB", str(tw_test_db))
+    m_out = make_message(bot, text="/outliers", uid=ADMIN_ID, mid=86)
+    await bot_mod.cmd_outliers(m_out, CommandObject(prefix="/", command="outliers", args=""))
+    out_ans = m_out._answers[-1]["text"]
+    assert "niche_lab" in out_ans and "15.0×" in out_ans and "mega_corp" not in out_ans

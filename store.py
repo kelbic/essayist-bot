@@ -72,6 +72,54 @@ VIDEO_BUSY_STATES = ("scripting", "previewing", "revoicing", "rendering", "dubbi
 VIDEO_EDITABLE_STATES = ("script_edit", "preview_ready", "needs_source_text")
 
 
+def extract_concept_passport_dict(script_json: dict | None) -> dict[str, str]:
+    """Извлекает однострочный паспорт концепции ролика (`Формат · Угол · «Хук»`, метод @densancar)."""
+    import re as _re
+
+    sc = script_json if isinstance(script_json, dict) else {}
+    if isinstance(sc.get("concept_passport"), dict) and sc["concept_passport"].get("concept_line"):
+        cp0 = sc["concept_passport"]
+        return {
+            "format_tag": str(cp0.get("format_tag") or "digest_lead")[:32],
+            "angle_label": str(cp0.get("angle_label") or "ФАКТЫ")[:36],
+            "hook_text": str(cp0.get("hook_text") or "")[:120],
+            "concept_line": str(cp0.get("concept_line") or "")[:200],
+        }
+    variants = sc.get("variants") if isinstance(sc.get("variants"), list) else []
+    try:
+        a_idx = max(0, min(len(variants) - 1, int(sc.get("active_variant") or 0))) if variants else 0
+    except (TypeError, ValueError):
+        a_idx = 0
+    act_v = variants[a_idx] if (variants and isinstance(variants[a_idx], dict)) else {}
+    fmt = _re.sub(r"[^a-z0-9_:-]", "", str(act_v.get("format") or sc.get("format") or "digest_lead").strip().lower())[:32] or "digest_lead"
+    angle = str(act_v.get("angle_label") or sc.get("hud_tag") or "ФАКТЫ").replace("\u0301", "").strip()[:28] or "ФАКТЫ"
+    vo = str(
+        act_v.get("voiceover_ru")
+        or act_v.get("voiceover_en")
+        or sc.get("voiceover_ru")
+        or sc.get("voiceover_en")
+        or ""
+    ).replace("\u0301", "").strip()
+    vo = _re.sub(r"\s+", " ", vo).strip()
+    first_sent = ""
+    if vo:
+        parts = _re.split(r"(?<=[.!?…])\s+", vo, maxsplit=1)
+        first_sent = (parts[0] if parts else vo).strip()
+    if not first_sent:
+        first_sent = str(act_v.get("hook_moment") or sc.get("hud_title") or "").replace("\u0301", "").strip()
+    hook_short = (first_sent[:104].rstrip(" ,;:-") + "…") if len(first_sent) > 105 else first_sent
+    concept_line = f"{fmt} · {angle} · «{hook_short}»" if hook_short else f"{fmt} · {angle}"
+    return {
+        "format_tag": fmt,
+        "angle_label": angle,
+        "hook_text": hook_short,
+        "concept_line": concept_line[:200],
+    }
+
+
+_extract_concept_passport_dict = extract_concept_passport_dict
+
+
 @dataclass
 class VideoJob:
     id: int
@@ -290,6 +338,10 @@ CREATE TABLE IF NOT EXISTS video_publications (
     script_profile TEXT NOT NULL DEFAULT 'hook_first',
     captions_mode  TEXT NOT NULL DEFAULT 'karaoke',
     theme          TEXT NOT NULL DEFAULT '',
+    format_tag     TEXT NOT NULL DEFAULT '',
+    angle_label    TEXT NOT NULL DEFAULT '',
+    hook_text      TEXT NOT NULL DEFAULT '',
+    concept_line   TEXT NOT NULL DEFAULT '',
     updated_at     TEXT NOT NULL,
     UNIQUE(job_id, platform)
 );
@@ -378,6 +430,16 @@ class Store:
         for col, ctype in extra:
             if col not in vcols:
                 await db.execute(f"ALTER TABLE video_jobs ADD COLUMN {col} {ctype}")
+        cur_p = await db.execute("PRAGMA table_info(video_publications)")
+        pcols = {r[1] for r in await cur_p.fetchall()}
+        for col, ctype in (
+            ("format_tag", "TEXT NOT NULL DEFAULT ''"),
+            ("angle_label", "TEXT NOT NULL DEFAULT ''"),
+            ("hook_text", "TEXT NOT NULL DEFAULT ''"),
+            ("concept_line", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col not in pcols:
+                await db.execute(f"ALTER TABLE video_publications ADD COLUMN {col} {ctype}")
 
     async def create_draft(self, *, channel_id, tweet_id, tweet_text, author, niche,
                            target_chat_id, title, brief, draft, violations,
@@ -1160,6 +1222,10 @@ class Store:
         script_profile: str | None = None,
         captions_mode: str | None = None,
         theme: str | None = None,
+        format_tag: str | None = None,
+        angle_label: str | None = None,
+        hook_text: str | None = None,
+        concept_line: str | None = None,
     ) -> dict:
         plat = str(platform or "").strip().lower()
         if not plat:
@@ -1167,16 +1233,22 @@ class Store:
         now = _now()
         job = await self.get_video_job(job_id)
         ov = job.job_overrides() if job else {}
-        eff_profile = str(script_profile or ov.get("script_profile") or ov.get("__script_profile") or "hook_first").strip()
+        sc = job.script_dict() if job else None
+        cp = _extract_concept_passport_dict(sc)
+        eff_profile = str(script_profile or ov.get("script_profile") or ov.get("__script_profile") or "twidgest_digest").strip()
         eff_caps = str(captions_mode or ov.get("captions_mode") or ov.get("__captions_mode") or "karaoke").strip()
         eff_theme = str(theme or (job.theme if job else "") or "").strip()
+        eff_fmt = str(format_tag if format_tag is not None else cp["format_tag"]).strip()[:32]
+        eff_ang = str(angle_label if angle_label is not None else cp["angle_label"]).strip()[:36]
+        eff_hook = str(hook_text if hook_text is not None else cp["hook_text"]).strip()[:120]
+        eff_line = str(concept_line if concept_line is not None else cp["concept_line"]).strip()[:200]
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")
             await db.execute(
                 "INSERT INTO video_publications("
                 "job_id, platform, url, published_at, views, avg_view_pct, completion_pct, hold_3s_pct, comments, "
-                "script_profile, captions_mode, theme, updated_at"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "script_profile, captions_mode, theme, format_tag, angle_label, hook_text, concept_line, updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(job_id, platform) DO UPDATE SET "
                 "url=CASE WHEN excluded.url != '' THEN excluded.url ELSE video_publications.url END, "
                 "views=COALESCE(?, video_publications.views), "
@@ -1187,11 +1259,15 @@ class Store:
                 "script_profile=excluded.script_profile, "
                 "captions_mode=excluded.captions_mode, "
                 "theme=CASE WHEN excluded.theme != '' THEN excluded.theme ELSE video_publications.theme END, "
+                "format_tag=CASE WHEN excluded.format_tag != '' THEN excluded.format_tag ELSE video_publications.format_tag END, "
+                "angle_label=CASE WHEN excluded.angle_label != '' THEN excluded.angle_label ELSE video_publications.angle_label END, "
+                "hook_text=CASE WHEN excluded.hook_text != '' THEN excluded.hook_text ELSE video_publications.hook_text END, "
+                "concept_line=CASE WHEN excluded.concept_line != '' THEN excluded.concept_line ELSE video_publications.concept_line END, "
                 "updated_at=excluded.updated_at",
                 (
                     int(job_id), plat, str(url or "").strip(), now,
                     int(views or 0), avg_view_pct, completion_pct, hold_3s_pct, int(comments or 0),
-                    eff_profile, eff_caps, eff_theme, now,
+                    eff_profile, eff_caps, eff_theme, eff_fmt, eff_ang, eff_hook, eff_line, now,
                     views, avg_view_pct, completion_pct, hold_3s_pct, comments,
                 ),
             )
@@ -1201,6 +1277,50 @@ class Store:
                 "SELECT * FROM video_publications WHERE job_id=? AND platform=?", (int(job_id), plat)
             )).fetchone()
         return dict(row) if row else {}
+
+    async def analyze_video_publication_outliers(self, *, outlier_mult: float = 10.0) -> dict:
+        """Считает медиану просмотров по каждой платформе, отмечает выбросы `>= 10×` (и `>= 3×`) и повторяющиеся форматы."""
+        import statistics as _stats
+
+        pubs = await self.list_video_publications(limit=200)
+        by_plat: dict[str, list[int]] = {}
+        for p in pubs:
+            v = max(0, int(p.get("views") or 0))
+            if v > 0:
+                by_plat.setdefault(str(p.get("platform") or ""), []).append(v)
+        medians: dict[str, float] = {
+            plat: float(_stats.median(vals)) for plat, vals in by_plat.items() if vals
+        }
+        annotated: list[dict] = []
+        format_hits: dict[str, dict] = {}
+        for p in pubs:
+            plat = str(p.get("platform") or "")
+            med = medians.get(plat, 0.0)
+            v = max(0, int(p.get("views") or 0))
+            mult = round(v / med, 1) if med > 0 and v > 0 else 0.0
+            is_10x = mult >= float(outlier_mult)
+            is_3x = mult >= 3.0
+            item = {**p, "platform_median": round(med, 1), "outlier_mult": mult, "is_10x": is_10x, "is_3x": is_3x}
+            annotated.append(item)
+            fmt = str(p.get("format_tag") or "").strip()
+            if fmt:
+                fh = format_hits.setdefault(fmt, {"format_tag": fmt, "n": 0, "hits_10x": 0, "hits_3x": 0, "max_mult": 0.0})
+                fh["n"] += 1
+                if is_10x:
+                    fh["hits_10x"] += 1
+                if is_3x:
+                    fh["hits_3x"] += 1
+                fh["max_mult"] = max(float(fh["max_mult"]), mult)
+        proven_formats = [
+            {**fh, "is_proven_10x": fh["hits_10x"] >= 2, "is_proven_3x": fh["hits_3x"] >= 2}
+            for fh in sorted(format_hits.values(), key=lambda x: (x["hits_10x"], x["hits_3x"], x["max_mult"]), reverse=True)
+            if fh["hits_10x"] >= 1 or fh["hits_3x"] >= 2
+        ]
+        return {
+            "medians": medians,
+            "publications": annotated,
+            "proven_formats": proven_formats,
+        }
 
     async def list_video_publications(self, limit: int = 30) -> list[dict]:
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:

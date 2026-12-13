@@ -900,7 +900,8 @@ async def cmd_vpub(message: Message, command: CommandObject) -> None:
     raw_args = (command.args or "").strip()
     if not raw_args:
         summary = await st.summarize_video_publications_by_profile()
-        recent = await st.list_video_publications(limit=10)
+        outlier_rep = await st.analyze_video_publication_outliers(outlier_mult=10.0)
+        recent = outlier_rep.get("publications") or []
         if not summary:
             await message.answer(
                 "📊 Публикаций пока нет.\n"
@@ -918,12 +919,29 @@ async def cmd_vpub(message: Message, command: CommandObject) -> None:
                 f"• <code>{html.escape(str(s['script_profile']))}</code> / <code>{html.escape(str(s['captions_mode']))}</code>: "
                 f"n={s['n']} · views={int(s['total_views'] or 0)} · 3s={h3} · avg={av} · comp={cp}"
             )
-        lines.append("\n<b>Последние:</b>")
+        meds = outlier_rep.get("medians") or {}
+        if meds:
+            med_txt = ", ".join(f"{html.escape(k)}: {int(round(v))} просм. (порог 10× = {int(round(v * 10))})" for k, v in sorted(meds.items()))
+            lines.append(f"\n📏 <b>Медианы канала:</b> {med_txt}")
+        p_fmts = outlier_rep.get("proven_formats") or []
+        if p_fmts:
+            lines.append("\n🏆 <b>Повторяющиеся форматы-выбросы:</b>")
+            for pf in p_fmts[:4]:
+                badge = "🏆 РАБОЧИЙ ШАБЛОН (≥2× 10x)" if pf.get("is_proven_10x") else ("⚡ Кандидат (≥2× 3x)" if pf.get("is_proven_3x") else "🔥 Одиночный 10x")
+                lines.append(
+                    f"• <code>{html.escape(str(pf['format_tag']))}</code> — {badge}: "
+                    f"10×={pf['hits_10x']}, 3×={pf['hits_3x']} из n={pf['n']} (пик {pf['max_mult']:.1f}×)"
+                )
+        lines.append("\n<b>Последние (с формулой хука и × к медиане):</b>")
         for r in recent[:6]:
+            mult_v = float(r.get("outlier_mult") or 0.0)
+            m_tag = f" · 🔥<b>{mult_v:.1f}×</b>" if r.get("is_10x") else (f" · ⚡{mult_v:.1f}×" if r.get("is_3x") else (f" · {mult_v:.1f}×" if mult_v > 0 else ""))
+            cline = str(r.get("concept_line") or "").strip()
+            c_part = f"\n   📋 <i>{html.escape(cline[:120])}</i>" if cline else ""
             lines.append(
-                f"• #{r['job_id']} [{html.escape(str(r['platform']))}] views={r['views']} "
+                f"• #{r['job_id']} [{html.escape(str(r['platform']))}] views={r['views']}{m_tag} "
                 f"3s={r['hold_3s_pct'] if r['hold_3s_pct'] is not None else '—'}% "
-                f"avg={r['avg_view_pct'] if r['avg_view_pct'] is not None else '—'}%"
+                f"avg={r['avg_view_pct'] if r['avg_view_pct'] is not None else '—'}%{c_part}"
             )
         await message.answer("\n".join(lines), parse_mode="HTML")
         return
@@ -960,12 +978,76 @@ async def cmd_vpub(message: Message, command: CommandObject) -> None:
         completion_pct=kv.get("comp") if "comp" in kv else kv.get("completion"),
         comments=int(kv["comments"]) if "comments" in kv else None,
     )
+    cline_saved = str(rec.get("concept_line") or "").strip()
+    cline_note = f"\n📋 Формула: <i>{html.escape(cline_saved[:140])}</i>" if cline_saved else ""
     await message.answer(
         f"✅ Записаны метрики публикации #{rec['job_id']} ({html.escape(str(rec['platform']))}): "
         f"views={rec['views']}, 3s={rec.get('hold_3s_pct')}, avg={rec.get('avg_view_pct')}, "
-        f"comp={rec.get('completion_pct')} (<code>{html.escape(str(rec['script_profile']))}/{html.escape(str(rec['captions_mode']))}</code>).",
+        f"comp={rec.get('completion_pct')} (<code>{html.escape(str(rec['script_profile']))}/{html.escape(str(rec['captions_mode']))}</code>).{cline_note}",
         parse_mode="HTML",
     )
+
+
+def _find_outliers_sync(twidgest_db: str, min_mult: float = 10.0, limit: int = 8) -> list[dict]:
+    import sys as _sys
+
+    tw_root = str(video_flow.TWIDGEST_ROOT)
+    if tw_root not in _sys.path:
+        _sys.path.insert(0, tw_root)
+    from core import canvas_story_engine as cse  # type: ignore[import-not-found]
+
+    return cse.find_twidgest_account_outliers(
+        twidgest_db,
+        min_multiplier=min_mult,
+        min_author_posts=4,
+        max_author_median=1500.0,
+        min_likes=40,
+        days=45,
+        limit=limit,
+    )
+
+
+@dp.message(Command("outliers"))
+async def cmd_outliers(message: Message, command: CommandObject) -> None:
+    """Радар нишевых выбросов `>= 10× медианы` конкретного аккаунта из `twidgest.db` (с отсевом мега-аккаунтов)."""
+    uid = message.from_user.id
+    if not (_is_admin(uid) or (_video_ctx is not None and _video_ctx.is_video_user(message.from_user))):
+        return
+    raw_arg = (command.args or "").strip()
+    min_mult = 10.0
+    if raw_arg:
+        try:
+            cand_m = float(raw_arg.rstrip("xXхХ"))
+            if 2.0 <= cand_m <= 100.0:
+                min_mult = cand_m
+        except ValueError:
+            pass
+    hits = await asyncio.to_thread(_find_outliers_sync, TWIDGEST_DB, min_mult, 8)
+    if not hits:
+        await message.answer(
+            f"🔎 Нишевых постов с выбросом <b>≥{min_mult:g}×</b> от медианы автора (при медиане ≤1500) за 45 дней не найдено.\n"
+            "Попробуй мягче порог: <code>/outliers 5</code>.",
+            parse_mode="HTML",
+        )
+        return
+    rows = [
+        f"🔥 <b>Нишевые выбросы ≥{min_mult:g}× к медиане аккаунта</b> "
+        "<i>(мега-аккаунты с медианой &gt;1500 отсеяны)</i>:\n"
+    ]
+    for i, h in enumerate(hits, 1):
+        u = html.escape(str(h.get("username") or ""))
+        mult = float(h.get("multiplier") or 0.0)
+        med = int(round(float(h.get("author_median") or 0.0)))
+        lk = int(h.get("likes") or 0)
+        txt = html.escape(str(h.get("text") or "")[:150])
+        url = str(h.get("url") or "").strip()
+        link_part = f' · <a href="{html.escape(url)}">пост</a>' if url.startswith("http") else ""
+        rows.append(
+            f"{i}. <b>{mult:.1f}×</b> @{u} (❤️ {lk} vs медиана {med}){link_part}\n"
+            f"   <i>{txt}</i>"
+        )
+    rows.append("\n<i>Скопируй ссылку или текст любого выброса сюда в ЛС → «🎬 Видеоролик».</i>")
+    await message.answer("\n".join(rows), parse_mode="HTML", disable_web_page_preview=True)
 
 
 @dp.message(Command("help"))
@@ -992,7 +1074,8 @@ async def cmd_help(message: Message, command: CommandObject) -> None:
             "• /vgrant <@username|user_id> [заметка] — открыть доступ к генерации видео\n"
             "• /vrevoke <@username|user_id> — отозвать доступ к видео\n"
             "• /vusers — список тестировщиков видео\n"
-            "• /vpub [job_id platform url views=N hold3s=P avg=P] — трекер метрик публикаций\n"
+            "• /vpub [job_id platform url views=N hold3s=P avg=P] — трекер метрик, 10×-выбросов и формул хуков\n"
+            "• /outliers [10] — радар тем с ≥10× к медиане нишевых аккаунтов (из Twidgest)\n"
             "• /costs [дни] — расходы (эссе + видео TTS)\n"
             "• /v <текст> — сразу в ветку 🎬 Видеоролик (Canvas v2)\n"
             "• /e <текст> — сразу в ветку 📝 Разбор-эссе\n"
