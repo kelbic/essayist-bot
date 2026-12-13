@@ -1037,7 +1037,7 @@ def _format_script_card(
             cur_mark = " <b>(выбран)</b>" if vi == a_idx else ""
             hook_rows.append(f"{em} <b>{vlbl}</b>{cur_mark}: <i>{prev_s}</i>")
         if hook_rows:
-            variants_block = "\n\n<b>3 варианта хука ($0.00 переключение):</b>\n" + "\n".join(hook_rows)
+            variants_block = "\n\n<b>3 варианта подачи ($0.00 переключение):</b>\n" + "\n".join(hook_rows)
     unf_line = f"\n🔗 Источник: <i>{html.escape(unfurl_summary[:140])}</i>" if unfurl_summary else ""
     cliches = [str(c) for c in (script.get("cliche_warnings") or []) if c]
     cliche_line = (
@@ -1503,7 +1503,7 @@ class VideoFlowContext:
                 merged_media = auto_assets[:MAX_ASSETS_PER_JOB]
 
             ov_sc = job.job_overrides()
-            ov_sc["script_profile"] = str(script.get("script_profile") or "hook_first")
+            ov_sc["script_profile"] = str(script.get("script_profile") or "twidgest_digest")
             update_fields: dict[str, Any] = {
                 "state": "script_edit",
                 "script_json": json.dumps(script, ensure_ascii=False),
