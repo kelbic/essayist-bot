@@ -937,13 +937,15 @@ async def test_vlm_systemd_isolation_flux_costs_and_vlm_repair_flow(tmp_path: Pa
                     },
                 }
             elif step == "vlm-critique":
+                is_recheck = "-vlm2-" in unit
                 res = {
                     "ok": True,
                     "step": "vlm-critique",
-                    "vlm": {
-                        "ok": True, "verdict": "FAIL", "passed_count": 3, "total_checks": 4,
-                        "elapsed_s": 8.4, "issues": ["t=1.20s: counter overlap"],
-                    },
+                    "vlm": (
+                        {"ok": True, "verdict": "PASS", "passed_count": 5, "total_checks": 5, "elapsed_s": 5.1, "issues": []}
+                        if is_recheck
+                        else {"ok": True, "verdict": "FAIL", "passed_count": 3, "total_checks": 4, "elapsed_s": 8.4, "issues": ["t=1.20s: counter overlap"]}
+                    ),
                 }
             elif step == "repair-scene":
                 if payload.get("revert_pre_vlm"):
@@ -1621,7 +1623,7 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
         },
         assets_count=0,
     )
-    assert "(~17с)" in card_warn
+    assert "(~19с)" in card_warn  # 40 слов / 2.15 сл/с = 19с (WP4)
     assert "Риск удержания:" in card_warn
     assert "Бит 2 повторяет хук" in card_warn
 
@@ -1992,3 +1994,157 @@ async def test_pavelmosk_video_tester_access_and_isolation(tmp_path: Path, monke
     await bot_mod.cmd_vrevoke(m_vr, CommandObject(prefix="/", command="vrevoke", args="@pavelmosk"))
     assert "🚫" in m_vr._answers[-1]["text"]
     assert not ctx.is_video_user(SimpleNamespace(id=PAVEL_ID, username="pavelmosk"))
+
+
+@pytest.mark.asyncio
+async def test_wp0_timeouts_wp1_vlm_blocking_gate_all_paths_wp3_osint_and_wp9_vpub(
+    tmp_path: Path, monkeypatch
+):
+    """WP0 (согласованный RuntimeMaxSec), WP1 (VLM FAIL блокирует ВСЕ входы в рендер и dub-en + cartoon VLM),
+    WP3 (строчные бренды в OSINT), WP9 (`video_publications` и `/vpub`)."""
+    # --- WP0: RuntimeMaxSec >= timeout + retry + 120 для preview-gen и rebuild-scene ---
+    monkeypatch.setenv("VIDEO_SCENE_TIMEOUT_S", "300")
+    monkeypatch.setenv("VIDEO_SCENE_RETRY_TIMEOUT_S", "210")
+    rt_pgen = vf._compute_scene_unit_runtime_max("preview-gen", is_story=False)
+    rt_rscene = vf._compute_scene_unit_runtime_max("rebuild-scene", is_story=False)
+    assert rt_pgen >= 300 + 210 + 120
+    assert rt_rscene >= 300 + 210 + 120
+
+    # --- WP3: строчные бренды и латинские модели проходят OSINT-гейт, а мемы/шутки нет ---
+    ok_j47, r_j47 = vf.should_auto_enrich_short_source("Повальное увлечение suzuki jimni sierra жителями японии")
+    assert ok_j47 is True
+    ok_brand, r_brand = vf.should_auto_enrich_short_source("почему в сша все ждут rivian r3")
+    assert ok_brand is True and r_brand == "latin_brand_or_model"
+    ok_meme, _ = vf.should_auto_enrich_short_source("сто лет назад люди боялись электричества а теперь боятся ии")
+    assert ok_meme is False
+    ok_buzz, _ = vf.should_auto_enrich_short_source("разработчики опять спорят про open source и deep learning")
+    assert ok_buzz is False
+
+    # --- WP1: VLM FAIL блокирует ВСЕ входы в рендер (`render`, `render_noveo`, `retry:render`, Veo upgrade из `done`, `dub-en`, recovery card) ---
+    st = store.Store(str(tmp_path / "essayist_wp1.db"), str(tmp_path / "publish.jsonl"))
+    await st.init()
+    bot = FakeBot()
+
+    def _on_launch(kw: dict):
+        step = kw["step"]
+        if step == "render":
+            out_p = Path(kw["request_payload"]["out_mp4"])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(b"\x00\x00\x00\x18ftypmp42FORCE")
+            return {"ok": True, "step": "render", "mp4_path": str(out_p), "render": {"duration_s": 12.0, "size_mb": 1.2, "fps": 30}}
+        return {"ok": True, "step": step}
+
+    runner = FakeRunner(_on_launch)
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=runner,
+        jobs_dir=tmp_path / "jobs",
+        use_opus=True,
+        enable_vlm_qc=True,
+    )
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    async def _drain_bg():
+        for _ in range(40):
+            await asyncio.sleep(0.01)
+            if not vf._BG_TASKS:
+                break
+        if vf._BG_TASKS:
+            await asyncio.gather(*list(vf._BG_TASKS), return_exceptions=True)
+
+    jid = await st.create_video_job(user_id=ADMIN_ID, source_text="Jimny Sierra", state="preview_ready", theme="cartoon")
+    wd = ctx.make_work_dir(jid)
+    (wd / "voice_clean_48k.wav").write_bytes(b"RIFF0000WAVE")
+    (wd / "contact_sheet_12.jpg").write_bytes(b"\xff\xd8\xffSHEET")
+    await st.update_video_job(
+        jid,
+        work_dir=str(wd),
+        sheet_path=str(wd / "contact_sheet_12.jpg"),
+        job_overrides_json=json.dumps({
+            "__vlm_fail": "1",
+            "__vlm_override": "0",
+            "__vlm_issues": json.dumps(["Shot 01: wide cream border"], ensure_ascii=False),
+            "script_profile": "hook_first",
+            "captions_mode": "karaoke",
+        }, ensure_ascii=False),
+    )
+
+    def _cq(data: str):
+        class _M:
+            chat = SimpleNamespace(id=ADMIN_ID, type="private")
+            photo = None
+            audio = None
+            video = None
+            async def edit_text(self, *a, **kw): pass
+            async def edit_reply_markup(self, *a, **kw): pass
+        return SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID, username="admin"),
+            data=data,
+            message=_M(),
+            bot=bot,
+            answer=AsyncMock(),
+        )
+
+    # Все обычные пути в рендер и dub-en ЗАБЛОКИРОВАНЫ без запуска воркера!
+    for cb_data in (f"vid:render:{jid}", f"vid:render_noveo:{jid}", f"vid:retry:{jid}:render", f"vid:duben:{jid}"):
+        await cb_handler(_cq(cb_data))
+        assert runner.launches == [], f"Render/dub should be blocked on VLM FAIL for {cb_data}"
+    assert "VLM FAIL" in bot.sent_messages[-1]["text"]
+
+    # Даже Veo-апгрейд из `done` при vlm_fail=1 без override заблокирован!
+    await st.update_video_job(jid, state="done")
+    assert await ctx.start_render_step(bot, ADMIN_ID, jid, no_veo=False) is False
+    assert runner.launches == []
+
+    # Карточка восстановления после рестарта (`recover_inflight_jobs`) тоже несёт предупреждающую клавиатуру VLM FAIL!
+    await st.update_video_job(jid, state="rendering", unit_name="dead-unit", result_path=str(wd / "missing.json"))
+    await ctx.recover_inflight_jobs(bot)
+    rec_kb = bot.sent_messages[-1]["reply_markup"]
+    rec_cbs = [b.callback_data for row in rec_kb.inline_keyboard for b in row]
+    assert f"vid:force_render_noveo:{jid}" in rec_cbs and f"vid:render_noveo:{jid}" not in rec_cbs
+
+    # Явное подтверждение (`vid:force_render_noveo`) ставит `__vlm_override='1'` и запускает рендер!
+    await cb_handler(_cq(f"vid:force_render_noveo:{jid}"))
+    await _drain_bg()
+    assert len(runner.launches) == 1 and runner.launches[0]["step"] == "render"
+    j_after = await st.get_video_job(jid)
+    assert j_after is not None and j_after.job_overrides().get("__vlm_override") == "1" and j_after.state == "done"
+
+    # Регрессия WP1 (Opus critic): возобновление `stage == "vlm"` после рестарта при verdict=FAIL тоже записывает `__vlm_fail='1'` и блокирует рендер!
+    jid_rec_vlm = await st.create_video_job(user_id=ADMIN_ID, source_text="VLM resume test", state="previewing", theme="paper")
+    wd_rv = ctx.make_work_dir(jid_rec_vlm)
+    (wd_rv / "contact_sheet_12.jpg").write_bytes(b"\xff\xd8\xffSHEET")
+    vlm_res_p = wd_rv / "res_vlm_1.json"
+    vlm_res_p.write_text(json.dumps({"ok": True, "vlm": {"verdict": "FAIL", "issues": ["Shot 02: overlapping label"]}}), encoding="utf-8")
+    await st.update_video_job(jid_rec_vlm, work_dir=str(wd_rv), unit_name=f"essvid-{jid_rec_vlm}-vlm-1", result_path=str(vlm_res_p))
+    await ctx._await_preview_pipeline(bot, ADMIN_ID, jid_rec_vlm, 1, f"essvid-{jid_rec_vlm}-vlm-1", vlm_res_p, stage="vlm")
+    j_rv = await st.get_video_job(jid_rec_vlm)
+    assert j_rv is not None and j_rv.state == "preview_ready"
+    assert j_rv.job_overrides().get("__vlm_fail") == "1"
+    l_before_rv = len(runner.launches)
+    assert await ctx.start_render_step(bot, ADMIN_ID, jid_rec_vlm) is False
+    assert len(runner.launches) == l_before_rv
+
+    # --- WP9: `video_publications` + `/vpub` сводка по `(script_profile, captions_mode)` ---
+    import bot as bot_mod
+    from aiogram.filters import CommandObject
+
+    monkeypatch.setattr(bot_mod, "st", st)
+    monkeypatch.setattr(bot_mod, "ADMIN", ADMIN_ID)
+    m_pub1 = make_message(bot, text=f"/vpub {jid} shorts https://youtube.com/shorts/abc views=1200 hold3s=72.5 avg=88.0 comp=46.0 comments=9", uid=ADMIN_ID, mid=80)
+    await bot_mod.cmd_vpub(m_pub1, CommandObject(prefix="/", command="vpub", args=f"{jid} shorts https://youtube.com/shorts/abc views=1200 hold3s=72.5 avg=88.0 comp=46.0 comments=9"))
+    assert "hook_first/karaoke" in m_pub1._answers[-1]["text"]
+
+    # Защита от OverflowError при views=inf / 1e40
+    m_pub_inf = make_message(bot, text=f"/vpub {jid} reels views=inf comments=1e40", uid=ADMIN_ID, mid=82)
+    await bot_mod.cmd_vpub(m_pub_inf, CommandObject(prefix="/", command="vpub", args=f"{jid} reels views=inf comments=1e40"))
+    assert "✅" in m_pub_inf._answers[-1]["text"]
+
+    m_sum = make_message(bot, text="/vpub", uid=ADMIN_ID, mid=81)
+    await bot_mod.cmd_vpub(m_sum, CommandObject(prefix="/", command="vpub", args=""))
+    sum_txt = m_sum._answers[-1]["text"]
+    assert "hook_first" in sum_txt and "karaoke" in sum_txt and "1200" in sum_txt and "72.5%" in sum_txt

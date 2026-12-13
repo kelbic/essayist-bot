@@ -69,6 +69,47 @@ FALLBACK_TTS_MODEL = "eleven_v4"
 DEFAULT_VIDEO_TESTER_USERNAMES: tuple[str, ...] = ("pavelmosk",)
 
 
+def _active_scene_model(theme: str = "dark") -> str:
+    """Возвращает фактическую модель сборки сцен (`VIDEO_SCENE_LLM_MODEL` для 2.5D, `VIDEO_FREEFORM_LLM_MODEL` для story)."""
+    t = str(theme or "dark").strip().lower()
+    if t == "story":
+        return (os.environ.get("VIDEO_FREEFORM_LLM_MODEL") or "opus").strip() or "opus"
+    return (os.environ.get("VIDEO_SCENE_LLM_MODEL") or "sonnet").strip() or "sonnet"
+
+
+def _active_captions_mode() -> str:
+    m = (os.environ.get("VIDEO_CAPTIONS_MODE", "karaoke") or "karaoke").strip().lower()
+    return m if m in ("karaoke", "beat") else "karaoke"
+
+
+def _active_clean_hud() -> bool:
+    return (os.environ.get("VIDEO_CLEAN_HUD", "1") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _resolve_scene_timeouts(*, is_story: bool = False) -> tuple[int, int]:
+    """Читает согласованные `(timeout_s, retry_timeout_s)` из env `VIDEO_SCENE_TIMEOUT_S` / `VIDEO_SCENE_RETRY_TIMEOUT_S`."""
+    raw_t = os.environ.get("VIDEO_SCENE_TIMEOUT_S", "").strip()
+    raw_r = os.environ.get("VIDEO_SCENE_RETRY_TIMEOUT_S", "").strip()
+    tout = int(raw_t) if raw_t.isdigit() else (300 if is_story else 240)
+    rtout = int(raw_r) if raw_r.isdigit() else (210 if is_story else 180)
+    return max(60, tout), max(60, rtout)
+
+
+def _compute_scene_unit_runtime_max(
+    step: str,
+    *,
+    is_story: bool = False,
+    timeout_s: int | None = None,
+    retry_timeout_s: int | None = None,
+) -> int:
+    """WP0: выводит `RuntimeMaxSec` юнита из бюджета TTS + таймаута + retry + запаса (`>= timeout + retry + 120`)."""
+    def_t, def_r = _resolve_scene_timeouts(is_story=is_story)
+    eff_t = max(60, int(timeout_s if timeout_s is not None else def_t))
+    eff_r = max(60, int(retry_timeout_s if retry_timeout_s is not None else def_r))
+    tts_budget = 90 if step == "preview-gen" else 0
+    return max(500, tts_budget + eff_t + eff_r + 120)
+
+
 def _parse_video_allowed_env(raw: str = "") -> tuple[set[int], set[str]]:
     """Разбирает `VIDEO_ALLOWED_USERS` (через запятую/пробел: `@username` или числовые `user_id`)."""
     ids: set[int] = set()
@@ -129,6 +170,7 @@ _OSINT_ENTITY_RE = re.compile(
     r"binance|coinbase|kraken|bybit|okx|polymarket|kalshi|blackrock|fidelity|tether|circle|"
     r"ripple|solana|ethereum|bitcoin|arbitrum|optimism|uniswap|aave|chainlink|hyperliquid|"
     r"segwit|galaxy\s+research|arkham|nasa|esa|cern|darpa|pentagon|fed|sec|cftc|doj|fbi|"
+    r"suzuki|toyota|honda|nissan|mazda|subaru|porsche|ferrari|bmw|mercedes|volkswagen|byd|xiaomi|huawei|samsung|sony|boeing|airbus|waymo|starlink|"
     r"антропик\w*|оупен\s*эй\s*ай|дипмайнд\w*|гугл\w*|эппл|майкрософт\w*|нвиди[аия]|"
     r"тесл[аеуы]|спейс\s*икс|амазон\w*|бинанс\w*|коинбейс\w*|полимаркет\w*|блэкрок\w*|"
     r"тезер\w*|солан[аеуы]|эфир(?:иум\w*)?|биткоин\w*|биткойн\w*|сегвит\w*|наса|цб\s+рф|"
@@ -136,6 +178,18 @@ _OSINT_ENTITY_RE = re.compile(
     r"маск\w*|альтман\w*|амоде[йи]\w*|дуров\w*|бутерин\w*|трамп\w*|пауэлл\w*|цукерберг\w*|хуанг\w*)\b",
     re.I,
 )
+_OSINT_LATIN_BRAND_PAIR_RE = re.compile(
+    r"(?<![A-Za-z0-9])[a-z]{3,}(?:\s+[a-z0-9-]{2,}){1,2}(?![A-Za-z0-9])",
+    re.I,
+)
+_OSINT_EN_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "just", "very", "more", "some",
+    "what", "when", "why", "how", "about", "into", "over", "after", "only", "also", "like", "make",
+    "good", "best", "lol", "omg", "wtf", "bro", "hey", "hello", "yes", "not", "are", "was", "were",
+    "open", "source", "deep", "learning", "machine", "prompt", "social", "media", "real", "time",
+    "high", "level", "full", "stack", "short", "form", "video", "content", "post", "story", "news",
+    "work", "life", "home", "world", "people", "code", "data", "free", "fast", "new", "old",
+})
 _OSINT_ACRONYM_RE = re.compile(
     r"\b(?:NASA|ESA|CERN|DARPA|MIT|SEC|CFTC|FTC|FDA|FBI|DOJ|IPO|ETF|FOMC|ECB|IMF|WHO|NATO|UN|"
     r"BTC|ETH|SOL|XRP|BNB|DOGE|TON|USDT|USDC|GDP|CPI|PPI|AGI|ASI|GPU|TPU|API|SDK|"
@@ -206,6 +260,12 @@ def should_auto_enrich_short_source(text: str, *, has_url: bool = False) -> tupl
         first_tok = m.group(0).split()[0].lower()
         if first_tok not in _OSINT_COMMON_FIRST_WORDS:
             return True, "proper_name_pair"
+    # WP3b: Бренд/модель латиницей строчными внутри русскоязычного запроса (напр. «suzuki jimni sierra»)
+    if re.search(r"[А-Яа-яЁё]", clean):
+        for m in _OSINT_LATIN_BRAND_PAIR_RE.finditer(clean):
+            toks = [t.lower() for t in m.group(0).split()]
+            if len(toks) >= 2 and all(t not in _OSINT_EN_STOPWORDS for t in toks[:2]):
+                return True, "latin_brand_or_model"
     return False, "no_news_anchor"
 
 # Глобальный семафор поверх атомарной SQLite-блокировки (`BEGIN IMMEDIATE`).
@@ -645,7 +705,8 @@ def _estimate_template_cost_tails(script: dict[str, Any] | None = None) -> dict[
     beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
     n_cartoon = max(3, min(6, len(beats) or 4))
     n_cinema = max(3, min(5, len(beats) or 4))
-    est_dur_s = max(10.0, wc / 2.30) if wc >= 10 else 15.5
+    wps_est = 2.60 if lang_s == "en" else 2.15
+    est_dur_s = max(10.0, wc / wps_est) if wc >= 10 else 16.0
     avg_beat_s = est_dur_s / float(n_cartoon)
     veo_sec_per_shot = 4 if avg_beat_s <= 4.65 else (6 if avg_beat_s <= 6.85 else 8)
     veo_usd = n_cartoon * veo_sec_per_shot * 0.03
@@ -761,9 +822,16 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
             )
         )
     )
+    fg = script.get("fact_grounding") if isinstance(script, dict) and isinstance(script.get("fact_grounding"), dict) else {}
+    needs_osint_btn = bool(fg.get("ungrounded_numbers") or fg.get("short_unanchored_expansion"))
     rows.extend(
         [
             [InlineKeyboardButton(text=prev_btn_txt, callback_data=f"vid:prev:{job_id}")],
+            *(
+                [[InlineKeyboardButton(text="🔎 Добрать OSINT (~$0.003)", callback_data=f"vid:osint:{job_id}")]]
+                if needs_osint_btn
+                else []
+            ),
             [
                 InlineKeyboardButton(text="🔄 Другой угол", callback_data=f"vid:angle:{job_id}"),
                 InlineKeyboardButton(text="📝 Конвертировать в эссе", callback_data=f"vid:essay:{job_id}"),
@@ -774,8 +842,59 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _kb_preview_ready(job_id: int, *, theme: str = "dark", veo_est_cost_usd: float = 0.0) -> InlineKeyboardMarkup:
+def _vlm_gate_state(job: store.VideoJob | None) -> tuple[bool, list[str]]:
+    """WP1: Возвращает `(is_blocked, issues)` по `job_overrides_json` (`vlm_fail == '1'` и нет `vlm_override == '1'`)."""
+    if job is None:
+        return False, []
+    ov = job.job_overrides()
+    is_fail = str(ov.get("__vlm_fail") or ov.get("vlm_fail") or "").strip().lower() in ("1", "true", "yes")
+    is_over = str(ov.get("__vlm_override") or ov.get("vlm_override") or "").strip().lower() in ("1", "true", "yes")
+    raw_iss = str(ov.get("__vlm_issues") or ov.get("vlm_issues") or "").strip()
+    issues: list[str] = []
+    if raw_iss:
+        try:
+            parsed = json.loads(raw_iss)
+            if isinstance(parsed, list):
+                issues = [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception:
+            issues = [raw_iss]
+    return bool(is_fail and not is_over), issues
+
+
+def _kb_preview_ready(
+    job_id: int,
+    *,
+    theme: str = "dark",
+    veo_est_cost_usd: float = 0.0,
+    vlm_fail: bool = False,
+) -> InlineKeyboardMarkup:
     cur_theme = _norm_theme(theme)
+    if vlm_fail:
+        if cur_theme == "cartoon":
+            est_s = f"~${veo_est_cost_usd:.2f}" if veo_est_cost_usd > 0 else "~$0.48"
+            return InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}")],
+                    [InlineKeyboardButton(text="⚠️ Собрать без Veo несмотря на FAIL", callback_data=f"vid:force_render_noveo:{job_id}")],
+                    [InlineKeyboardButton(text=f"⚠️ Оживить Veo ({est_s}) несмотря на FAIL", callback_data=f"vid:force_render:{job_id}")],
+                    [
+                        InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
+                        InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
+                    ],
+                    [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
+                ]
+            )
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 Пересобрать сцену ($0 TTS)", callback_data=f"vid:rscene:{job_id}")],
+                [InlineKeyboardButton(text="⚠️ Собрать несмотря на FAIL", callback_data=f"vid:force_render:{job_id}")],
+                [
+                    InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
+                    InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
+                ],
+                [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
+            ]
+        )
     if cur_theme == "cartoon":
         est_s = f"~${veo_est_cost_usd:.2f}" if veo_est_cost_usd > 0 else "~$0.48"
         return InlineKeyboardMarkup(
@@ -928,7 +1047,8 @@ def _format_script_card(
     vfit = str(script.get("visual_fit") or "medium").strip().lower()
     vfit_note = str(script.get("visual_fit_note") or "").strip()[:120]
     vfit_badge = {"high": " · 🟢 fit:high", "medium": " · 🟡 fit:med", "low": " · 🔴 fit:low"}.get(vfit, "")
-    est_s = max(1, int(round(wc / 2.4))) if wc else 0
+    wps_card = 2.60 if lang_norm == "en" else 2.15
+    est_s = max(1, int(round(wc / wps_card))) if wc else 0
     dur_note = f" (~{est_s}с)" if est_s else ""
     vfit_warn = ""
     if vfit == "low":
@@ -943,10 +1063,23 @@ def _format_script_card(
         + html.escape(" · ".join(ret_warns[:3])[:260])
         if ret_warns else ""
     )
+    fg_doc = script.get("fact_grounding") if isinstance(script.get("fact_grounding"), dict) else {}
+    fg_warns = [str(w).strip() for w in (fg_doc.get("warnings") or []) if str(w).strip()]
+    fg_line = (
+        "\n🔎 <b>Сверка с источником:</b> "
+        + html.escape(" · ".join(fg_warns[:3])[:260])
+        if fg_warns else ""
+    )
+    sync_warns = [str(w).strip() for w in (script.get("scene_sync_warnings") or []) if str(w).strip()]
+    sync_line = (
+        "\n✏️ <b>Авторские сцены:</b> "
+        + html.escape(" · ".join(sync_warns[:2])[:220])
+        if sync_warns else ""
+    )
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
         f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · Шаг 1/3 — Сценарий</b>{active_var_badge}\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{vfit_warn}{ret_line}\n\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{vfit_warn}{fg_line}{sync_line}{ret_line}\n\n"
         f"<b>Озвучка (<code>clone_clean · v2</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
         f"<b>План сцен ({len(beat_lines)}):</b>\n"
@@ -1123,6 +1256,7 @@ class VideoFlowContext:
         wd: Path,
         *,
         allow_new_search: bool,
+        force_osint: bool = False,
     ) -> str:
         """Кэшируемый OSINT-добор фактуры для коротких постов (< 50 слов после распаковки URL)."""
         src = (job.source_text or "").strip()
@@ -1163,6 +1297,8 @@ class VideoFlowContext:
 
         wc = _count_content_words(text_for_check)
         need_osint, gate_reason = should_auto_enrich_short_source(text_for_check, has_url=has_url)
+        if force_osint and wc >= 2:
+            need_osint, gate_reason = True, "manual_osint"
         if not need_osint:
             if 3 <= wc < SHORT_SOURCE_ENRICH_MAX_WORDS:
                 log.info("Видео #%d: авто-OSINT пропущен ($0.00, wc=%d, reason=%s)", job.id, wc, gate_reason)
@@ -1224,6 +1360,7 @@ class VideoFlowContext:
         edit_instruction: str = "",
         literal_text: str = "",
         force_unfurl: bool = False,
+        force_osint: bool = False,
     ) -> bool:
         async def _notify(txt: str) -> None:
             await bot.send_message(chat_id, txt)
@@ -1246,7 +1383,8 @@ class VideoFlowContext:
                 chat_id,
                 job,
                 wd,
-                allow_new_search=(not edit_instruction and not angle_hint),
+                allow_new_search=(force_osint or (not edit_instruction and not angle_hint)),
+                force_osint=force_osint,
             )
             # Защита от cancel-гонки во время веб-поиска
             job_check = await self.st.get_video_job(job_id)
@@ -1364,9 +1502,12 @@ class VideoFlowContext:
             if not merged_media and auto_assets:
                 merged_media = auto_assets[:MAX_ASSETS_PER_JOB]
 
+            ov_sc = job.job_overrides()
+            ov_sc["script_profile"] = str(script.get("script_profile") or "hook_first")
             update_fields: dict[str, Any] = {
                 "state": "script_edit",
                 "script_json": json.dumps(script, ensure_ascii=False),
+                "job_overrides_json": json.dumps(ov_sc, ensure_ascii=False),
                 "unit_name": "",
                 "error_text": "",
             }
@@ -1482,6 +1623,8 @@ class VideoFlowContext:
                 f"{'' if live else ' [MOCK $0]'}{visual_note}, строю живую 2.5D-сцену и контакт-лист 12 кадров…",
                 parse_mode="HTML",
             )
+        scene_t, scene_r = _resolve_scene_timeouts(is_story=is_story)
+        pgen_runtime = _compute_scene_unit_runtime_max("preview-gen", is_story=is_story, timeout_s=scene_t, retry_timeout_s=scene_r)
         payload = {
             "script": script,
             "lang": job_lang,
@@ -1492,6 +1635,11 @@ class VideoFlowContext:
             "pad_rel_db": -18.5,
             "job_overrides": job.job_overrides(),
             "use_opus": self.use_opus,
+            "scene_model": _active_scene_model(job_theme),
+            "captions_mode": _active_captions_mode(),
+            "clean_hud": _active_clean_hud(),
+            "timeout_s": scene_t,
+            "retry_timeout_s": scene_r,
             "enable_flux": self.enable_flux,
             "fetch_real_media": True,
             "max_real_media": 2,
@@ -1508,7 +1656,7 @@ class VideoFlowContext:
                 private_network=False,
                 live_tts=live,
                 memory_max="768M",
-                runtime_max_sec=640 if is_story else 560,
+                runtime_max_sec=pgen_runtime,
             )
             if live_flux:
                 launch_kwargs["live_flux"] = True
@@ -1581,24 +1729,34 @@ class VideoFlowContext:
                 parse_mode="HTML",
             )
         elif job_theme == "story":
+            st_lbl = _active_scene_model("story").capitalize()
             await bot.send_message(
                 chat_id,
-                f"🔄 Видео #{job_id} ({theme_tag}): рисую процедурный 2D-мультфильм через Opus "
+                f"🔄 Видео #{job_id} ({theme_tag}): рисую процедурный 2D-мультфильм через {st_lbl} "
                 f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
                 parse_mode="HTML",
             )
         else:
+            sc_lbl = _active_scene_model(job_theme).capitalize()
             await bot.send_message(
                 chat_id,
-                f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через Opus "
+                f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через {sc_lbl} "
                 f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
                 parse_mode="HTML",
             )
+        is_story_rb = job_theme == "story"
+        rb_t, rb_r = _resolve_scene_timeouts(is_story=is_story_rb)
+        rb_runtime = _compute_scene_unit_runtime_max("rebuild-scene", is_story=is_story_rb, timeout_s=rb_t, retry_timeout_s=rb_r)
         payload = {
             "theme": job_theme,
             "media_paths": job.media_paths(),
             "pad_rel_db": -18.5,
             "use_opus": self.use_opus,
+            "scene_model": _active_scene_model(job_theme),
+            "captions_mode": _active_captions_mode(),
+            "clean_hud": _active_clean_hud(),
+            "timeout_s": rb_t,
+            "retry_timeout_s": rb_r,
         }
         try:
             rb_kwargs: dict[str, Any] = dict(
@@ -1610,7 +1768,7 @@ class VideoFlowContext:
                 private_network=False,
                 live_tts=False,
                 memory_max="768M",
-                runtime_max_sec=500,
+                runtime_max_sec=rb_runtime,
             )
             if (is_cartoon_rb or job_theme == "cinema") and _is_live_cartoon_fal_enabled():
                 rb_kwargs["live_flux"] = True
@@ -1647,9 +1805,12 @@ class VideoFlowContext:
         if extra_fields:
             fields.update({k: v for k, v in extra_fields.items() if v})
         if await self.st.update_video_job_if_state(job_id, ("previewing",), **fields):
+            cur_j = await self.st.get_video_job(job_id)
+            cur_t = _norm_theme(getattr(cur_j, "theme", "dark") if cur_j else "dark")
+            m_lbl = _active_scene_model(cur_t).capitalize()
             sent = await bot.send_message(
                 chat_id,
-                f"⚠️ <b>Видео #{job_id}: Sonnet не смог собрать сцену Canvas</b>\n"
+                f"⚠️ <b>Видео #{job_id}: {html.escape(m_lbl)} не смог собрать сцену Canvas</b>\n"
                 f"<i>{html.escape(err[:280])}</i>\n\n"
                 f"Молчаливый шаблон отключён. Озвучка уже сохранена в кэше — нажми кнопку ниже, "
                 f"чтобы пересобрать только сцену за <b>$0.00 TTS</b>.",
@@ -1678,7 +1839,9 @@ class VideoFlowContext:
             meta = dict(gen_meta or {})
 
             if stage in ("pgen", "rscene"):
-                gen_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=670.0)
+                is_st_w = _norm_theme(getattr(job, "theme", "dark")) == "story"
+                wait_cap = float(_compute_scene_unit_runtime_max("preview-gen" if stage == "pgen" else "rebuild-scene", is_story=is_st_w) + 60)
+                gen_res = await self.runner.wait_result(unit_name, res_path, max_wait_s=wait_cap)
                 tts_cost = float(gen_res.get("cost_usd") or 0.0)
                 tts_chars = int(gen_res.get("tts_chars") or 0)
                 if tts_cost > 0 or tts_chars > 0:
@@ -1778,7 +1941,8 @@ class VideoFlowContext:
                 if not job or job.state != "previewing":
                     return
                 if not rep_res.get("ok") or rep_res.get("status") == "scene_failed":
-                    err = str(rep_res.get("error") or "Self-repair Sonnet не прошёл")[:350]
+                    rep_m_lbl = _active_scene_model(getattr(job, "theme", "dark")).capitalize()
+                    err = str(rep_res.get("error") or f"Self-repair {rep_m_lbl} не прошёл")[:350]
                     await self._fail_to_scene_failed(bot, chat_id, job_id, err)
                     return
                 if rep_res.get("scene_source"):
@@ -1787,10 +1951,11 @@ class VideoFlowContext:
                     meta["warning"] = rep_res["warning"]
                 unit_name = f"essvid-{job_id}-sheetr-{att}"
                 res_path = wd / f"res_sheetr_{att}.json"
+                rep_default_src = f"{_active_scene_model(getattr(job, 'theme', 'dark'))}:repaired"
                 if not await self.st.update_video_job_if_state(
                     job_id,
                     ("previewing",),
-                    scene_source=str(meta.get("scene_source") or job.scene_source or "sonnet_repaired"),
+                    scene_source=str(meta.get("scene_source") or job.scene_source or rep_default_src),
                     unit_name=unit_name,
                     result_path=str(res_path),
                 ):
@@ -1799,7 +1964,7 @@ class VideoFlowContext:
                     unit_name=unit_name,
                     step="preflight-sheet",
                     work_dir=wd,
-                    request_payload={"scene_source": meta.get("scene_source", "sonnet_repaired")},
+                    request_payload={"scene_source": meta.get("scene_source", rep_default_src)},
                     result_path=res_path,
                     private_network=True,
                     memory_max="1024M",
@@ -1817,18 +1982,35 @@ class VideoFlowContext:
                 if prev_sheet_res and isinstance(prev_sheet_res.get("preflight"), dict):
                     pf_obj = prev_sheet_res["preflight"]
                 verdict = str(vlm_obj.get("verdict") or "SKIPPED").upper()
+                vlm_fail_rec = False
+                vlm_iss_rec: list[str] = []
                 if verdict == "PASS":
                     meta["vlm_status"] = (
                         f"PASS ({vlm_obj.get('passed_count', 5)}/{vlm_obj.get('total_checks', 5)}, "
                         f"{float(vlm_obj.get('elapsed_s') or 0):.0f}с)"
                     )
                 elif verdict == "FAIL":
-                    iss = [str(x) for x in (vlm_obj.get("issues") or []) if x]
-                    meta["vlm_status"] = f"WARN ({'; '.join(iss[:2])[:90]})"
+                    vlm_fail_rec = True
+                    vlm_iss_rec = [str(x) for x in (vlm_obj.get("issues") or []) if x][:4] or ["visual quality check failed"]
+                    meta["vlm_status"] = f"FAIL ({'; '.join(vlm_iss_rec[:2])[:90]})"
                 else:
                     meta["vlm_status"] = "SKIPPED"
+                cur_j_rec = await self.st.get_video_job(job_id)
+                ov_rec = cur_j_rec.job_overrides() if cur_j_rec else {}
+                ov_rec["__vlm_fail"] = "1" if vlm_fail_rec else "0"
+                ov_rec["__vlm_override"] = "0"
+                ov_rec["__vlm_issues"] = json.dumps(vlm_iss_rec if vlm_fail_rec else [], ensure_ascii=False)
+                ov_rec["captions_mode"] = _active_captions_mode()
+                meta["vlm_fail"] = bool(vlm_fail_rec)
+                meta["vlm_issues"] = list(vlm_iss_rec)
                 if not await self.st.update_video_job_if_state(
-                    job_id, ("previewing",), state="preview_ready", sheet_path=sheet_path, unit_name="", error_text=""
+                    job_id,
+                    ("previewing",),
+                    state="preview_ready",
+                    sheet_path=sheet_path,
+                    job_overrides_json=json.dumps(ov_rec, ensure_ascii=False),
+                    unit_name="",
+                    error_text="",
                 ):
                     return
                 await self._deliver_preview_bundle(bot, chat_id, job_id, meta=meta, pf=pf_obj)
@@ -1859,12 +2041,17 @@ class VideoFlowContext:
                         job_id, ("previewing",), unit_name=rep_unit, result_path=str(rep_res_p)
                     ):
                         return
+                    rep_scene_m = _active_scene_model(getattr(job, "theme", "dark"))
                     try:
                         await self.runner.launch(
                             unit_name=rep_unit,
                             step="repair-scene",
                             work_dir=wd,
-                            request_payload={"error_report": err_txt, "use_opus": self.use_opus},
+                            request_payload={
+                                "error_report": err_txt,
+                                "use_opus": self.use_opus,
+                                "scene_model": rep_scene_m,
+                            },
                             result_path=rep_res_p,
                             private_network=False,
                             memory_max="768M",
@@ -1879,7 +2066,7 @@ class VideoFlowContext:
                     if not job or job.state != "previewing":
                         return
                     if not rep_res.get("ok") or rep_res.get("status") == "scene_failed":
-                        err_rep = str(rep_res.get("error") or f"Self-repair Sonnet не прошёл ({err_txt[:140]})")[:350]
+                        err_rep = str(rep_res.get("error") or f"Self-repair {rep_scene_m.capitalize()} не прошёл ({err_txt[:140]})")[:350]
                         await self._fail_to_scene_failed(bot, chat_id, job_id, err_rep)
                         return
                     if rep_res.get("scene_source"):
@@ -1889,10 +2076,11 @@ class VideoFlowContext:
 
                     sh2_unit = f"essvid-{job_id}-sheetr-{att}"
                     sh2_res_p = wd / f"res_sheetr_{att}.json"
+                    sh2_def_src = f"{rep_scene_m}:repaired"
                     if not await self.st.update_video_job_if_state(
                         job_id,
                         ("previewing",),
-                        scene_source=str(meta.get("scene_source") or job.scene_source or "sonnet_repaired"),
+                        scene_source=str(meta.get("scene_source") or job.scene_source or sh2_def_src),
                         unit_name=sh2_unit,
                         result_path=str(sh2_res_p),
                     ):
@@ -1902,7 +2090,7 @@ class VideoFlowContext:
                             unit_name=sh2_unit,
                             step="preflight-sheet",
                             work_dir=wd,
-                            request_payload={"scene_source": meta.get("scene_source", "sonnet_repaired")},
+                            request_payload={"scene_source": meta.get("scene_source", sh2_def_src)},
                             result_path=sh2_res_p,
                             private_network=True,
                             memory_max="1024M",
@@ -1933,9 +2121,11 @@ class VideoFlowContext:
                         )
                     return
 
-                # Однопроходный изолированный VLM-критик контакт-листа (пропускаем для `cartoon`: пользователь одобряет 4 стоп-кадра Flux сам!)
+                # WP1: Изолированный VLM-критик контакт-листа для ВСЕХ шаблонов (включая `cartoon`!), с повторной проверкой после repair и блокирующим гейтом `vlm_fail`!
                 is_cartoon_prev = _norm_theme(getattr(job, "theme", "dark")) == "cartoon" or str(meta.get("scene_source") or "") == "cartoon_flux"
-                if (not is_cartoon_prev) and self.use_opus and self.enable_vlm_qc and Path(sheet_path).is_file():
+                vlm_final_fail = False
+                vlm_final_issues: list[str] = []
+                if self.use_opus and self.enable_vlm_qc and Path(sheet_path).is_file():
                     vlm_unit = f"essvid-{job_id}-vlm-{att}"
                     vlm_res_p = wd / f"res_vlm_{att}.json"
                     if await self.st.update_video_job_if_state(
@@ -1971,10 +2161,12 @@ class VideoFlowContext:
                         elif verdict == "FAIL":
                             issues = [str(x) for x in (vlm_obj.get("issues") or []) if x]
                             iss_txt = "; ".join(issues[:4]) or "visual quality check failed"
-                            if repaired_once:
-                                meta["vlm_status"] = f"WARN ({iss_txt[:90]})"
+                            if repaired_once or is_cartoon_prev:
+                                vlm_final_fail = True
+                                vlm_final_issues = issues[:4] or [iss_txt]
+                                meta["vlm_status"] = f"FAIL ({iss_txt[:90]})"
                             else:
-                                # Максимум 1 целевой repair по замечаниям VLM (с бэкапом и откатом при сбое!)
+                                # Максимум 1 целевой repair по замечаниям VLM (с бэкапом, откатом при сбое И повторным VLM-чеком!)
                                 await bot.send_message(
                                     chat_id,
                                     f"👁 Видео #{job_id}: VLM-критик нашёл дефекты "
@@ -1996,6 +2188,7 @@ class VideoFlowContext:
                                         request_payload={
                                             "error_report": f"VLM contact sheet QC failed:\n{iss_txt}",
                                             "use_opus": self.use_opus,
+                                            "scene_model": _active_scene_model(getattr(job, "theme", "dark")),
                                             "backup_pre_vlm": True,
                                         },
                                         result_path=vrep_res_p,
@@ -2015,7 +2208,7 @@ class VideoFlowContext:
                                     return
                                 new_pf_ok = False
                                 vlm_sheet_tmp = wd / f"contact_sheet_vlm_try_{att}.jpg"
-                                vrep_src = str(vrep_res.get("scene_source") or "sonnet_vlm_repaired")
+                                vrep_src = str(vrep_res.get("scene_source") or f"{_active_scene_model(getattr(job, 'theme', 'dark'))}:vlm_repaired")
                                 if rep_ok:
                                     vsh_unit = f"essvid-{job_id}-sheetr-{att}v"
                                     vsh_res_p = wd / f"res_sheet_vlm_{att}.json"
@@ -2050,7 +2243,36 @@ class VideoFlowContext:
                                                 await self.st.update_video_job_if_state(
                                                     job_id, ("previewing",), scene_source=vrep_src
                                                 )
-                                                meta["vlm_status"] = f"REPAIRED (исправлено: {iss_txt[:75]})"
+                                                # WP1: Повторная проверка критика после починки!
+                                                vlm2_unit = f"essvid-{job_id}-vlm2-{att}"
+                                                vlm2_res_p = wd / f"res_vlm2_{att}.json"
+                                                try:
+                                                    await self.runner.launch(
+                                                        unit_name=vlm2_unit,
+                                                        step="vlm-critique",
+                                                        work_dir=wd,
+                                                        request_payload={"sheet_path": sheet_path},
+                                                        result_path=vlm2_res_p,
+                                                        private_network=False,
+                                                        memory_max="512M",
+                                                        runtime_max_sec=110,
+                                                    )
+                                                    vlm2_res = await self.runner.wait_result(vlm2_unit, vlm2_res_p, max_wait_s=130.0)
+                                                    v2_obj = vlm2_res.get("vlm") if isinstance(vlm2_res.get("vlm"), dict) else {}
+                                                    v2_ver = str(v2_obj.get("verdict") or "").upper()
+                                                    if v2_ver == "FAIL":
+                                                        v2_iss = [str(x) for x in (v2_obj.get("issues") or []) if x] or issues
+                                                        vlm_final_fail = True
+                                                        vlm_final_issues = v2_iss[:4]
+                                                        meta["vlm_status"] = f"FAIL (после починки: {'; '.join(v2_iss[:3])[:75]})"
+                                                    elif v2_ver == "PASS":
+                                                        vlm_final_fail = False
+                                                        meta["vlm_status"] = f"REPAIRED -> PASS ({v2_obj.get('passed_count', 5)}/{v2_obj.get('total_checks', 5)})"
+                                                    else:
+                                                        meta["vlm_status"] = f"REPAIRED (исправлено: {iss_txt[:75]})"
+                                                except Exception as exc2:
+                                                    log.warning("Видео #%d: post-repair VLM check skipped (%s)", job_id, exc2)
+                                                    meta["vlm_status"] = f"REPAIRED (исправлено: {iss_txt[:75]})"
                                         except Exception as exc:
                                             log.warning("Видео #%d: VLM re-sheet failed (%s)", job_id, exc)
                                 if not new_pf_ok:
@@ -2078,13 +2300,26 @@ class VideoFlowContext:
                                             await self.runner.wait_result(rev_unit, rev_res_p, max_wait_s=60.0)
                                         except Exception as exc:
                                             log.warning("Видео #%d: revert pre-VLM failed (%s)", job_id, exc)
-                                    meta["vlm_status"] = f"WARN (откат, {iss_txt[:70]})"
+                                    vlm_final_fail = True
+                                    vlm_final_issues = issues[:4] or [iss_txt]
+                                    meta["vlm_status"] = f"FAIL (откат, {iss_txt[:70]})"
+
+                # Сохраняем флаг `vlm_fail` / `vlm_override` и параметры рендера в `job_overrides_json`
+                cur_j_ov = await self.st.get_video_job(job_id)
+                ov_map = cur_j_ov.job_overrides() if cur_j_ov else {}
+                ov_map["__vlm_fail"] = "1" if vlm_final_fail else "0"
+                ov_map["__vlm_override"] = "0"
+                ov_map["__vlm_issues"] = json.dumps(vlm_final_issues, ensure_ascii=False)
+                ov_map["captions_mode"] = _active_captions_mode()
+                meta["vlm_fail"] = bool(vlm_final_fail)
+                meta["vlm_issues"] = list(vlm_final_issues)
 
                 if not await self.st.update_video_job_if_state(
                     job_id,
                     ("previewing",),
                     state="preview_ready",
                     sheet_path=sheet_path,
+                    job_overrides_json=json.dumps(ov_map, ensure_ascii=False),
                     unit_name="",
                     error_text="",
                 ):
@@ -2130,7 +2365,7 @@ class VideoFlowContext:
         dur_s = float(meta.get("duration_s") or 0.0)
         acutes = int(meta.get("acutes_count") or 0)
         trim_s = float(meta.get("trim_start_s") or 0.0)
-        src_lbl = str(meta.get("scene_source") or job.scene_source or "sonnet")
+        src_lbl = str(meta.get("scene_source") or job.scene_source or _active_scene_model(getattr(job, "theme", "dark")))
         cost_s = f"${job.cost_usd:.4f}"
         loud = meta.get("loudness") or {}
         lufs_s = (
@@ -2170,9 +2405,19 @@ class VideoFlowContext:
             )
 
         notes: list[str] = []
-        if meta.get("warning"):
+        sc_meta = meta.get("scene_meta") if isinstance(meta.get("scene_meta"), dict) else {}
+        if bool(meta.get("used_compact_fallback")) or ":compact" in src_lbl:
+            pt = int(sc_meta.get("primary_timeout_s") or 240)
+            pm = str(sc_meta.get("model") or src_lbl.split(":")[0] or "модель")
+            notes.append(f"⚠️ Упрощённая сцена (<code>compact</code>): основная модель <code>{html.escape(pm)}</code> не уложилась в {pt}с")
+        if meta.get("warning") and not (bool(meta.get("used_compact_fallback")) and "Упрощённая сцена" in str(meta.get("warning"))):
             notes.append(f"⚠️ {html.escape(str(meta['warning'])[:180])}")
-        if str(meta.get("vlm_status") or "").startswith("WARN"):
+        vlm_blocked_now, vlm_issues_now = _vlm_gate_state(job)
+        if vlm_blocked_now or bool(meta.get("vlm_fail")):
+            vlm_blocked_now = True
+            iss_preview = "; ".join(vlm_issues_now[:3]) if vlm_issues_now else str(meta.get("vlm_status") or "FAIL")
+            notes.append(f"🔴 <b>VLM FAIL</b> (рендер заблокирован до пересборки или явного подтверждения): {html.escape(iss_preview[:150])}")
+        elif str(meta.get("vlm_status") or "").startswith("WARN"):
             notes.append("⚠️ VLM заметил расхождение кадра с текстом — проверь лист или поправь сцену («Сцена N: …»)")
         if pf.get("warnings"):
             notes.append("ℹ️ " + html.escape(", ".join(str(w) for w in pf["warnings"][:3])))
@@ -2213,14 +2458,14 @@ class VideoFlowContext:
                 photo=FSInputFile(str(sheet_p)),
                 caption=caption,
                 parse_mode="HTML",
-                reply_markup=_kb_preview_ready(job_id, theme=job_theme_cur, veo_est_cost_usd=veo_est),
+                reply_markup=_kb_preview_ready(job_id, theme=job_theme_cur, veo_est_cost_usd=veo_est, vlm_fail=vlm_blocked_now),
             )
         else:
             sent = await bot.send_message(
                 chat_id,
                 caption,
                 parse_mode="HTML",
-                reply_markup=_kb_preview_ready(job_id, theme=job_theme_cur, veo_est_cost_usd=veo_est),
+                reply_markup=_kb_preview_ready(job_id, theme=job_theme_cur, veo_est_cost_usd=veo_est, vlm_fail=vlm_blocked_now),
             )
         await self.st.update_video_job(job_id, card_msg_id=sent.message_id)
 
@@ -2423,10 +2668,23 @@ class VideoFlowContext:
                     performer=f"clone_clean · {job.tts_model}",
                     caption=cap,
                     parse_mode="HTML",
-                    reply_markup=_kb_preview_ready(job_id, theme=getattr(job_fresh or job, "theme", "dark")),
+                    reply_markup=_kb_preview_ready(
+                        job_id,
+                        theme=getattr(job_fresh or job, "theme", "dark"),
+                        vlm_fail=_vlm_gate_state(job_fresh or job)[0],
+                    ),
                 )
             else:
-                sent = await bot.send_message(chat_id, cap, parse_mode="HTML", reply_markup=_kb_preview_ready(job_id, theme=getattr(job_fresh or job, "theme", "dark")))
+                sent = await bot.send_message(
+                    chat_id,
+                    cap,
+                    parse_mode="HTML",
+                    reply_markup=_kb_preview_ready(
+                        job_id,
+                        theme=getattr(job_fresh or job, "theme", "dark"),
+                        vlm_fail=_vlm_gate_state(job_fresh or job)[0],
+                    ),
+                )
             await self.st.update_video_job_if_state(job_id, ("preview_ready",), card_msg_id=sent.message_id)
         except Exception as exc:
             log.exception("_await_revoice failed for job #%d", job_id)
@@ -2438,9 +2696,39 @@ class VideoFlowContext:
             except Exception:
                 pass
 
-    async def start_render_step(self, bot: Bot, chat_id: int, job_id: int, *, no_veo: bool = False) -> bool:
+    async def start_render_step(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job_id: int,
+        *,
+        no_veo: bool = False,
+        force_vlm_override: bool = False,
+    ) -> bool:
         async def _notify(txt: str) -> None:
             await bot.send_message(chat_id, txt)
+
+        vlm_blocked = False
+        pre_j = await self.st.get_video_job(job_id)
+        if pre_j is not None:
+            vlm_blocked, vlm_issues = _vlm_gate_state(pre_j)
+            if vlm_blocked and not force_vlm_override:
+                iss_s = "; ".join(vlm_issues[:3]) or "VLM QC failed"
+                pre_theme = _norm_theme(getattr(pre_j, "theme", "dark"))
+                veo_est_b = 0.0
+                if pre_theme == "cartoon" and pre_j.work_dir:
+                    sd_v = _try_read_json(Path(pre_j.work_dir) / "story_data.json") or {}
+                    cp_v = sd_v.get("cartoon_plan") if isinstance(sd_v.get("cartoon_plan"), dict) else {}
+                    veo_est_b = float(cp_v.get("veo_est_cost_usd") or 0.48)
+                await bot.send_message(
+                    chat_id,
+                    f"🔴 <b>Видео #{job_id}: рендер заблокирован (VLM FAIL)</b>\n"
+                    f"<i>{html.escape(iss_s[:240])}</i>\n\n"
+                    f"Пересобери сцену/кадры или нажми явное подтверждение ниже.",
+                    parse_mode="HTML",
+                    reply_markup=_kb_preview_ready(job_id, theme=pre_theme, veo_est_cost_usd=veo_est_b, vlm_fail=True),
+                )
+                return False
 
         ok, att, unit_name, res_path = await self._claim_or_notify(
             job_id, ("preview_ready", "done"), "rendering", "render", _notify
@@ -2450,6 +2738,12 @@ class VideoFlowContext:
 
         job = await self.st.get_video_job(job_id)
         assert job is not None
+        if force_vlm_override and vlm_blocked:
+            ov_m = job.job_overrides()
+            ov_m["__vlm_override"] = "1"
+            await self.st.update_video_job_if_state(
+                job_id, ("rendering",), job_overrides_json=json.dumps(ov_m, ensure_ascii=False)
+            )
         wd = Path(job.work_dir)
         ren_theme = _norm_theme(getattr(job, "theme", "dark"))
         is_cartoon_r = ren_theme == "cartoon"
@@ -2466,7 +2760,13 @@ class VideoFlowContext:
                 unit_name=unit_name,
                 step="render",
                 work_dir=wd,
-                request_payload={"out_mp4": str(out_mp4), "no_veo": True, "live_veo": False},
+                request_payload={
+                    "out_mp4": str(out_mp4),
+                    "no_veo": True,
+                    "live_veo": False,
+                    "captions_mode": _active_captions_mode(),
+                    "clean_hud": _active_clean_hud(),
+                },
                 result_path=res_path,
                 private_network=True,
                 memory_max="1536M",
@@ -2490,7 +2790,13 @@ class VideoFlowContext:
                 unit_name=unit_name,
                 step="render",
                 work_dir=wd,
-                request_payload={"out_mp4": str(out_mp4), "no_veo": False, "live_veo": live_veo_flag},
+                request_payload={
+                    "out_mp4": str(out_mp4),
+                    "no_veo": False,
+                    "live_veo": live_veo_flag,
+                    "captions_mode": _active_captions_mode(),
+                    "clean_hud": _active_clean_hud(),
+                },
                 result_path=res_path,
                 private_network=False,
                 memory_max="1536M",
@@ -2545,7 +2851,11 @@ class VideoFlowContext:
                     await bot.send_message(
                         chat_id,
                         f"⚠️ Видео #{job_id}: сбой рендера — {err}\nМожно повторить нажатием кнопки ниже.",
-                        reply_markup=_kb_preview_ready(job_id, theme=getattr(job, "theme", "dark")),
+                        reply_markup=_kb_preview_ready(
+                            job_id,
+                            theme=getattr(job, "theme", "dark"),
+                            vlm_fail=_vlm_gate_state(job)[0],
+                        ),
                     )
                 return
 
@@ -2650,12 +2960,25 @@ class VideoFlowContext:
         job_id: int,
         *,
         caller_uid: int | None = None,
+        force_vlm_override: bool = False,
     ) -> bool:
         """Запускает EN-дубль готового RU-видео (`done -> dubbing_en -> done`, `$0.00` Flux / `$0.00` scene)."""
         job0 = await self.st.get_video_job(job_id)
         eff_uid = int(caller_uid if caller_uid is not None else chat_id)
         if not job0 or (job0.user_id != eff_uid and not (self.admin_id > 0 and eff_uid == self.admin_id)):
             await bot.send_message(chat_id, f"⚠️ Задача #{job_id} не найдена.")
+            return False
+        vlm_blocked_en, vlm_issues_en = _vlm_gate_state(job0)
+        if vlm_blocked_en and not force_vlm_override:
+            iss_en = "; ".join(vlm_issues_en[:3]) or "VLM QC failed"
+            await bot.send_message(
+                chat_id,
+                f"🔴 <b>Видео #{job_id}: EN-дубль заблокирован (VLM FAIL на исходной сцене)</b>\n"
+                f"<i>{html.escape(iss_en[:240])}</i>\n"
+                f"Сначала пересобери сцену или явно подтверди сборку.",
+                parse_mode="HTML",
+                reply_markup=_kb_preview_ready(job_id, theme=getattr(job0, "theme", "dark"), vlm_fail=True),
+            )
             return False
         wd0 = Path(job0.work_dir) if job0.work_dir else None
         cached_en_mp4 = (wd0 / "final_en.mp4") if wd0 else None
@@ -3270,7 +3593,11 @@ class VideoFlowContext:
             report.append({"job_id": job.id, "prev_state": job.state, "action": f"rolled_back:{new_state}", "unit": unit})
             try:
                 if new_state == "preview_ready":
-                    kb = _kb_preview_ready(job.id, theme=getattr(job, "theme", "dark"))
+                    kb = _kb_preview_ready(
+                        job.id,
+                        theme=getattr(job, "theme", "dark"),
+                        vlm_fail=_vlm_gate_state(job)[0],
+                    )
                 elif new_state == "scene_failed":
                     kb = _kb_scene_failed(job.id)
                 elif new_state == "script_edit":
@@ -3453,7 +3780,12 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     sd_b = _try_read_json(Path(job.work_dir) / "story_data.json") or {}
                     cp_b = sd_b.get("cartoon_plan") if isinstance(sd_b.get("cartoon_plan"), dict) else {}
                     veo_est_b = float(cp_b.get("veo_est_cost_usd") or 0.48)
-                kb_back = _kb_preview_ready(job_id, theme=cur_theme, veo_est_cost_usd=veo_est_b)
+                kb_back = _kb_preview_ready(
+                    job_id,
+                    theme=cur_theme,
+                    veo_est_cost_usd=veo_est_b,
+                    vlm_fail=_vlm_gate_state(job)[0],
+                )
             await cq.answer("Назад")
             await _safe_edit_markup(cq.message, kb=kb_back)
             return
@@ -3621,6 +3953,18 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             )
             return
 
+        if action == "osint":
+            await cq.answer("Добираю проверенную фактуру (OSINT)…")
+            if await ctx.start_script_step(
+                cq.bot,
+                chat_id,
+                job_id,
+                allowed_from=("script_edit", "preview_ready", "failed"),
+                force_osint=True,
+            ):
+                await _safe_edit_markup(cq.message, kb=None)
+            return
+
         if action == "angle":
             await cq.answer("Меняю угол…")
             if await ctx.start_script_step(
@@ -3678,6 +4022,18 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     f"Ответь новым текстом (<code>Текст: ...</code>) для задачи #{job_id}.",
                     parse_mode="HTML",
                 )
+            return
+
+        if action == "force_render_noveo":
+            await cq.answer("Подтверждено — собираю MP4 без Veo…")
+            if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True, force_vlm_override=True):
+                await _safe_edit_markup(cq.message, kb=None)
+            return
+
+        if action == "force_render":
+            await cq.answer("Подтверждено — запускаю финальный рендер MP4…")
+            if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=False, force_vlm_override=True):
+                await _safe_edit_markup(cq.message, kb=None)
             return
 
         if action == "render_noveo":

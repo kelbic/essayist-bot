@@ -276,6 +276,24 @@ CREATE TABLE IF NOT EXISTS video_testers (
     note       TEXT,
     granted_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS video_publications (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id         INTEGER NOT NULL,
+    platform       TEXT NOT NULL,
+    url            TEXT NOT NULL DEFAULT '',
+    published_at   TEXT NOT NULL,
+    views          INTEGER NOT NULL DEFAULT 0,
+    avg_view_pct   REAL,
+    completion_pct REAL,
+    hold_3s_pct    REAL,
+    comments       INTEGER NOT NULL DEFAULT 0,
+    script_profile TEXT NOT NULL DEFAULT 'hook_first',
+    captions_mode  TEXT NOT NULL DEFAULT 'karaoke',
+    theme          TEXT NOT NULL DEFAULT '',
+    updated_at     TEXT NOT NULL,
+    UNIQUE(job_id, platform)
+);
+CREATE INDEX IF NOT EXISTS idx_video_pubs_profile ON video_publications(script_profile, captions_mode, platform);
 """
 
 
@@ -1124,5 +1142,86 @@ class Store:
             db.row_factory = aiosqlite.Row
             rows = await (await db.execute(
                 "SELECT key, username, user_id, enabled, note, granted_at FROM video_testers ORDER BY granted_at ASC"
+            )).fetchall()
+        return [dict(r) for r in rows]
+
+    # ------------------------------------------------ WP9: Ручной трекер публикаций и метрик удержания
+    async def upsert_video_publication(
+        self,
+        job_id: int,
+        platform: str,
+        *,
+        url: str = "",
+        views: int | None = None,
+        avg_view_pct: float | None = None,
+        completion_pct: float | None = None,
+        hold_3s_pct: float | None = None,
+        comments: int | None = None,
+        script_profile: str | None = None,
+        captions_mode: str | None = None,
+        theme: str | None = None,
+    ) -> dict:
+        plat = str(platform or "").strip().lower()
+        if not plat:
+            raise ValueError("platform is required")
+        now = _now()
+        job = await self.get_video_job(job_id)
+        ov = job.job_overrides() if job else {}
+        eff_profile = str(script_profile or ov.get("script_profile") or ov.get("__script_profile") or "hook_first").strip()
+        eff_caps = str(captions_mode or ov.get("captions_mode") or ov.get("__captions_mode") or "karaoke").strip()
+        eff_theme = str(theme or (job.theme if job else "") or "").strip()
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute(
+                "INSERT INTO video_publications("
+                "job_id, platform, url, published_at, views, avg_view_pct, completion_pct, hold_3s_pct, comments, "
+                "script_profile, captions_mode, theme, updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(job_id, platform) DO UPDATE SET "
+                "url=CASE WHEN excluded.url != '' THEN excluded.url ELSE video_publications.url END, "
+                "views=COALESCE(?, video_publications.views), "
+                "avg_view_pct=COALESCE(?, video_publications.avg_view_pct), "
+                "completion_pct=COALESCE(?, video_publications.completion_pct), "
+                "hold_3s_pct=COALESCE(?, video_publications.hold_3s_pct), "
+                "comments=COALESCE(?, video_publications.comments), "
+                "script_profile=excluded.script_profile, "
+                "captions_mode=excluded.captions_mode, "
+                "theme=CASE WHEN excluded.theme != '' THEN excluded.theme ELSE video_publications.theme END, "
+                "updated_at=excluded.updated_at",
+                (
+                    int(job_id), plat, str(url or "").strip(), now,
+                    int(views or 0), avg_view_pct, completion_pct, hold_3s_pct, int(comments or 0),
+                    eff_profile, eff_caps, eff_theme, now,
+                    views, avg_view_pct, completion_pct, hold_3s_pct, comments,
+                ),
+            )
+            await db.commit()
+            db.row_factory = aiosqlite.Row
+            row = await (await db.execute(
+                "SELECT * FROM video_publications WHERE job_id=? AND platform=?", (int(job_id), plat)
+            )).fetchone()
+        return dict(row) if row else {}
+
+    async def list_video_publications(self, limit: int = 30) -> list[dict]:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                "SELECT * FROM video_publications ORDER BY updated_at DESC LIMIT ?", (int(limit),)
+            )).fetchall()
+        return [dict(r) for r in rows]
+
+    async def summarize_video_publications_by_profile(self) -> list[dict]:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                "SELECT script_profile, captions_mode, COUNT(*) AS n, "
+                "SUM(views) AS total_views, AVG(views) AS avg_views, "
+                "AVG(hold_3s_pct) AS avg_hold_3s, AVG(avg_view_pct) AS avg_view_pct, "
+                "AVG(completion_pct) AS avg_completion "
+                "FROM video_publications "
+                "GROUP BY script_profile, captions_mode "
+                "ORDER BY n DESC, script_profile ASC"
             )).fetchall()
         return [dict(r) for r in rows]

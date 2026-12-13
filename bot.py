@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import math
 import os
 import re
 import time
@@ -891,6 +892,82 @@ async def cmd_vusers(message: Message, command: CommandObject) -> None:
     await message.answer("🎬 Допуски к генерации видео:\n" + "\n".join(lines))
 
 
+@dp.message(Command("vpub"))
+async def cmd_vpub(message: Message, command: CommandObject) -> None:
+    """WP9: Ручной трекер публикаций и сводка метрик удержания по профилям (`hook_first` / `karaoke`)."""
+    if not _is_admin(message.from_user.id):
+        return
+    raw_args = (command.args or "").strip()
+    if not raw_args:
+        summary = await st.summarize_video_publications_by_profile()
+        recent = await st.list_video_publications(limit=10)
+        if not summary:
+            await message.answer(
+                "📊 Публикаций пока нет.\n"
+                "Записать метрики:\n"
+                "<code>/vpub &lt;job_id&gt; &lt;shorts|reels|x&gt; &lt;url&gt; views=500 hold3s=68 avg=84 comp=42 comments=5</code>",
+                parse_mode="HTML",
+            )
+            return
+        lines = ["📊 <b>Сводка публикаций по профилям:</b>"]
+        for s in summary:
+            h3 = f"{s['avg_hold_3s']:.1f}%" if s.get("avg_hold_3s") is not None else "—"
+            av = f"{s['avg_view_pct']:.1f}%" if s.get("avg_view_pct") is not None else "—"
+            cp = f"{s['avg_completion']:.1f}%" if s.get("avg_completion") is not None else "—"
+            lines.append(
+                f"• <code>{html.escape(str(s['script_profile']))}</code> / <code>{html.escape(str(s['captions_mode']))}</code>: "
+                f"n={s['n']} · views={int(s['total_views'] or 0)} · 3s={h3} · avg={av} · comp={cp}"
+            )
+        lines.append("\n<b>Последние:</b>")
+        for r in recent[:6]:
+            lines.append(
+                f"• #{r['job_id']} [{html.escape(str(r['platform']))}] views={r['views']} "
+                f"3s={r['hold_3s_pct'] if r['hold_3s_pct'] is not None else '—'}% "
+                f"avg={r['avg_view_pct'] if r['avg_view_pct'] is not None else '—'}%"
+            )
+        await message.answer("\n".join(lines), parse_mode="HTML")
+        return
+
+    toks = raw_args.split()
+    if len(toks) < 2 or not toks[0].isdigit():
+        await message.answer(
+            "Формат: <code>/vpub &lt;job_id&gt; &lt;shorts|reels|x&gt; [url] [views=N] [hold3s=P] [avg=P] [comp=P] [comments=N]</code>",
+            parse_mode="HTML",
+        )
+        return
+    jid = int(toks[0])
+    plat = toks[1].strip().lower()
+    url = ""
+    kv: dict[str, float] = {}
+    for tok in toks[2:]:
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            try:
+                fval = float(v.strip().rstrip("%"))
+                if math.isfinite(fval) and -1e9 <= fval <= 1e12:
+                    kv[k.strip().lower()] = fval
+            except ValueError:
+                pass
+        elif tok.startswith("http"):
+            url = tok
+    rec = await st.upsert_video_publication(
+        jid,
+        plat,
+        url=url,
+        views=int(kv["views"]) if "views" in kv else None,
+        hold_3s_pct=kv.get("hold3s") if "hold3s" in kv else kv.get("hold_3s"),
+        avg_view_pct=kv.get("avg") if "avg" in kv else kv.get("avg_view"),
+        completion_pct=kv.get("comp") if "comp" in kv else kv.get("completion"),
+        comments=int(kv["comments"]) if "comments" in kv else None,
+    )
+    await message.answer(
+        f"✅ Записаны метрики публикации #{rec['job_id']} ({html.escape(str(rec['platform']))}): "
+        f"views={rec['views']}, 3s={rec.get('hold_3s_pct')}, avg={rec.get('avg_view_pct')}, "
+        f"comp={rec.get('completion_pct')} (<code>{html.escape(str(rec['script_profile']))}/{html.escape(str(rec['captions_mode']))}</code>).",
+        parse_mode="HTML",
+    )
+
+
 @dp.message(Command("help"))
 async def cmd_help(message: Message, command: CommandObject) -> None:
     uid = message.from_user.id
@@ -915,6 +992,7 @@ async def cmd_help(message: Message, command: CommandObject) -> None:
             "• /vgrant <@username|user_id> [заметка] — открыть доступ к генерации видео\n"
             "• /vrevoke <@username|user_id> — отозвать доступ к видео\n"
             "• /vusers — список тестировщиков видео\n"
+            "• /vpub [job_id platform url views=N hold3s=P avg=P] — трекер метрик публикаций\n"
             "• /costs [дни] — расходы (эссе + видео TTS)\n"
             "• /v <текст> — сразу в ветку 🎬 Видеоролик (Canvas v2)\n"
             "• /e <текст> — сразу в ветку 📝 Разбор-эссе\n"
