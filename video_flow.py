@@ -705,8 +705,9 @@ def _estimate_template_cost_tails(script: dict[str, Any] | None = None) -> dict[
     beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
     n_cartoon = max(3, min(6, len(beats) or 4))
     n_cinema = max(3, min(5, len(beats) or 4))
-    wps_est = 2.60 if lang_s == "en" else 2.50
-    est_dur_s = max(10.0, wc / wps_est) if wc >= 10 else 16.0
+    wps_est = 2.60 if lang_s == "en" else 2.20
+    tail_hold_est = 0.90
+    est_dur_s = max(10.0, wc / wps_est + tail_hold_est) if wc >= 10 else 16.0
     avg_beat_s = est_dur_s / float(n_cartoon)
     veo_sec_per_shot = 4 if avg_beat_s <= 4.65 else (6 if avg_beat_s <= 6.85 else 8)
     veo_usd = n_cartoon * veo_sec_per_shot * 0.03
@@ -1046,8 +1047,8 @@ def _format_script_card(
     vfit = str(script.get("visual_fit") or "medium").strip().lower()
     vfit_note = str(script.get("visual_fit_note") or "").strip()[:120]
     vfit_badge = {"high": " · 🟢 fit:high", "medium": " · 🟡 fit:med", "low": " · 🔴 fit:low"}.get(vfit, "")
-    wps_card = 2.60 if lang_norm == "en" else 2.50
-    est_s = max(1, int(round(wc / wps_card))) if wc else 0
+    wps_card = 2.60 if lang_norm == "en" else 2.20
+    est_s = max(1, int(round(wc / wps_card + 0.90))) if wc else 0
     dur_note = f" (~{est_s}с)" if est_s else ""
     vfit_warn = ""
     if vfit == "low":

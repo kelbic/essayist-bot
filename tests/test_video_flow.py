@@ -1624,7 +1624,7 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
         },
         assets_count=0,
     )
-    assert "(~16с)" in card_warn  # 40 слов / 2.50 сл/с (откалиброванный speed=1.18 с холдом) = 16с (WP-TTS)
+    assert "(~19с)" in card_warn  # 40 слов / 2.20 сл/с + 0.90с холд = 19с (WP-TTS v1.1 speed=1.10)
     assert "Мало конкретной фактуры для видео" in card_warn
     assert "Риск удержания:" in card_warn
     assert "Бит 2 повторяет хук" in card_warn
