@@ -705,7 +705,7 @@ def _estimate_template_cost_tails(script: dict[str, Any] | None = None) -> dict[
     beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
     n_cartoon = max(3, min(6, len(beats) or 4))
     n_cinema = max(3, min(5, len(beats) or 4))
-    wps_est = 2.60 if lang_s == "en" else 2.15
+    wps_est = 2.60 if lang_s == "en" else 2.50
     est_dur_s = max(10.0, wc / wps_est) if wc >= 10 else 16.0
     avg_beat_s = est_dur_s / float(n_cartoon)
     veo_sec_per_shot = 4 if avg_beat_s <= 4.65 else (6 if avg_beat_s <= 6.85 else 8)
@@ -822,7 +822,11 @@ def _kb_script_edit(job_id: int, script: dict[str, Any] | None = None) -> Inline
         )
     )
     fg = script.get("fact_grounding") if isinstance(script, dict) and isinstance(script.get("fact_grounding"), dict) else {}
-    needs_osint_btn = bool(fg.get("ungrounded_numbers") or fg.get("short_unanchored_expansion"))
+    needs_osint_btn = bool(
+        fg.get("ungrounded_numbers")
+        or fg.get("short_unanchored_expansion")
+        or (isinstance(script, dict) and script.get("low_video_substance"))
+    )
     rows.extend(
         [
             [InlineKeyboardButton(text=prev_btn_txt, callback_data=f"vid:prev:{job_id}")],
@@ -1042,7 +1046,7 @@ def _format_script_card(
     vfit = str(script.get("visual_fit") or "medium").strip().lower()
     vfit_note = str(script.get("visual_fit_note") or "").strip()[:120]
     vfit_badge = {"high": " · 🟢 fit:high", "medium": " · 🟡 fit:med", "low": " · 🔴 fit:low"}.get(vfit, "")
-    wps_card = 2.60 if lang_norm == "en" else 2.15
+    wps_card = 2.60 if lang_norm == "en" else 2.50
     est_s = max(1, int(round(wc / wps_card))) if wc else 0
     dur_note = f" (~{est_s}с)" if est_s else ""
     vfit_warn = ""
@@ -1051,6 +1055,11 @@ def _format_script_card(
         vfit_warn = (
             "\n\n⚠️ <b>Тема-мнение без визуального действия</b> (риск скучных текстовых слайдов)"
             f"{reason_part} — лучше увести в <b>📝 Эссе</b> либо развернуть через физический масштаб/механизм."
+        )
+    if bool(script.get("low_video_substance")):
+        vfit_warn += (
+            "\n\n⚠️ <b>Мало конкретной фактуры для видео</b> (`low_video_substance`: в источнике нет предметных эпизодов, "
+            "шагов механизма или цифр) — лучше добрать фактуру или увести в <b>📝 Эссе</b>."
         )
     ret_warns = [str(w).strip() for w in (script.get("retention_warnings") or []) if str(w).strip()]
     ret_line = (

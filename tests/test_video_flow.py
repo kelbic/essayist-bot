@@ -1616,6 +1616,7 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
             "hud_title": "ЦРУ // БОМБА",
             "visual_fit": "low",
             "visual_fit_note": "Мало фактов",
+            "low_video_substance": True,
             "voiceover_ru": " ".join(["слово"] * 40),
             "word_count": 40,
             "retention_warnings": ["Бит 2 повторяет хук без нового факта (риск обрыва на 9-й сек)"],
@@ -1623,7 +1624,8 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
         },
         assets_count=0,
     )
-    assert "(~19с)" in card_warn  # 40 слов / 2.15 сл/с = 19с (WP4)
+    assert "(~16с)" in card_warn  # 40 слов / 2.50 сл/с (откалиброванный speed=1.18 с холдом) = 16с (WP-TTS)
+    assert "Мало конкретной фактуры для видео" in card_warn
     assert "Риск удержания:" in card_warn
     assert "Бит 2 повторяет хук" in card_warn
 
