@@ -7,7 +7,7 @@
 ## Шаги
 
 ```bash
-python3 prompts.py                     # промпты кадров (стиль серии + 8 кадров)
+# prompts.py — стиль серии и промпты 8 кадров; из них собираются PAYLOAD.json для fal.py
 python3 fal.py fal-ai/nano-banana-pro PAYLOAD.json assets/s1_bunker.jpg   # каждый кадр; s4, s5 — через /edit с s1 как референсом
 python3 fal.py fal-ai/veo3.1/lite/image-to-video assets/s1_veo.payload.json assets/s1_veo.mp4
 python3 tts.py WORK --voice VOICE_ID   # по фразе на вызов, свои паузы, таймкоды слов -> timeline.json
