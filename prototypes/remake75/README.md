@@ -10,7 +10,7 @@
 # prompts.py — стиль серии и промпты 8 кадров; из них собираются PAYLOAD.json для fal.py
 python3 fal.py fal-ai/nano-banana-pro PAYLOAD.json assets/s1_bunker.jpg   # каждый кадр; s4, s5 — через /edit с s1 как референсом
 python3 fal.py fal-ai/veo3.1/lite/image-to-video assets/s1_veo.payload.json assets/s1_veo.mp4
-python3 tts.py WORK --voice VOICE_ID   # по фразе на вызов, свои паузы, таймкоды слов -> timeline.json
+python3 tts.py WORK --voice VOICE_ID   # WORK/script.json; по фразе на вызов, свои паузы, таймкоды слов -> timeline.json
 python3 audio.py WORK gen              # музыка (Eleven Music) + 7 SFX
 python3 audio.py WORK mix              # голос + музыка с приглушением под речью + SFX -> mix.wav, -14 LUFS
 python3 render.py WORK out.mp4         # 1080x1920, 30 fps
@@ -32,3 +32,9 @@ python3 render.py WORK out.mp4         # 1080x1920, 30 fps
 | 17–21,5 с | город гаснет кварталами | горит одно окно, камера наезжает на него |
 | 21,5–26 с | лицо героя | «Зачем — он не объяснил», затем подпись источника |
 | 26–29 с | Veo задом наперёд | вопрос зрителю; последний кадр совпадает с первым — ролик закольцован |
+
+## Исправления озвучки (после первой версии)
+
+- Текст идёт через `core/ru_accentuator.py` из twidgest-bot так же, как в боевом воркере: `Claude` → «Клод», `Anthropic` → «Антро́пик», `OpenAI` → «Оупен-Эй-Ай», проценты склоняются. В субтитры возвращается исходное написание (`restore_tts_display_words`).
+- Каждая фраза обрезается по таймкоду конца последнего слова, а не по громкости: обрывок следующей фразы («на…» после «кроме одной вещи») больше не попадает в звук.
+- Если между словами без знака препинания есть пауза длиннее 0,26 с со звуком внутри, фраза перегенерируется с другим seed (лишний слог «ам…» перед «рухнет»). Отчёт — `tts_report.json`.

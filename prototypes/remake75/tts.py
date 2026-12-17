@@ -1,8 +1,16 @@
 #!/usr/bin/env python3
-"""Voiceover for remake 75: one ElevenLabs call per sentence (with previous/next text for prosody),
-stitched with chosen pauses. Writes voice.wav + timeline.json with word timings.
+"""Voiceover: one ElevenLabs call per sentence, stitched with chosen pauses -> voice.wav + timeline.json.
 
-usage: tts.py WORK_DIR --mock | --voice VOICE_ID [--model eleven_multilingual_v2]
+Fixes over the first prototype:
+- the text goes through twidgest-bot's ru_accentuator exactly like the production worker
+  (sanitize punctuation -> phonetics `Claude -> Клод`, `OpenAI -> Оупен-Эй-Ай`, % declension -> selective stress),
+  and captions get the original spelling back via `restore_tts_display_words`;
+- every sentence is cut at the aligned end of its last word, so a syllable of `next_text` cannot leak in;
+- a sentence is re-generated (new seed) if there is speech-like energy inside a gap between two words
+  that has no punctuation (stray syllables like «ам…», «на…»).
+
+usage: tts.py WORK --voice VOICE_ID [--mock] [--twidgest /home/user/twidgest-bot]
+script: WORK/script.json = [[sentence, pause_after_s], ...]
 """
 from __future__ import annotations
 
@@ -10,25 +18,25 @@ import argparse
 import base64
 import json
 import subprocess
+import sys
 import wave
 from pathlib import Path
 
 import numpy as np
 
 SR = 48000
-# (sentence, pause after, seconds)
-SCRIPT = [
-    ("Сотрудник Anthropic готовится к концу света.", 0.30),
-    ("Это компания, которая делает нейросеть Claude.", 0.30),
-    ("Еда. Вода. Лекарства. Солнечные панели.", 0.30),
-    ("Обычный набор выживальщика.", 0.30),
-    ("Кроме одной вещи —", 0.40),
-    ("языковой модели, которая работает без интернета.", 0.35),
-    ("Даже если рухнет всё, ИИ останется у него под рукой.", 0.45),
-    ("Зачем — он не объяснил. Об этом написало издание The Information.", 0.50),
-    ("А вы бы взяли ИИ с собой в бункер?", 0.70),
-]
+MODEL = "eleven_multilingual_v2"
 VOICE_SETTINGS = {"stability": 0.42, "similarity_boost": 0.82, "style": 0.28, "speed": 1.06, "use_speaker_boost": True}
+GAP_MAX_S = 0.26        # silence between words without punctuation longer than this is suspicious
+GAP_RMS_MAX = 0.018     # ...and if it is not silent, it is a stray syllable
+MAX_TRIES = 4
+
+
+def prepare(text: str, ra) -> tuple[str, dict]:
+    s = ra.sanitize_ru_tts_punctuation(text)
+    s, rev = ra.normalize_ru_tts_phonetics(s)
+    s = ra.accentuate_ru_text(s, mode="selective", use_model=False)
+    return s, rev
 
 
 def mp3_to_pcm(mp3: bytes) -> np.ndarray:
@@ -37,12 +45,12 @@ def mp3_to_pcm(mp3: bytes) -> np.ndarray:
     return np.frombuffer(out, np.int16).astype(np.float32) / 32768.0
 
 
-def words_from_alignment(text: str, chars: list[str], starts: list[float], ends: list[float]) -> list[dict]:
+def align_words(chars: list[str], starts: list[float], ends: list[float]) -> list[dict]:
     words, cur, t0, t1 = [], "", None, None
     for ch, s, e in zip(chars, starts, ends):
         if ch.isspace():
             if cur:
-                words.append({"w": cur, "t0": t0, "t1": t1})
+                words.append({"word": cur, "t0": t0, "t1": t1})
             cur, t0 = "", None
             continue
         if t0 is None:
@@ -50,25 +58,12 @@ def words_from_alignment(text: str, chars: list[str], starts: list[float], ends:
         cur += ch
         t1 = e
     if cur:
-        words.append({"w": cur, "t0": t0, "t1": t1})
-    return [w for w in words if any(c.isalnum() for c in w["w"])]
+        words.append({"word": cur, "t0": t0, "t1": t1})
+    return [w for w in words if any(c.isalnum() for c in w["word"])]
 
 
-def mock_sentence(text: str) -> tuple[np.ndarray, list[dict]]:
-    words, t = [], 0.05
-    for w in text.split():
-        d = 0.06 + len(w.strip(".,—?")) / 13.5
-        if w != "—":
-            words.append({"w": w, "t0": round(t, 3), "t1": round(t + d, 3)})
-        t += d + 0.04
-    n = int((t + 0.05) * SR)
-    tt = np.arange(n) / SR
-    pcm = (0.12 * np.sin(2 * np.pi * 140 * tt) * (0.5 + 0.5 * np.sin(2 * np.pi * 4 * tt)) ** 2).astype(np.float32)
-    return pcm, words
-
-
-def live_sentence(text: str, prev: str, nxt: str, voice: str, model: str) -> tuple[np.ndarray, list[dict]]:
-    body = {"text": text, "model_id": model, "voice_settings": VOICE_SETTINGS,
+def tts_call(text: str, prev: str, nxt: str, voice: str, seed: int) -> dict:
+    body = {"text": text, "model_id": MODEL, "voice_settings": VOICE_SETTINGS, "seed": seed,
             "previous_text": prev, "next_text": nxt}
     res = subprocess.run(
         ["curl", "-sS", "-m", "120", "-X", "POST",
@@ -78,45 +73,89 @@ def live_sentence(text: str, prev: str, nxt: str, voice: str, model: str) -> tup
     data = json.loads(res.stdout)
     if "audio_base64" not in data:
         raise RuntimeError(res.stdout[:400])
-    pcm = mp3_to_pcm(base64.b64decode(data["audio_base64"]))
-    al = data.get("normalized_alignment") or data["alignment"]
-    words = words_from_alignment(text, al["characters"], al["character_start_times_seconds"],
-                                 al["character_end_times_seconds"])
-    return pcm, words
+    return data
 
 
-def trim(pcm: np.ndarray, words: list[dict]) -> tuple[np.ndarray, list[dict]]:
-    """Cut leading/trailing silence so that our own pauses are exact."""
-    thr = 0.01
-    idx = np.where(np.abs(pcm) > thr)[0]
-    if len(idx) == 0:
-        return pcm, words
-    a = max(0, idx[0] - int(0.03 * SR))
-    b = min(len(pcm), idx[-1] + int(0.08 * SR))
+def stray_gaps(pcm: np.ndarray, words: list[dict]) -> list[str]:
+    bad = []
+    for a, b in zip(words, words[1:]):
+        if a["word"][-1:] in ".,!?:;—-":
+            continue
+        g0, g1 = a["t1"] + 0.03, b["t0"] - 0.03
+        if g1 - g0 < GAP_MAX_S:
+            continue
+        seg = pcm[int(g0 * SR):int(g1 * SR)]
+        if len(seg) and float(np.sqrt(np.mean(seg ** 2))) > GAP_RMS_MAX:
+            bad.append(f"{a['word']} … {b['word']} ({g1 - g0:.2f}s)")
+    return bad
+
+
+def cut(pcm: np.ndarray, words: list[dict]) -> tuple[np.ndarray, list[dict]]:
+    a = max(0, int((words[0]["t0"] - 0.04) * SR))
+    b = min(len(pcm), int((words[-1]["t1"] + 0.12) * SR))
+    seg = pcm[a:b].copy()
+    fo = min(len(seg), int(0.03 * SR))
+    seg[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)   # no click at the cut
     off = a / SR
-    return pcm[a:b], [{**w, "t0": max(0.0, w["t0"] - off), "t1": max(0.0, w["t1"] - off)} for w in words]
+    return seg, [{**w, "t0": w["t0"] - off, "t1": w["t1"] - off} for w in words]
+
+
+def live_sentence(text: str, prev: str, nxt: str, voice: str, ra, idx: int) -> tuple[np.ndarray, list[dict], dict]:
+    say, rev = prepare(text, ra)
+    report = {"text": text, "tts_text": say, "tries": []}
+    for k in range(MAX_TRIES):
+        seed = 1000 + idx * 37 + k * 101
+        data = tts_call(say, prev, nxt, voice, seed)
+        pcm = mp3_to_pcm(base64.b64decode(data["audio_base64"]))
+        al = data.get("alignment") or data["normalized_alignment"]
+        words = align_words(al["characters"], al["character_start_times_seconds"], al["character_end_times_seconds"])
+        bad = stray_gaps(pcm, words)
+        report["tries"].append({"seed": seed, "stray": bad})
+        if not bad:
+            break
+    shown = ra.restore_tts_display_words(words, rev) if rev else words
+    for w in shown:
+        w["word"] = ra.strip_stress_marks(w["word"])
+    pcm, shown = cut(pcm, shown)
+    return pcm, shown, report
+
+
+def mock_sentence(text: str) -> tuple[np.ndarray, list[dict], dict]:
+    words, t = [], 0.05
+    for w in text.split():
+        d = 0.06 + len(w.strip(".,—?")) / 13.5
+        if any(c.isalnum() for c in w):
+            words.append({"word": w, "t0": t, "t1": t + d})
+        t += d + 0.04
+    n = int((t + 0.05) * SR)
+    tt = np.arange(n) / SR
+    pcm = (0.12 * np.sin(2 * np.pi * 140 * tt) * (0.5 + 0.5 * np.sin(2 * np.pi * 4 * tt)) ** 2).astype(np.float32)
+    return pcm, words, {"text": text, "mock": True}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("work")
-    ap.add_argument("--mock", action="store_true")
     ap.add_argument("--voice", default="")
-    ap.add_argument("--model", default="eleven_multilingual_v2")
+    ap.add_argument("--mock", action="store_true")
+    ap.add_argument("--twidgest", default="/home/user/twidgest-bot")
     a = ap.parse_args()
     work = Path(a.work)
-    parts, words_all, sent_t0, t = [], [], [], 0.25  # small lead-in so frame 0 is not mid-syllable
-    parts.append(np.zeros(int(0.25 * SR), np.float32))
-    for i, (text, pause) in enumerate(SCRIPT):
-        prev = " ".join(s for s, _ in SCRIPT[:i])[-300:]
-        nxt = " ".join(s for s, _ in SCRIPT[i + 1:])[:300]
-        pcm, words = mock_sentence(text) if a.mock else live_sentence(text, prev, nxt, a.voice, a.model)
-        pcm, words = trim(pcm, words)
+    sys.path.insert(0, a.twidgest)
+    from core import ru_accentuator as ra  # noqa: E402
+
+    script = [tuple(x) for x in json.loads((work / "script.json").read_text("utf-8"))]
+    parts = [np.zeros(int(0.25 * SR), np.float32)]
+    words_all, sent_t0, reports, t = [], [], [], 0.25
+    for i, (text, pause) in enumerate(script):
+        prev = " ".join(s for s, _ in script[:i])[-300:]
+        nxt = " ".join(s for s, _ in script[i + 1:])[:300]
+        pcm, words, rep = mock_sentence(text) if a.mock else live_sentence(text, prev, nxt, a.voice, ra, i)
+        reports.append(rep)
         sent_t0.append(round(t, 3))
         for w in words:
-            words_all.append({"w": w["w"], "t0": round(t + w["t0"], 3), "t1": round(t + w["t1"], 3), "sent": i})
-        parts.append(pcm)
-        parts.append(np.zeros(int(pause * SR), np.float32))
+            words_all.append({"w": w["word"], "t0": round(t + w["t0"], 3), "t1": round(t + w["t1"], 3), "sent": i})
+        parts += [pcm, np.zeros(int(pause * SR), np.float32)]
         t += len(pcm) / SR + pause
     pcm = np.concatenate(parts)
     with wave.open(str(work / "voice.wav"), "wb") as wf:
@@ -127,7 +166,12 @@ def main() -> None:
     dur = round(len(pcm) / SR, 3)
     (work / "timeline.json").write_text(json.dumps({"words": words_all, "sent_t0": sent_t0, "duration": dur},
                                                    ensure_ascii=False, indent=1), "utf-8")
-    print("voice", dur, "s,", len(words_all), "words, mock" if a.mock else "live")
+    (work / "tts_report.json").write_text(json.dumps(reports, ensure_ascii=False, indent=1), "utf-8")
+    print(f"voice {dur}s, {len(words_all)} words")
+    for r in reports:
+        tries = r.get("tries") or []
+        if tries:
+            print(f"- {r['tts_text']!r}: tries={len(tries)} stray_last={tries[-1]['stray']}")
 
 
 if __name__ == "__main__":

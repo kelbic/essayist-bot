@@ -1,0 +1,29 @@
+{
+ "music_prompt": "Instrumental light, curious, playful minimal electronic beat for an explainer short, 104 BPM, continuous and steady from the very first second to the end: soft kick, plucky marimba-like synth arpeggio, light claps, warm round bass. Friendly and smart, not dark. No breaks, no silence, no intro build-up, no drops, no vocals.",
+ "music_ms": 36000,
+ "music_gain": 0.3,
+ "sfx": {
+  "pop": [
+   "Soft cartoon pop, bubbly and short, clean",
+   0.5
+  ],
+  "stamp": [
+   "Rubber stamp hitting paper, punchy thud, very short",
+   0.6
+  ],
+  "whoosh": [
+   "Light paper swoosh transition, quick and airy",
+   0.6
+  ],
+  "ticks": [
+   "Fast mechanical counter ticking up, rapid soft clicks for half a second",
+   0.7
+  ],
+  "taps": [
+   "Four quick taps of a fingertip on a phone glass screen",
+   1.0
+  ]
+ },
+ "music_dips": [],
+ "music_body_s": 31.0
+}
