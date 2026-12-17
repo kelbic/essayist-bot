@@ -132,44 +132,78 @@ def wt(word: str, after: float = 0.0) -> float:
     raise KeyError(word)
 
 
-t_pochti = wt("Почти")
-t_8 = wt("восемь", ST[1])
-t_4prog = wt("четыре", ST[2])
-t_72 = wt("семидесяти", ST[2])
-t_4of5 = wt("четырёх", ST[3])
-t_najti = wt("найти", ST[7])
+t_pochti = ST[1]
+t_8 = wt("8%", ST[2])
+t_4prog = wt("4", ST[3])
+t_72 = wt("72%", ST[3])
+t_4of5 = wt("4", ST[4])
+t_najti = wt("находит", ST[8])
 t_tail = T_END_SPEECH + 0.15
 
-# sentences: 0 hook, 1 volkov 8%, 2 four programs 72%, 3 pin, 4 ten tries, 5 sound, 6 can't lip-read, 7 finds program
+# sentences: 0 hook, 1 «Почти.», 2 volkov 8%, 3 four programs 72%, 4 pin, 5 ten tries, 6 sound, 7 can't lip-read, 8 finds program
 SHOTS = [
-    dict(k="veo", t0=0.0, t1=ST[1]),
-    dict(k="test", t0=ST[1], t1=ST[2]),
-    dict(k="four", t0=ST[2], t1=ST[3]),
-    dict(k="phone", t0=ST[3], t1=ST[5]),
-    dict(k="sound", t0=ST[5], t1=ST[6]),
-    dict(k="lips", t0=ST[6], t1=ST[7]),
-    dict(k="tool", t0=ST[7], t1=t_tail),
+    dict(k="veo", t0=0.0, t1=ST[2]),
+    dict(k="test", t0=ST[2], t1=ST[3]),
+    dict(k="four", t0=ST[3], t1=ST[4]),
+    dict(k="phone", t0=ST[4], t1=ST[6]),
+    dict(k="sound", t0=ST[6], t1=ST[7]),
+    dict(k="lips", t0=ST[7], t1=ST[8]),
+    dict(k="tool", t0=ST[8], t1=t_tail),
     dict(k="tail", t0=t_tail, t1=DUR + 1),
 ]
 
 SFX_EVENTS = [
     ["pop", 0.05, -10],
     ["stamp", t_pochti - 0.02, -6],
-    ["whoosh", ST[1] - 0.2, -12],
-    ["pop", t_8 - 0.03, -7],
     ["whoosh", ST[2] - 0.2, -12],
+    ["pop", t_8 - 0.03, -7],
+    ["whoosh", ST[3] - 0.2, -12],
     ["ticks", t_72 - 0.05, -10],
     ["pop", t_72 + 0.55, -8],
-    ["whoosh", ST[3] - 0.2, -12],
-    ["taps", ST[3] + 0.4, -12],
+    ["whoosh", ST[4] - 0.2, -12],
+    ["taps", ST[4] + 0.4, -12],
     ["pop", t_4of5 - 0.03, -7],
-    ["whoosh", ST[5] - 0.2, -12],
     ["whoosh", ST[6] - 0.2, -12],
     ["whoosh", ST[7] - 0.2, -12],
+    ["whoosh", ST[8] - 0.2, -12],
     ["pop", t_najti - 0.03, -9],
 ]
 
-# ---------- overlays ----------
+# ---------- layout: place a whole frame scaled/shifted on paper (keeps everything inside the safe zone) ----------
+
+@lru_cache(maxsize=16)
+def paper_of(name: str) -> tuple:
+    a = np.asarray(load(name)).astype(np.float32)
+    edge = np.concatenate([a[:40].reshape(-1, 3), a[-40:].reshape(-1, 3), a[:, :40].reshape(-1, 3), a[:, -40:].reshape(-1, 3)])
+    return tuple(int(v) for v in np.median(edge, axis=0))
+
+
+def place(img: Image.Image, s: float, dx: float = 0.0, dy: float = 0.0, paper: tuple = CREAM) -> Image.Image:
+    """Whole image scaled by s (1.0 = fills the 9:16 frame) and centred at (0.5+dx, 0.5+dy) of the frame.
+    Uncovered areas are paper colour; the image edge is feathered so no seam shows."""
+    w, h = max(2, int(W * s)), max(2, int(H * s))
+    x0 = int(W / 2 + dx * W - w / 2)
+    y0 = int(H / 2 + dy * H - h / 2)
+    canvas = Image.new("RGB", (W, H), paper)
+    im = img.resize((w, h), Image.BILINEAR)
+    fe = 70
+    rx = np.minimum(np.arange(w), np.arange(w)[::-1]).astype(np.float32)
+    ry = np.minimum(np.arange(h), np.arange(h)[::-1]).astype(np.float32)
+    # feather only edges that land inside the frame
+    if x0 <= 0:
+        rx[: -x0 + 1] = fe
+    if x0 + w >= W:
+        rx[W - x0 - 1:] = fe
+    if y0 <= 0:
+        ry[: -y0 + 1] = fe
+    if y0 + h >= H:
+        ry[H - y0 - 1:] = fe
+    rx = np.minimum(np.maximum(rx, 0), fe) / fe
+    ry = np.minimum(np.maximum(ry, 0), fe) / fe
+    mask = Image.fromarray((np.minimum.outer(ry, rx) * 255).astype(np.uint8))
+    canvas.paste(im, (x0, y0), mask)
+    return canvas
+
 
 HOOK = text_block([words_line("ЧИТАЕТ", set()), words_line("ПО ГУБАМ?", {"ГУБАМ?"})],
                   font(F_BLACK, 124), HEAD_Y, pill=(255, 255, 255, 230), pad=(40, 22))
@@ -187,19 +221,15 @@ def stamp() -> Image.Image:
     return s.rotate(-9, expand=True, resample=Image.BICUBIC)
 
 
-def tag(text: str) -> Image.Image:
-    return _tag(text)
-
-
 @lru_cache(maxsize=8)
-def _tag(text: str) -> Image.Image:
-    return text_block([[(text, COBALT)]], font(F_BOLD, 44), 290, pill=(255, 255, 255, 235), pad=(28, 14), radius=24)
+def tag(text: str, y: int = 290) -> Image.Image:
+    return text_block([[(text, COBALT)]], font(F_BOLD, 44), y, pill=(255, 255, 255, 235), pad=(28, 14), radius=24)
 
 
 @lru_cache(maxsize=64)
-def big_number(value: str, label: str) -> Image.Image:
-    layer = text_block([[(value, TERRA)]], font(F_BLACK, 290), 760)
-    layer.alpha_composite(text_block([[(label, INK)]], font(F_BOLD, 66), 990))
+def big_number(value: str, label: str, y: int = 760) -> Image.Image:
+    layer = text_block([[(value, TERRA)]], font(F_BLACK, 290), y)
+    layer.alpha_composite(text_block([[(label, INK)]], font(F_BOLD, 66), y + 230))
     return layer
 
 
@@ -267,60 +297,55 @@ def caption_at(t: float) -> Image.Image | None:
 # ---------- frames ----------
 
 def frame_at(t: float, veo: np.ndarray | None) -> Image.Image:
-    sh = next(s for s in SHOTS if s["t0"] <= t < s["t1"])
+    sh = next(x for x in SHOTS if x["t0"] <= t < x["t1"])
     lt, p, k = t - sh["t0"], (t - sh["t0"]) / max(1e-3, sh["t1"] - sh["t0"]), sh["k"]
     over: list[Image.Image] = []
+    paper = paper_of("a1_hook.jpg")
     if k == "veo":
-        z = 1.32 + (0.12 * ease((t - t_pochti) / 0.2) if t >= t_pochti else 0.0)
-        src = Image.fromarray(veo[min(len(veo) - 1, int(t * FPS))]) if veo is not None else kb(load("a1_hook.jpg"), 1.0)
-        base = kb(src, z, 0.5, 0.45)
+        sc = 0.92 + (0.10 * ease((t - t_pochti) / 0.2) if t >= t_pochti else 0.0)
+        src = Image.fromarray(veo[min(len(veo) - 1, int(t * FPS))]) if veo is not None else load("a1_hook.jpg")
+        base = place(src, sc, 0.0, 0.02, paper)
         over.append(HOOK)
         if t >= t_pochti:
             st = stamp()
-            s = 1.6 - 0.6 * pop((t - t_pochti) / 0.22)
-            r = st.resize((int(st.width * s), int(st.height * s)), Image.BILINEAR)
+            s_ = 1.6 - 0.6 * pop((t - t_pochti) / 0.22)
+            r = st.resize((int(st.width * s_), int(st.height * s_)), Image.BILINEAR)
             lay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-            lay.alpha_composite(r, (W // 2 - r.width // 2 + 120, 640 - r.height // 2))
+            lay.alpha_composite(r, (W // 2 - r.width // 2 + 110, 640 - r.height // 2))
             over.append(shadow(lay, 14, 0.25))
     elif k == "test":
-        base = kb(load("a2_test.jpg"), 1.30 + 0.06 * p, 0.5, 0.45)
+        base = place(load("a2_test.jpg"), 1.04 + 0.05 * p, 0.0, 0.03, paper_of("a2_test.jpg"))
         over.append(tag("ТЕСТ: АЛЕКС ВОЛКОВ, ПОДКАСТ THURSDAI"))
         if t >= t_8:
             base = fade_to_cream(base, 0.62 * ease((t - t_8) / 0.2))
             over.append(scaled(big_number("8%", "слов угадала сама"), 1.25 - 0.25 * pop((t - t_8) / 0.25)))
     elif k == "four":
-        # start tight on one mouth, pull back to all four on "четыре", then a slow push
-        r = ease((t - t_4prog + 0.1) / 0.7) if t >= t_4prog - 0.1 else 0.0
-        z = 2.3 + (1.0 - 2.3) * r + 0.06 * max(0.0, t - t_4prog) / max(1.0, ST[3] - t_4prog)
-        cx = 0.24 + (0.5 - 0.24) * r
-        cy = 0.21 + (0.5 - 0.21) * r
-        base = kb(load("a3_four.jpg"), z, cx, cy)
+        # hard cut straight into the whole scheme, lifted ~10% above the captions
+        sc = 0.86 + 0.025 * p + (0.012 * math.sin(math.pi * min(1.0, (t - t_4prog) / 0.3)) if t >= t_4prog else 0.0)
+        base = place(load("a3_four.jpg"), sc, 0.0, -0.10, paper_of("a3_four.jpg"))
         if t >= t_72:
             base = fade_to_cream(base, 0.62 * ease((t - t_72) / 0.2))
             v = int(round(8 + 64 * ease((t - t_72) / 0.6)))
-            over.append(big_number(f"{v}%", "с четырьмя программами"))
+            over.append(big_number(f"{v}%", "с 4 программами"))
     elif k == "phone":
         base = kb(load("a4_phone.jpg"), 1.28 + 0.07 * p, 0.5, 0.47)
-        over.append(tag("ТЕСТ: СТАРТАП INTELLIGENCE"))
+        over.append(tag("ТЕСТ: СТАРТАП INTELLIGENCE", 560))   # below the ceiling camera, above the phone
         if t >= t_4of5:
             base = fade_to_cream(base, 0.62 * ease((t - t_4of5) / 0.2))
-            label = "видео — код угадан" if t < ST[4] else "за 10 попыток"
-            over.append(scaled(big_number("4 из 5", label), 1.25 - 0.25 * pop((t - t_4of5) / 0.25)))
+            label = "видео — код угадан" if t < ST[5] else "по 10 попыток"
+            over.append(scaled(big_number("4 из 5", label, 840), 1.25 - 0.25 * pop((t - t_4of5) / 0.25), cy=940))
     elif k == "sound":
-        pulse = 0.015 * math.sin(2 * math.pi * 3.2 * lt)
-        base = kb(load("a5_sound.jpg"), 1.30 + 0.06 * p + pulse, 0.5, 0.47)
+        pulse = 0.012 * math.sin(2 * math.pi * 3.2 * lt)
+        base = place(load("a5_sound.jpg"), 0.82 + 0.03 * p + pulse, -0.05, 0.0, paper_of("a5_sound.jpg"))
     elif k == "lips":
-        if veo is not None:
-            src = Image.fromarray(veo[min(len(veo) - 1, int((2.5 + lt) * FPS))])
-        else:
-            src = kb(load("a1_hook.jpg"), 1.0)
+        src = Image.fromarray(veo[min(len(veo) - 1, int((2.5 + lt) * FPS))]) if veo is not None else load("a1_hook.jpg")
         base = kb(src, 2.0 + 0.25 * p, 0.5, 0.43)
     elif k == "tool":
-        z = 1.25 + 0.05 * p + (0.12 * ease((t - t_najti) / 0.25) if t >= t_najti else 0.0)
-        base = kb(load("a6_tool.jpg"), z, 0.5, 0.47)
-    else:  # tail: back to the very first frame -> seamless loop
-        src = Image.fromarray(veo[0]) if veo is not None else kb(load("a1_hook.jpg"), 1.0)
-        base = kb(src, 1.32, 0.5, 0.45)
+        z = 1.0 + 0.04 * p + (0.06 * ease((t - t_najti) / 0.25) if t >= t_najti else 0.0)
+        base = place(load("a6_tool.jpg"), 0.90 * z, -0.04, 0.0, paper_of("a6_tool.jpg"))
+    else:  # tail: the very first frame again -> seamless loop
+        src = Image.fromarray(veo[0]) if veo is not None else load("a1_hook.jpg")
+        base = place(src, 0.92, 0.0, 0.02, paper)
         over.append(HOOK)
     base = base.convert("RGBA")
     for o in over:
