@@ -2537,13 +2537,14 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     j1 = await st.get_video_job(1)
     assert j1 is not None and j1.theme == "true_crime"
     sc1 = j1.script_dict() or {}
-    assert sc1.get("voice_key") == "sister_female"
-    assert sc1.get("narrator_gender") == "female"
+    assert sc1.get("voice_key") == "author_male"
+    assert sc1.get("narrator_gender") == "male"
     assert "fal_nsfw_risk" in (sc1.get("pre_preview_warning_codes") or [])
     assert "corpse" not in sc1["beats"][0]["keyframe_prompt"].lower()
     kb_tc = vf._kb_script_edit(1, script=sc1)
     tc_btn_texts = [b.text for row in kb_tc.inline_keyboard for b in row]
-    assert any("✅ 🎙 Сестра (Ж)" in t for t in tc_btn_texts)
+    assert any("✅ 🎙 Автор (М)" in t for t in tc_btn_texts)
+    assert any("🎙 Сестра (Ж)" in t for t in tc_btn_texts)
     assert any("нуар-кадра" in t for t in tc_btn_texts)
 
     # Доступ по числовому `user_id` через `VIDEO_ALLOWED_USERS` также работает сразу без username
