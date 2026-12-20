@@ -1047,12 +1047,28 @@ def _kb_preview_ready(
     cur_theme = _norm_theme(theme)
     rev_suf = f":{int(rev)}" if int(rev) > 0 else ""
     is_nb_theme = cur_theme in _ACTIVE_NB_THEMES
+    eff_anim14 = (
+        anim14_est_cost_usd
+        if anim14_est_cost_usd > 0
+        else (round(veo_est_cost_usd * 0.5, 2) if veo_est_cost_usd > 0 else _default_anim14_est_cost_usd())
+    )
+    part_note = " · частично" if anim14_partial else ""
     if vlm_fail:
         if is_nb_theme:
-            return InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
+            fail_rows: list[list[InlineKeyboardButton]] = []
+            if allow_paid_i2v:
+                fail_rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"✨ Оживить сцены 1 и 4 + MP4 (+~${eff_anim14:.2f}{part_note})",
+                            callback_data=f"vid:force_render_anim14:{job_id}{rev_suf}",
+                        )
+                    ]
+                )
+            fail_rows.extend(
+                [
                     [InlineKeyboardButton(text="⚠️ Собрать MP4 ($0.00 · Ken Burns) несмотря на FAIL", callback_data=f"vid:force_render_noveo:{job_id}{rev_suf}")],
+                    [InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
                     [
                         InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
                         InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
@@ -1060,6 +1076,7 @@ def _kb_preview_ready(
                     [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
                 ]
             )
+            return InlineKeyboardMarkup(inline_keyboard=fail_rows)
         return InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="🔄 Пересобрать сцену ($0 TTS)", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
@@ -1072,26 +1089,19 @@ def _kb_preview_ready(
             ]
         )
     if is_nb_theme:
-        eff_anim14 = (
-            anim14_est_cost_usd
-            if anim14_est_cost_usd > 0
-            else (round(veo_est_cost_usd * 0.5, 2) if veo_est_cost_usd > 0 else _default_anim14_est_cost_usd())
-        )
-        part_note = " · частично" if anim14_partial else ""
-        nb_rows: list[list[InlineKeyboardButton]] = [
-            [InlineKeyboardButton(text="🚀 Собрать MP4 на статике ($0.00 · Ken Burns)", callback_data=f"vid:render_noveo:{job_id}{rev_suf}")],
-        ]
+        nb_rows: list[list[InlineKeyboardButton]] = []
         if allow_paid_i2v:
             nb_rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"✨ Оживить сцены 1 и 4 + MP4 (~${eff_anim14:.2f}{part_note})",
+                        text=f"✨ Оживить сцены 1 и 4 + MP4 (+~${eff_anim14:.2f}{part_note})",
                         callback_data=f"vid:render_anim14:{job_id}{rev_suf}",
                     )
                 ]
             )
         nb_rows.extend(
             [
+                [InlineKeyboardButton(text="🚀 Собрать MP4 на статике ($0.00 · Ken Burns)", callback_data=f"vid:render_noveo:{job_id}{rev_suf}")],
                 [
                     InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
                     InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}{rev_suf}"),
@@ -3117,12 +3127,19 @@ class VideoFlowContext:
                 f"{scope_note}\n"
                 f"Суммарный расход: <b>${tot_cost:.4f}</b>"
             )
+            anim_est_rv = 0.0
+            cur_rv_job = job_fresh or job
+            if cur_rv_job.work_dir:
+                sd_rv = _try_read_json(Path(cur_rv_job.work_dir) / "story_data.json") or {}
+                cp_rv = sd_rv.get("cartoon_plan") if isinstance(sd_rv.get("cartoon_plan"), dict) else {}
+                anim_est_rv = float(cp_rv.get("anim14_est_cost_usd") or 0.0)
             kb_rv = _kb_preview_ready(
                 job_id,
-                theme=getattr(job_fresh or job, "theme", "dark"),
-                vlm_fail=_vlm_gate_state(job_fresh or job)[0],
+                theme=getattr(cur_rv_job, "theme", "dark"),
+                anim14_est_cost_usd=anim_est_rv,
+                vlm_fail=_vlm_gate_state(cur_rv_job)[0],
                 rev=rev_rv,
-                allow_paid_i2v=self._allow_paid_i2v_for_user((job_fresh or job).user_id),
+                allow_paid_i2v=self._allow_paid_i2v_for_user(cur_rv_job.user_id),
             )
             if mp3_p.is_file():
                 sent = await bot.send_audio(
@@ -4585,7 +4602,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             return
 
         # Проверка ревизии карточки `rev` на платных/рендер-кнопках (все живые карточки несут `:rev >= 1`)
-        if action in ("rebuild_scene", "rscene", "reroll", "force_render_noveo", "force_render", "render_noveo", "render_anim14", "upgrade_veo", "render") and len(parts) >= 4 and parts[3].isdigit():
+        if action in ("rebuild_scene", "rscene", "reroll", "force_render_noveo", "force_render_anim14", "force_render", "render_noveo", "render_anim14", "upgrade_veo", "render") and len(parts) >= 4 and parts[3].isdigit():
             clicked_rev = int(parts[3])
             cur_job_rev = _get_card_rev(job)
             if clicked_rev != cur_job_rev:
@@ -4653,7 +4670,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
-        if action == "render_anim14":
+        if action in ("render_anim14", "force_render_anim14"):
             n_beats_a = max(2, len((job.script_dict() or {}).get("beats") or []) or 4)
             if job.work_dir:
                 sd_a = _try_read_json(Path(job.work_dir) / "story_data.json") or {}
@@ -4662,7 +4679,14 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     n_beats_a = max(2, len(cp_a["shots"]))
             anim_pair = sorted({1, n_beats_a})
             await cq.answer("Оживляю сцены 1 и 4 + собираю MP4…")
-            if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=False, animate_scenes=anim_pair):
+            if await ctx.start_render_step(
+                cq.bot,
+                chat_id,
+                job_id,
+                no_veo=False,
+                animate_scenes=anim_pair,
+                force_vlm_override=(action == "force_render_anim14"),
+            ):
                 await _safe_edit_markup(cq.message, kb=None)
             return
 

@@ -2556,8 +2556,15 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     assert usage_after_p1["videos_used"] == 1 and usage_after_p1["scenes_used"] == 4
     photo_kb = bot.sent_photos[-1]["reply_markup"]
     photo_cbs = [b.callback_data for row in photo_kb.inline_keyboard for b in row]
+    # Кнопка `✨ Оживить сцены 1 и 4 + MP4 (+~$...)` стоит ПЕРВОЙ строкой сразу после генерации сцен!
+    assert photo_kb.inline_keyboard[0][0].callback_data.startswith("vid:render_anim14:1")
+    assert "+~$" in photo_kb.inline_keyboard[0][0].text
     assert any(c.startswith("vid:render_noveo:1") for c in photo_cbs)
-    assert any(c.startswith("vid:render_anim14:1") for c in photo_cbs)
+
+    # Даже если VLM вернул FAIL, кнопка оживления сцен 1 и 4 остаётся первой строкой (`vid:force_render_anim14`)!
+    kb_vlm_fail = vf._kb_preview_ready(1, theme="true_crime", anim14_est_cost_usd=0.96, vlm_fail=True, rev=1)
+    assert kb_vlm_fail.inline_keyboard[0][0].callback_data == "vid:force_render_anim14:1:1"
+    assert "+~$0.96" in kb_vlm_fail.inline_keyboard[0][0].text
 
     # 3. Целевая правка 1 сцены (`4 + 1 = 5 <= 5`) проходит, а полный реролл 4 кадров (`5 + 4 > 5`) блокируется!
     m_sc_edit = make_message(bot, text="Сцена 2: Старинный ключ и сургучная печать на зелёном сукне", uid=GI14N_ID, mid=102)
