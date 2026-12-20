@@ -1,0 +1,22 @@
+{
+ "music_prompt": "Dark cinematic tension underscore for a short action scene: low sustained cello and analog synth drone, slow deep heartbeat pulse, sparse and ominous, no drums, no melody, no vocals, steady from the first second.",
+ "music_ms": 10000,
+ "sfx": {
+  "gunhall": [
+   "Single pistol gunshot in a huge empty concrete hall, sharp crack with long natural concrete echo tail",
+   1.6
+  ],
+  "cut": [
+   "Fast whoosh into a deep cinematic sub boom impact",
+   1.2
+  ],
+  "rain": [
+   "Light rain and cold wind in an empty concrete courtyard, distant city hum, no voices, steady",
+   8.0
+  ],
+  "sting": [
+   "Deep cinematic boom hit with a long dark rumbling tail",
+   2.5
+  ]
+ }
+}
