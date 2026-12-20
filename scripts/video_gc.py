@@ -52,7 +52,18 @@ SCRATCH_DIR_PREFIXES = ("_stage_",)
 SCRATCH_DIRS = ("cartoon_overlays",)
 
 HEAVY_MEDIA_EXTS = frozenset({".mp4", ".wav", ".mp3", ".mov", ".mkv", ".webm", ".avi"})
-HEAVY_MEDIA_DIRS = ("veo_clips", "cartoon_cache", "cartoon_overlays", "keyframes", "frames")
+HEAVY_MEDIA_DIRS = (
+    "veo_clips",
+    "cartoon_cache",
+    "cinema_cache",
+    "truecrime_cache",
+    "cartoon_overlays",
+    "kenburns_clips",
+    "keyframes",
+    "cinema_stills",
+    "truecrime_stills",
+    "frames",
+)
 
 
 @dataclass

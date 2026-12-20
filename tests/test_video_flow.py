@@ -1570,12 +1570,12 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     await cb_handler(_FakeCQ("vid:back_fmt:1"))
     assert (await st.get_video_job(1)).state == "choose_format"
 
-    # Снова `vid:go:1` -> выбираем `🇬🇧 English` (`vid:lang:1:en`) -> дефолтный шаблон `paper`
+    # Снова `vid:go:1` -> выбираем `🇬🇧 English` (`vid:lang:1:en`) -> дефолтный шаблон `cartoon` (`Мульт`)
     await cb_handler(_FakeCQ("vid:go:1"))
     await cb_handler(_FakeCQ("vid:lang:1:en"))
     await _drain_bg()
     j_en = await st.get_video_job(1)
-    assert j_en is not None and j_en.lang == "en" and j_en.theme == "paper" and j_en.state == "script_edit"
+    assert j_en is not None and j_en.lang == "en" and j_en.theme == "cartoon" and j_en.state == "script_edit"
     assert runner.launches[-1]["step"] == "script"
     assert runner.launches[-1]["request_payload"]["lang"] == "en"
     kb_done_en = vf._kb_done(1, lang="en")
@@ -1624,7 +1624,7 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
         },
         assets_count=0,
     )
-    assert "(~19с)" in card_warn  # 40 слов / 2.20 сл/с + 0.90с холд = 19с (WP-TTS v1.1 speed=1.10)
+    assert "(~19с)" in card_warn  # 40 слов / 2.20 сл/с + 0.50с холд = 18.68с -> (~19с)
     assert "Мало конкретной фактуры для видео" in card_warn
     assert "Риск удержания:" in card_warn
     assert "Бит 2 повторяет хук" in card_warn
@@ -1644,49 +1644,47 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert len(runner.launches) == before_l
     assert (await st.get_video_job(jid_bad)).state == "script_edit"
 
-    # 6. Выбор любого из 6 шаблонов ПОСЛЕ написания сценария (Шаг 1 `script_edit` -> Шаг 2 `preview_ready` -> Шаг 3 `done`)
+    # 6. Выбор любого из 2 рабочих шаблонов (`cinema` = Кино, `cartoon` = Мульт) ПОСЛЕ написания сценария
     jid_p = await st.create_video_job(user_id=ADMIN_ID, source_text="Зимой Земля ближе к Солнцу", state="choose_format")
     await cb_handler(_FakeCQ(f"vid:go:{jid_p}"))
     await cb_handler(_FakeCQ(f"vid:lang:{jid_p}:ru"))
     await _drain_bg()
     jp = await st.get_video_job(jid_p)
-    assert jp is not None and jp.lang == "ru" and jp.theme == "paper" and jp.state == "script_edit"
-    assert runner.launches[-1]["request_payload"]["theme"] == "paper"
-    card_p = vf._format_script_card(jid_p, {**(jp.script_dict() or {}), "theme": "paper"}, assets_count=0)
-    assert "📄 Бумага" in card_p
+    assert jp is not None and jp.lang == "ru" and jp.theme == "cartoon" and jp.state == "script_edit"
+    assert runner.launches[-1]["request_payload"]["theme"] == "cartoon"
+    card_p = vf._format_script_card(jid_p, {**(jp.script_dict() or {}), "theme": "cinema"}, assets_count=0)
+    assert "🎬 Кино" in card_p
 
-    # На карточке Шага 1 доступны все 6 шаблонов (`paper`, `dark`, `three3d`, `story`, `cinema`, `cartoon`) за $0.00!
+    # На карточке Шага 1 доступны ровно 3 активных шаблона (`cinema`, `cartoon`, `true_crime`), устаревшие скрыты
     kb_step1 = vf._kb_script_edit(jid_p, script=jp.script_dict())
     step1_btns = {b.callback_data: b.text for row in kb_step1.inline_keyboard for b in row}
-    for t_expected in ("paper", "dark", "three3d", "story", "cinema", "cartoon"):
+    for t_expected in ("cinema", "cartoon", "true_crime"):
         cb_k = f"vid:theme:{jid_p}:{t_expected}"
         assert cb_k in step1_btns and "$" in step1_btns[cb_k]
+    for t_retired in ("paper", "dark", "three3d", "story"):
+        assert f"vid:theme:{jid_p}:{t_retired}" not in step1_btns
 
-    # Динамический расчёт цены `🎨 Мульт` показывает дефолтный $0.00 Ken Burns (без навязывания Veo $0.60 брака)
+    # Динамический расчёт цены `🎬 Кино` и `🎨 Мульт` показывает дефолтный $0.00 Ken Burns
     short_costs = vf._estimate_template_cost_tails({"voiceover_ru": " ".join(["слово"] * 35), "beats": [{}, {}, {}, {}]})
     long_costs = vf._estimate_template_cost_tails({"voiceover_ru": " ".join(["модель"] * 55), "beats": [{}, {}, {}, {}]})
-    assert short_costs["cartoon"][0] == " (~$0.19)"
-    assert long_costs["cartoon"][0] == " (~$0.20)"
+    assert short_costs["cartoon"][0] == " (~$0.19)" and short_costs["cinema"][0] == " (~$0.19)"
+    assert long_costs["cartoon"][0] == " (~$0.20)" and long_costs["cinema"][0] == " (~$0.20)"
 
-    # На Шаге 2 внутри `🎨 Мульт` по умолчанию стоит ТОЛЬКО `$0.00 · Ken Burns` (без кнопки Veo на превью)
-    kb_car_prev = vf._kb_preview_ready(jid_p, theme="cartoon", veo_est_cost_usd=0.48)
+    # На Шаге 2 для `Кино` и `Мульт` доступны ДВЕ прозрачные кнопки: статика ($0.00 · Ken Burns) И оживление сцен 1 и 4!
+    kb_car_prev = vf._kb_preview_ready(jid_p, theme="cartoon", veo_est_cost_usd=0.48, anim14_est_cost_usd=0.24)
     car_prev_cbs = {b.callback_data: b.text for row in kb_car_prev.inline_keyboard for b in row}
     assert f"vid:render_noveo:{jid_p}" in car_prev_cbs and "$0.00 · Ken Burns" in car_prev_cbs[f"vid:render_noveo:{jid_p}"]
-    assert f"vid:render:{jid_p}" not in car_prev_cbs and f"vid:upgrade_veo:{jid_p}" not in car_prev_cbs
+    assert f"vid:render_anim14:{jid_p}" in car_prev_cbs and "Оживить сцены 1 и 4" in car_prev_cbs[f"vid:render_anim14:{jid_p}"]
 
-    # На готовом MP4 без Veo доступна отдельная явная кнопка апгрейда `vid:upgrade_veo:<id>`
-    kb_car_done_nv = vf._kb_done(jid_p, has_en=False, lang="ru", can_upgrade_veo=True, veo_est_cost_usd=0.48)
+    # На готовом MP4 со статикой доступна отдельная явная кнопка `✨ Оживить сцены 1 и 4` (`vid:render_anim14:<id>`)
+    kb_car_done_nv = vf._kb_done(jid_p, has_en=False, lang="ru", can_upgrade_anim14=True, anim14_est_cost_usd=0.24)
     car_done_cbs = [b.callback_data for row in kb_car_done_nv.inline_keyboard for b in row]
-    assert f"vid:upgrade_veo:{jid_p}" in car_done_cbs and f"vid:tmenu:{jid_p}:done" in car_done_cbs
+    assert f"vid:render_anim14:{jid_p}" in car_done_cbs and f"vid:tmenu:{jid_p}:done" in car_done_cbs
 
     l_cnt = len(runner.launches)
     for t_pick, expected_btn_sub in (
-        ("dark", "12 кадров"),
         ("cinema", "кино-кадр"),
-        ("story", "Сюжет Opus"),
-        ("three3d", "3D-превью"),
         ("cartoon", "кадр"),
-        ("paper", "12 кадров"),
     ):
         await cb_handler(_FakeCQ(f"vid:theme:{jid_p}:{t_pick}"))
         assert len(runner.launches) == l_cnt  # $0.00, 0 запусков воркера на Шаге 1!
@@ -1695,7 +1693,7 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
         kb_cur = vf._kb_script_edit(jid_p, script=j_now.script_dict())
         assert any(expected_btn_sub in b.text for row in kb_cur.inline_keyboard for b in row)
 
-    # 7. Смена шаблона на Шаге 2 (`preview_ready` -> `🎨 Другой шаблон ($0 TTS)` -> `three3d`) запускает rebuild-scene без дубля MP3!
+    # 7. Смена шаблона на Шаге 2 (`preview_ready` -> `🎨 Другой шаблон ($0 TTS)` -> `cinema`) запускает rebuild-scene без дубля MP3!
     wd_p = Path(jp.work_dir)
     wd_p.mkdir(parents=True, exist_ok=True)
     (wd_p / "voice_clean_48k.wav").write_bytes(b"RIFF0000WAVE")
@@ -1704,68 +1702,69 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     await cb_handler(_FakeCQ(f"vid:tmenu:{jid_p}:prev"))
     picker_kb = edited[-1][1]
     picker_btns = {b.callback_data: b.text for row in picker_kb.inline_keyboard for b in row}
-    assert f"vid:theme:{jid_p}:three3d" in picker_btns and "($0)" in picker_btns[f"vid:theme:{jid_p}:three3d"]
     assert "$" in picker_btns[f"vid:theme:{jid_p}:cinema"]
-    assert "$" in picker_btns[f"vid:theme:{jid_p}:cartoon"]
+    assert "✅" in picker_btns[f"vid:theme:{jid_p}:cartoon"]
+    assert f"vid:theme:{jid_p}:three3d" not in picker_btns
     assert f"vid:tback:{jid_p}:prev" in picker_btns
     # Кнопка «⬅️ Назад» возвращает клавиатуру Шага 2
     await cb_handler(_FakeCQ(f"vid:tback:{jid_p}:prev"))
     back_cbs = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
-    assert f"vid:render:{jid_p}" in back_cbs and f"vid:tmenu:{jid_p}:prev" in back_cbs
+    assert any(c.startswith(f"vid:render_noveo:{jid_p}") for c in back_cbs) and f"vid:tmenu:{jid_p}:prev" in back_cbs
 
     audios_before_rb = len(bot.sent_audios)
-    await cb_handler(_FakeCQ(f"vid:theme:{jid_p}:three3d"))
+    await cb_handler(_FakeCQ(f"vid:theme:{jid_p}:cinema"))
     await _drain_bg()
-    assert (await st.get_video_job(jid_p)).theme == "three3d"
+    assert (await st.get_video_job(jid_p)).theme == "cinema"
     assert (await st.get_video_job(jid_p)).state == "preview_ready"
     steps_p = [x["step"] for x in runner.launches[l_cnt:]]
     assert steps_p and steps_p[0] == "rebuild-scene"
-    assert runner.launches[l_cnt]["request_payload"]["theme"] == "three3d"
+    assert runner.launches[l_cnt]["request_payload"]["theme"] == "cinema"
+    assert runner.launches[l_cnt]["request_payload"]["theme_switch"] is True
     assert len(bot.sent_audios) == audios_before_rb  # повторный MP3 не спамит в чат при $0 TTS ребилде сцены!
 
     # 8. Смена шаблона ПОСЛЕ рендера ролика (`state == "done"` -> `🎨 Другой шаблон ($0 TTS)` -> новый превью и отдельный MP4!)
-    (wd_p / "essayist_video_paper.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42PAPER")
-    (wd_p / "final_en.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42EN3D")
-    await st.update_video_job(jid_p, state="done", theme="three3d", mp4_path=str(wd_p / "essayist_video_paper.mp4"))
+    (wd_p / "essayist_video_cinema.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42CINEMA")
+    (wd_p / "final_en.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42ENCIN")
+    await st.update_video_job(jid_p, state="done", theme="cinema", mp4_path=str(wd_p / "essayist_video_cinema.mp4"))
     await cb_handler(_FakeCQ(f"vid:tmenu:{jid_p}:done"))
     done_picker_cbs = [b.callback_data for row in edited[-1][1].inline_keyboard for b in row]
-    assert f"vid:theme:{jid_p}:dark" in done_picker_cbs and f"vid:tback:{jid_p}:done" in done_picker_cbs
+    assert f"vid:theme:{jid_p}:cartoon" in done_picker_cbs and f"vid:tback:{jid_p}:done" in done_picker_cbs
 
     l_done = len(runner.launches)
-    await cb_handler(_FakeCQ(f"vid:theme:{jid_p}:dark"))
+    await cb_handler(_FakeCQ(f"vid:theme:{jid_p}:cartoon"))
     await _drain_bg()
     j_after_done = await st.get_video_job(jid_p)
-    assert j_after_done is not None and j_after_done.theme == "dark" and j_after_done.state == "preview_ready"
+    assert j_after_done is not None and j_after_done.theme == "cartoon" and j_after_done.state == "preview_ready"
     assert runner.launches[l_done]["step"] == "rebuild-scene"
-    assert runner.launches[l_done]["request_payload"]["theme"] == "dark"
-    # Старый EN-кэш от `three3d` бережно заархивирован в `final_en_three3d.mp4`, чтобы не перепутать шаблоны!
+    assert runner.launches[l_done]["request_payload"]["theme"] == "cartoon"
+    # Старый EN-кэш от `cinema` бережно заархивирован в `final_en_cinema.mp4`, чтобы не перепутать шаблоны!
     assert not (wd_p / "final_en.mp4").exists()
-    assert (wd_p / "final_en_three3d.mp4").is_file()
+    assert (wd_p / "final_en_cinema.mp4").is_file()
 
-    # Финальный рендер во втором шаблоне пишет в `essayist_video_<id>_dark.mp4`, не затирая старый MP4
+    # Финальный рендер во втором шаблоне пишет в отдельный файл, не затирая старый MP4
     l_ren = len(runner.launches)
-    await cb_handler(_FakeCQ(f"vid:render:{jid_p}"))
+    await cb_handler(_FakeCQ(f"vid:render_noveo:{jid_p}"))
     await _drain_bg()
     assert runner.launches[l_ren]["step"] == "render"
-    assert runner.launches[l_ren]["request_payload"]["out_mp4"].endswith(f"essayist_video_{jid_p}_dark.mp4")
-    assert (wd_p / "essayist_video_paper.mp4").is_file()
-    assert (wd_p / f"essayist_video_{jid_p}_dark.mp4").is_file()
+    assert runner.launches[l_ren]["request_payload"]["out_mp4"].endswith(f"essayist_video_{jid_p}_cartoon_noveo.mp4")
+    assert (wd_p / "essayist_video_cinema.mp4").is_file()
+    assert (wd_p / f"essayist_video_{jid_p}_cartoon_noveo.mp4").is_file()
     assert (await st.get_video_job(jid_p)).state == "done"
 
-    # 9. Обратная совместимость прямых callback `vid:lang:<id>:<lang>:<theme>` и проверки `cartoon` / `three3d` systemd-run
+    # 9. Обратная совместимость прямых callback `vid:lang:<id>:<lang>:<theme>` и проверки `render_anim14` systemd-run
     jid_c = await st.create_video_job(user_id=ADMIN_ID, source_text="Как робот переплыл океан", state="choose_format")
     await cb_handler(_FakeCQ(f"vid:lang:{jid_c}:ru:cartoon"))
     await _drain_bg()
     jc = await st.get_video_job(jid_c)
     assert jc is not None and jc.lang == "ru" and jc.theme == "cartoon" and jc.state == "script_edit"
-    kb_prev_c = vf._kb_preview_ready(jid_c, theme="cartoon", veo_est_cost_usd=0.48)
+    kb_prev_c = vf._kb_preview_ready(jid_c, theme="cartoon", veo_est_cost_usd=0.48, anim14_est_cost_usd=0.24)
     btn_txts = [b.text for row in kb_prev_c.inline_keyboard for b in row]
     assert any("$0.00 · Ken Burns" in t for t in btn_txts)
-    assert not any("Veo (~$0.48)" in t for t in btn_txts)
+    assert any("Оживить сцены 1 и 4" in t and "$0.24" in t for t in btn_txts)
     assert any("Другой шаблон ($0 TTS)" in t for t in btn_txts)
     assert any("Перерисовать кадры" in t for t in btn_txts)
 
-    # Клик `🚀 Собрать MP4 ($0.00 · Ken Burns)` запускает офлайн-рендер (`private_network=True`, `no_veo=True`, отдельный `_cartoon_noveo.mp4`)!
+    # Клик `🚀 Собрать MP4 на статике ($0.00 · Ken Burns)` запускает офлайн-рендер (`private_network=True`, `no_veo=True`, отдельный `_cartoon_noveo.mp4`)!
     await st.update_video_job(jid_c, state="preview_ready")
     l_nv = len(runner.launches)
     await cb_handler(_FakeCQ(f"vid:render_noveo:{jid_c}"))
@@ -1776,13 +1775,14 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert runner.launches[l_nv]["request_payload"]["out_mp4"].endswith(f"essayist_video_{jid_c}_cartoon_noveo.mp4")
     assert (await st.get_video_job(jid_c)).state == "done"
 
-    # А явный клик `vid:upgrade_veo:<id>` на карточке готового MP4 запускает апгрейд через Veo (`no_veo=False`)!
+    # А явный клик `vid:render_anim14:<id>` запускает выборочное оживление сцен 1 и 4 (`animate_scenes=[1, 2]`, `private_network=False`)!
     l_up = len(runner.launches)
-    await cb_handler(_FakeCQ(f"vid:upgrade_veo:{jid_c}"))
+    await cb_handler(_FakeCQ(f"vid:render_anim14:{jid_c}"))
     await _drain_bg()
     assert runner.launches[l_up]["step"] == "render"
     assert runner.launches[l_up]["private_network"] is False
-    assert runner.launches[l_up]["request_payload"]["no_veo"] is False
+    assert runner.launches[l_up]["request_payload"]["animate_scenes"] == [1, 2]
+    assert runner.launches[l_up]["request_payload"]["out_mp4"].endswith(f"essayist_video_{jid_c}_cartoon_anim14.mp4")
     cmd_c = vf.build_systemd_run_cmd(
         unit_name="essvid-99-render-1",
         step="render",
@@ -1974,7 +1974,10 @@ async def test_pavelmosk_video_tester_access_and_isolation(tmp_path: Path, monke
     # 6. Отзыв доступа (`/vrevoke @pavelmosk` или по `user_id`) мгновенно закрывает вход без дублей в таблице
     await st.set_video_tester(PAVEL_ID, False)
     rows_after_revoke = await st.list_video_testers()
-    assert len(rows_after_revoke) == 1 and rows_after_revoke[0]["enabled"] == 0
+    pavel_rows = [r for r in rows_after_revoke if r["username"] == "pavelmosk" or r["user_id"] == PAVEL_ID]
+    assert len(pavel_rows) == 1 and pavel_rows[0]["enabled"] == 0
+    gi14n_rows = [r for r in rows_after_revoke if r["username"] == "gi14n"]
+    assert len(gi14n_rows) == 1 and gi14n_rows[0]["enabled"] == 1
     ctx.sync_testers_from_rows(rows_after_revoke)
     assert not ctx.is_video_user(SimpleNamespace(id=PAVEL_ID, username="pavelmosk"))
 
@@ -2269,4 +2272,339 @@ async def test_job54_fal_422_honest_telegram_alert_and_duplicate_suppression(tmp
     await st.update_video_job(jid, state="previewing")
     await ctx._fail_to_scene_failed(bot, ADMIN_ID, jid, err_422_b)
     assert len(bot.sent_messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_stage1_dual_voice_selector_stale_card_rev_and_busy_edit_bounce(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет Stage 1:
+    1) Условную кнопку выбора голоса (`author_male` / `sister_female`): скрыта при пустом `ELEVENLABS_VOICE_ID_SISTER`,
+       видна и пробрасывает `voice_key` + `gender` в сценарист/превью при обоих заданных ID.
+    2) Защиту от устаревшей карточки превью по `rev` (`vid:render_noveo:<id>:<old_rev>` отклоняется без запуска воркера).
+    3) Отклонение текстовой правки сцены во время активного `rendering` / `previewing` без потери состояния.
+    """
+    st = store.Store(str(tmp_path / "stage1_ui.db"), str(tmp_path / "pub.jsonl"))
+    await st.init()
+    bot = FakeBot()
+    runner = FakeRunner(
+        lambda kw: {
+            "ok": True,
+            "step": kw["step"],
+            "script": {
+                "lang": "ru",
+                "voiceover_ru": "Я открыла серверный шкаф и увидела мигающий индикатор резервного шлюза.",
+                "hud_title": "ШЛЮЗ // РЕЗЕРВ",
+                "hud_tag": "СЕТИ",
+                "beats": [
+                    {"index": 1, "title": "ШКАФ", "visual": "открытая дверца серверного шкафа"},
+                    {"index": 2, "title": "ШЛЮЗ", "visual": "патч-корд в резервном порту"},
+                    {"index": 3, "title": "ЛОГ", "visual": "стрелка манометра нагрузки"},
+                    {"index": 4, "title": "ИТОГ", "visual": "зелёный тумблер питания"},
+                ],
+            },
+        }
+    )
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=runner,
+        jobs_dir=tmp_path / "jobs",
+        use_opus=False,
+    )
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    # 1) Без ELEVENLABS_VOICE_ID_SISTER кнопка голоса скрыта
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID", "voice_male_111")
+    monkeypatch.delenv("ELEVENLABS_VOICE_ID_SISTER", raising=False)
+    kb_single = vf._kb_script_edit(10, script={"beats": [{}]}, voice_key="author_male")
+    cbs_single = [b.callback_data for row in kb_single.inline_keyboard for b in row]
+    assert not any(c.startswith("vid:voice:") for c in cbs_single)
+
+    # При заданном ELEVENLABS_VOICE_ID_SISTER появляется переключатель голоса
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID_SISTER", "voice_sister_222")
+    kb_dual = vf._kb_script_edit(10, script={"beats": [{}]}, voice_key="author_male")
+    cbs_dual = [b.callback_data for row in kb_dual.inline_keyboard for b in row]
+    assert "vid:voice:10:author_male" in cbs_dual
+    assert "vid:voice:10:sister_female" in cbs_dual
+
+    jid = await st.create_video_job(
+        user_id=ADMIN_ID,
+        source_text="Резервный шлюз дата-центра",
+        state="script_edit",
+        theme="cinema",
+    )
+    await st.update_video_job(
+        jid,
+        script_json=json.dumps({
+            "lang": "ru",
+            "voiceover_ru": "Я проверил резервный шлюз.",
+            "beats": [{"index": 1, "title": "ШКАФ", "visual": "шкаф"}, {"index": 2, "title": "ИТОГ", "visual": "тумблер"}],
+        }, ensure_ascii=False),
+    )
+    cq_answers: list[str] = []
+
+    def _cq(data: str):
+        class _M:
+            chat = SimpleNamespace(id=ADMIN_ID, type="private")
+            photo = None
+            audio = None
+            video = None
+            async def edit_text(self, *a, **kw): pass
+            async def edit_reply_markup(self, *a, **kw): pass
+        return SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID, username="admin"),
+            data=data,
+            message=_M(),
+            bot=bot,
+            answer=AsyncMock(side_effect=lambda txt="", **kw: cq_answers.append(txt)),
+        )
+
+    await cb_handler(_cq(f"vid:voice:{jid}:sister_female"))
+    j_v = await st.get_video_job(jid)
+    assert j_v is not None and j_v.job_overrides().get("voice_key") == "sister_female"
+    assert j_v.script_dict().get("narrator_gender") == "female"
+
+    # 2) Защита от устаревшей карточки превью по `rev`: текущая ревизия = 3, клик со старой карточки `:2` блокируется!
+    await st.update_video_job(
+        jid,
+        state="preview_ready",
+        job_overrides_json=json.dumps({"voice_key": "sister_female", "__card_rev": "3"}),
+    )
+    l_before = len(runner.launches)
+    await cb_handler(_cq(f"vid:render_noveo:{jid}:2"))
+    assert len(runner.launches) == l_before
+    assert any("Карточка устарела" in a for a in cq_answers)
+
+    # 3) Текстовая правка `Сцена 1: ...` во время активного `rendering` вежливо отклоняется без поломки задачи
+    await st.update_video_job(jid, state="rendering")
+    m_busy = make_message(bot, text="Сцена 1: Новый кадр во время рендера", mid=505)
+    await ctx.handle_grouped_input([m_busy])
+    assert len(runner.launches) == l_before
+    assert any("дождись окончания" in a["text"].lower() for a in m_busy._answers)
+
+
+@pytest.mark.asyncio
+async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monkeypatch):
+    """Проверяет доступ и суточные квоты для `@Gi14n` + шаблон `🕵️ True Crime` за $0.00:
+    1) `@Gi14n` авто-привязывается в SQLite, выбирает `🕵️ True Crime` -> авто-голос `sister_female` + `$0` нуар-ревалидация.
+    2) При `TESTER_ALLOW_PAID_I2V=0` кнопка `✨ Оживить сцены 1 и 4` скрыта и заблокирована для тестера, но активна у `ADMIN_ID`.
+    3) Лимит `TESTER_DAILY_NANOBANANA_CAP=5` пропускает 4 кадра превью + 1 целевую правку (`5/5`), блокирует полный реролл (`5+4>5`), но оставляет бесплатный рендер MP4 (`$0.00 · Ken Burns`).
+    4) Лимит `TESTER_DAILY_VIDEO_CAP=2` разрешает правки внутри 2-го ролика, блокирует запуск 3-го ролика у тестера и не ограничивает `ADMIN_ID`.
+    """
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID", "voice_male_111")
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID_SISTER", "voice_sister_222")
+    monkeypatch.setenv("TESTER_DAILY_VIDEO_CAP", "2")
+    monkeypatch.setenv("TESTER_DAILY_NANOBANANA_CAP", "5")
+    monkeypatch.setenv("TESTER_ALLOW_PAID_I2V", "0")
+
+    st = store.Store(str(tmp_path / "gi14n.db"), str(tmp_path / "pub.jsonl"))
+    await st.init()
+    await st.seed_default_video_testers(list(vf.DEFAULT_VIDEO_TESTER_USERNAMES), note="True Crime Dzen")
+    assert "gi14n" in vf.DEFAULT_VIDEO_TESTER_USERNAMES
+
+    bot = FakeBot()
+
+    def _on_launch(kw: dict):
+        step = kw["step"]
+        wd = Path(kw["work_dir"])
+        wd.mkdir(parents=True, exist_ok=True)
+        if step == "script":
+            return {
+                "ok": True,
+                "step": "script",
+                "script": {
+                    "lang": "ru",
+                    "voiceover_ru": (
+                        "В ноябре 1896 года на камине запертого кабинета нашли три монеты. "
+                        "Дверь была заперта изнутри, а окна опечатаны сургучом. "
+                        "На замочной скважине осталась тонкая царапина от струны. "
+                        "Почему владелец ключа сам пришёл в участок через сутки?"
+                    ),
+                    "hud_title": "КАБИНЕТ // ТРИ МОНЕТЫ",
+                    "hud_tag": "АРХИВ",
+                    "beats": [
+                        {"index": 1, "title": "КАБИНЕТ", "visual": "Монеты на камине", "keyframe_prompt": "Bloody corpse near fireplace"},
+                        {"index": 2, "title": "ОКНО", "visual": "Сургучная печать", "keyframe_prompt": "Wax seal on dark window"},
+                        {"index": 3, "title": "ЗАМОК", "visual": "Царапина на скважине", "keyframe_prompt": "Brass keyhole macro"},
+                        {"index": 4, "title": "УЧАСТОК", "visual": "Силуэт под фонарём", "keyframe_prompt": "Coat silhouette in fog"},
+                    ],
+                },
+            }
+        if step in ("preview-gen", "rebuild-scene"):
+            tgt = kw["request_payload"].get("target_indices") or []
+            n_calls = len(tgt) if tgt else 4
+            (wd / "voice_clean_48k.wav").write_bytes(b"RIFF0000WAVE")
+            (wd / "preview_audio.mp3").write_bytes(b"ID3TC")
+            (wd / "contact_sheet_12.jpg").write_bytes(b"\xff\xd8\xff\xe0JFIF")
+            return {
+                "ok": True,
+                "step": step,
+                "theme": kw["request_payload"].get("theme", "true_crime"),
+                "scene_source": "true_crime_nano_banana",
+                "tts_path": str(wd / "voice_clean_48k.wav"),
+                "preview_mp3": str(wd / "preview_audio.mp3"),
+                "sheet_path": str(wd / "contact_sheet_12.jpg"),
+                "duration_s": 17.5,
+                "flux_calls": n_calls,
+                "flux_ok": n_calls,
+                "flux_cost_usd": round(n_calls * 0.0398, 4),
+                "cartoon_shots": 4,
+            }
+        if step == "preflight-sheet":
+            return {
+                "ok": True,
+                "step": "preflight-sheet",
+                "sheet_path": str(wd / "contact_sheet_12.jpg"),
+                "preflight": {"ok": True, "theme": "true_crime"},
+            }
+        if step == "render":
+            out_p = Path(kw["request_payload"]["out_mp4"])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(b"\x00\x00\x00\x18ftypmp42TC")
+            return {
+                "ok": True,
+                "step": "render",
+                "no_veo": bool(kw["request_payload"].get("no_veo", True)),
+                "mp4_path": str(out_p),
+                "render": {"duration_s": 17.5, "size_mb": 2.1, "fps": 30},
+            }
+        return {"ok": True, "step": step}
+
+    runner = FakeRunner(_on_launch)
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=runner,
+        jobs_dir=tmp_path / "jobs",
+        use_opus=False,
+        enable_vlm_qc=False,
+    )
+    ctx.sync_testers_from_rows(await st.list_video_testers())
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    async def _drain():
+        for _ in range(40):
+            await asyncio.sleep(0.01)
+            if not vf._BG_TASKS:
+                break
+        if vf._BG_TASKS:
+            await asyncio.gather(*list(vf._BG_TASKS), return_exceptions=True)
+
+    def _cq(data: str, uid: int, uname: str):
+        class _M:
+            chat = SimpleNamespace(id=uid, type="private")
+            photo = None
+            audio = None
+            video = None
+            async def edit_text(self, *a, **kw): pass
+            async def edit_caption(self, *a, **kw): pass
+            async def edit_reply_markup(self, *a, **kw): pass
+        return SimpleNamespace(
+            from_user=SimpleNamespace(id=uid, username=uname),
+            data=data,
+            message=_M(),
+            bot=bot,
+            answer=AsyncMock(),
+        )
+
+    # 1. Вход `@Gi14n` -> создание Ролика #1 -> переключение на `🕵️ True Crime` -> авто-голос `sister_female` + чистка NSFW!
+    GI14N_ID = 888414001
+    m1 = make_message(bot, text="Тайна запертого кабинета на Мойке в 1896 году", uid=GI14N_ID, mid=101)
+    m1.from_user.username = "Gi14n"
+    assert ctx.is_video_user(m1.from_user)
+    await ctx.handle_grouped_input([m1])
+    testers = await st.list_video_testers()
+    gi_row = next(r for r in testers if r["username"] == "gi14n")
+    assert gi_row["user_id"] == GI14N_ID and gi_row["enabled"] == 1
+
+    await cb_handler(_cq("vid:go:1", GI14N_ID, "Gi14n"))
+    await cb_handler(_cq("vid:lang:1:ru", GI14N_ID, "Gi14n"))
+    await _drain()
+
+    await cb_handler(_cq("vid:theme:1:true_crime", GI14N_ID, "Gi14n"))
+    j1 = await st.get_video_job(1)
+    assert j1 is not None and j1.theme == "true_crime"
+    sc1 = j1.script_dict() or {}
+    assert sc1.get("voice_key") == "sister_female"
+    assert sc1.get("narrator_gender") == "female"
+    assert "fal_nsfw_risk" in (sc1.get("pre_preview_warning_codes") or [])
+    assert "corpse" not in sc1["beats"][0]["keyframe_prompt"].lower()
+    kb_tc = vf._kb_script_edit(1, script=sc1)
+    tc_btn_texts = [b.text for row in kb_tc.inline_keyboard for b in row]
+    assert any("✅ 🎙 Сестра (Ж)" in t for t in tc_btn_texts)
+    assert any("нуар-кадра" in t for t in tc_btn_texts)
+
+    # 2. Превью Ролика #1 списывает 4 из 5 сцен Nano Banana, а кнопка платного I2V скрыта для тестера!
+    await cb_handler(_cq("vid:prev:1", GI14N_ID, "Gi14n"))
+    await _drain()
+    usage_after_p1 = await st.get_tester_daily_usage(GI14N_ID)
+    assert usage_after_p1["videos_used"] == 1 and usage_after_p1["scenes_used"] == 4
+    photo_kb = bot.sent_photos[-1]["reply_markup"]
+    photo_cbs = [b.callback_data for row in photo_kb.inline_keyboard for b in row]
+    assert any(c.startswith("vid:render_noveo:1") for c in photo_cbs)
+    assert not any(c.startswith("vid:render_anim14:1") for c in photo_cbs)
+
+    # Прямой клик по `vid:render_anim14:1` у внешнего тестера отклоняется за $0.00 (а у ADMIN_ID кнопка видна)
+    l_cnt_i2v = len(runner.launches)
+    await cb_handler(_cq("vid:render_anim14:1", GI14N_ID, "Gi14n"))
+    assert len(runner.launches) == l_cnt_i2v
+    assert "платное I2V-оживление отключено" in bot.sent_messages[-1]["text"]
+    kb_admin_prev = vf._kb_preview_ready(1, theme="true_crime", allow_paid_i2v=ctx._allow_paid_i2v_for_user(ADMIN_ID))
+    assert any(b.callback_data.startswith("vid:render_anim14:1") for row in kb_admin_prev.inline_keyboard for b in row)
+
+    # 3. Целевая правка 1 сцены (`4 + 1 = 5 <= 5`) проходит, а полный реролл 4 кадров (`5 + 4 > 5`) блокируется!
+    m_sc_edit = make_message(bot, text="Сцена 2: Старинный ключ и сургучная печать на зелёном сукне", uid=GI14N_ID, mid=102)
+    m_sc_edit.from_user.username = "Gi14n"
+    await ctx.handle_grouped_input([m_sc_edit])
+    await _drain()
+    usage_after_ed = await st.get_tester_daily_usage(GI14N_ID)
+    assert usage_after_ed["scenes_used"] == 5
+
+    l_before_rscene = len(runner.launches)
+    rev_cur = vf._get_card_rev(await st.get_video_job(1))
+    await cb_handler(_cq(f"vid:rscene:1:{rev_cur}", GI14N_ID, "Gi14n"))
+    assert len(runner.launches) == l_before_rscene
+    assert "лимит сцен Nano Banana" in bot.sent_messages[-1]["text"]
+
+    # При исчерпанном лимите сцен сборка MP4 за $0.00 (Ken Burns) по-прежнему работает!
+    await cb_handler(_cq(f"vid:render_noveo:1:{rev_cur}", GI14N_ID, "Gi14n"))
+    await _drain()
+    assert (await st.get_video_job(1)).state == "done"
+
+    # 4. Ролик #2 проходит (и текстовая правка внутри Ролика #2 разрешена), а Ролик #3 блокируется по `TESTER_DAILY_VIDEO_CAP=2`!
+    m2 = make_message(bot, text="/v Дело об исчезнувшем саквояже на Николаевском вокзале", uid=GI14N_ID, mid=103)
+    m2.from_user.username = "Gi14n"
+    await ctx.handle_grouped_input([m2])
+    await _drain()
+    assert (await st.get_video_job(2)).state == "script_edit"
+    # Текстовая правка текущего 2-го ролика НЕ блокируется (`exclude_job_id=2` видит только 1 другой ролик < 2)
+    m2_edit = make_message(bot, text="Сделай финальный вопрос острее", uid=GI14N_ID, mid=104)
+    m2_edit.from_user.username = "Gi14n"
+    await ctx.handle_grouped_input([m2_edit])
+    await _drain()
+    assert (await st.get_video_job(2)).state == "script_edit"
+
+    l_before_v3 = len(runner.launches)
+    m3 = make_message(bot, text="/v Третья история за день сверх лимита", uid=GI14N_ID, mid=105)
+    m3.from_user.username = "Gi14n"
+    await ctx.handle_grouped_input([m3])
+    await _drain()
+    assert len(runner.launches) == l_before_v3
+    assert "2 из 2" in bot.sent_messages[-1]["text"]
+
+    # Суперадмин (`ADMIN_ID`) не ограничен суточными лимитами тестеров
+    for adm_i in range(3):
+        m_adm = make_message(bot, text=f"/v Админский ролик #{adm_i}", uid=ADMIN_ID, mid=200 + adm_i)
+        await ctx.handle_grouped_input([m_adm])
+        await _drain()
+    assert len([j for j in runner.launches if j["step"] == "script"]) >= 6
+
+
 

@@ -70,6 +70,7 @@ class Draft:
 
 VIDEO_BUSY_STATES = ("scripting", "previewing", "revoicing", "rendering", "dubbing_en")
 VIDEO_EDITABLE_STATES = ("script_edit", "preview_ready", "needs_source_text")
+_ALLOWED_VIDEO_THEMES = ("dark", "paper", "cinema", "story", "cartoon", "three3d", "true_crime")
 
 
 def extract_concept_passport_dict(script_json: dict | None) -> dict[str, str]:
@@ -955,7 +956,7 @@ class Store:
             scene_source=str(d.get("scene_source") or ""),
             tts_model=str(d.get("tts_model") or "eleven_multilingual_v2"),
             lang=("en" if str(d.get("lang") or "ru").strip().lower() == "en" else "ru"),
-            theme=(str(d.get("theme") or "dark").strip().lower() if str(d.get("theme") or "dark").strip().lower() in ("dark", "paper", "cinema", "story", "cartoon", "three3d") else "dark"),
+            theme=(str(d.get("theme") or "dark").strip().lower() if str(d.get("theme") or "dark").strip().lower() in _ALLOWED_VIDEO_THEMES else "dark"),
         )
 
     async def create_video_job(
@@ -974,7 +975,7 @@ class Store:
     ) -> int:
         now = _now()
         lang_norm = "en" if str(lang or "ru").strip().lower() == "en" else "ru"
-        theme_norm = str(theme or "dark").strip().lower() if str(theme or "dark").strip().lower() in ("dark", "paper", "cinema", "story", "cartoon", "three3d") else "dark"
+        theme_norm = str(theme or "dark").strip().lower() if str(theme or "dark").strip().lower() in _ALLOWED_VIDEO_THEMES else "dark"
         media_json = json.dumps(list(media_paths or []), ensure_ascii=False)
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")
@@ -1206,6 +1207,54 @@ class Store:
                 "SELECT key, username, user_id, enabled, note, granted_at FROM video_testers ORDER BY granted_at ASC"
             )).fetchall()
         return [dict(r) for r in rows]
+
+    async def get_tester_daily_usage(
+        self,
+        user_id: int,
+        *,
+        day_prefix: str | None = None,
+        exclude_job_id: int | None = None,
+    ) -> dict[str, int | str]:
+        """Считает дневной расход внешнего тестера за UTC-сутки (`videos_used`, `scenes_used`)."""
+        if day_prefix:
+            day_dt = datetime.strptime(str(day_prefix).strip()[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        else:
+            day_dt = datetime.now(timezone.utc)
+        day_s = day_dt.strftime("%Y-%m-%d")
+        next_day_s = (day_dt + timedelta(days=1)).strftime("%Y-%m-%d")
+        since_ts = f"{day_s} 00:00:00"
+        until_ts = f"{next_day_s} 00:00:00"
+
+        excl_clause = " AND id != ?" if exclude_job_id is not None else ""
+        v_params: tuple = (
+            (int(user_id), since_ts, until_ts, int(exclude_job_id))
+            if exclude_job_id is not None
+            else (int(user_id), since_ts, until_ts)
+        )
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            v_row = await (await db.execute(
+                "SELECT COUNT(*) FROM video_jobs "
+                "WHERE user_id=? AND created_at >= ? AND created_at < ?"
+                + excl_clause +
+                " AND ("
+                "state NOT IN ('choose_format', 'choose_lang', 'choose_essay_channel', 'routed_essay', 'cancelled') "
+                "OR COALESCE(cost_usd, 0.0) > 0 OR tts_path != '' OR mp4_path != ''"
+                ")",
+                v_params,
+            )).fetchone()
+            s_row = await (await db.execute(
+                "SELECT COUNT(*) FROM essay_costs "
+                "WHERE user_id=? AND kind='video_flux' "
+                "AND (ok=1 OR COALESCE(cost_usd, 0.0) > 0) "
+                "AND created_at >= ? AND created_at < ?",
+                (int(user_id), since_ts, until_ts),
+            )).fetchone()
+        return {
+            "day": day_s,
+            "videos_used": int(v_row[0] or 0) if v_row else 0,
+            "scenes_used": int(s_row[0] or 0) if s_row else 0,
+        }
 
     # ------------------------------------------------ WP9: Ручной трекер публикаций и метрик удержания
     async def upsert_video_publication(

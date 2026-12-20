@@ -49,3 +49,4 @@ twidgest.db-wal
 publish_log.jsonl
 *.jsonl
 video_jobs/
+assets/characters/
