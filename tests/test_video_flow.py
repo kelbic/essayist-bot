@@ -2390,16 +2390,21 @@ async def test_stage1_dual_voice_selector_stale_card_rev_and_busy_edit_bounce(
 @pytest.mark.asyncio
 async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monkeypatch):
     """Проверяет доступ и суточные квоты для `@Gi14n` + шаблон `🕵️ True Crime` за $0.00:
-    1) `@Gi14n` авто-привязывается в SQLite, выбирает `🕵️ True Crime` -> авто-голос `sister_female` + `$0` нуар-ревалидация.
-    2) При `TESTER_ALLOW_PAID_I2V=0` кнопка `✨ Оживить сцены 1 и 4` скрыта и заблокирована для тестера, но активна у `ADMIN_ID`.
-    3) Лимит `TESTER_DAILY_NANOBANANA_CAP=5` пропускает 4 кадра превью + 1 целевую правку (`5/5`), блокирует полный реролл (`5+4>5`), но оставляет бесплатный рендер MP4 (`$0.00 · Ken Burns`).
-    4) Лимит `TESTER_DAILY_VIDEO_CAP=2` разрешает правки внутри 2-го ролика, блокирует запуск 3-го ролика у тестера и не ограничивает `ADMIN_ID`.
+    1) `@Gi14n` авто-привязывается в SQLite (и поддерживается `VIDEO_ALLOWED_USERS` по числовому `user_id`), выбирает `🕵️ True Crime` -> авто-голос `sister_female` + `$0` нуар-ревалидация.
+    2) По умолчанию (`TESTER_ALLOW_PAID_I2V=1`, `DEFAULT_TESTER_DAILY_NANOBANANA_CAP=40`) НИКАКИЕ кнопки качества не скрыты: тестеру доступен боевой рендер `✨ Оживить сцены 1 и 4 + MP4` на Muse, выбор голоса и поцелевая правка кадров.
+    3) Лимит `TESTER_DAILY_NANOBANANA_CAP` (в тесте `=5`, в проде `=40`) пропускает 4 кадра превью + 1 целевую правку (`5/5`), блокирует полный реролл (`5+4>5`), но оставляет рендер MP4.
+    4) Лимит `TESTER_DAILY_VIDEO_CAP` (в тесте `=2`, в проде `=10`) разрешает правки внутри 2-го ролика, блокирует запуск 3-го ролика у тестера и не ограничивает `ADMIN_ID`.
     """
+    assert vf.DEFAULT_TESTER_DAILY_VIDEO_CAP == 10
+    assert vf.DEFAULT_TESTER_DAILY_NANOBANANA_CAP == 40
+    monkeypatch.delenv("TESTER_ALLOW_PAID_I2V", raising=False)
+    assert vf._is_tester_paid_i2v_allowed() is True
+
     monkeypatch.setenv("ELEVENLABS_VOICE_ID", "voice_male_111")
     monkeypatch.setenv("ELEVENLABS_VOICE_ID_SISTER", "voice_sister_222")
     monkeypatch.setenv("TESTER_DAILY_VIDEO_CAP", "2")
     monkeypatch.setenv("TESTER_DAILY_NANOBANANA_CAP", "5")
-    monkeypatch.setenv("TESTER_ALLOW_PAID_I2V", "0")
+    monkeypatch.setenv("VIDEO_ALLOWED_USERS", "999111222")
 
     st = store.Store(str(tmp_path / "gi14n.db"), str(tmp_path / "pub.jsonl"))
     await st.init()
@@ -2541,7 +2546,10 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     assert any("✅ 🎙 Сестра (Ж)" in t for t in tc_btn_texts)
     assert any("нуар-кадра" in t for t in tc_btn_texts)
 
-    # 2. Превью Ролика #1 списывает 4 из 5 сцен Nano Banana, а кнопка платного I2V скрыта для тестера!
+    # Доступ по числовому `user_id` через `VIDEO_ALLOWED_USERS` также работает сразу без username
+    assert ctx.is_video_user(SimpleNamespace(id=999111222, username=None))
+
+    # 2. Превью Ролика #1 списывает 4 из 5 сцен Nano Banana, а кнопка `✨ Оживить сцены 1 и 4 + MP4` ОТКРЫТА для тестера!
     await cb_handler(_cq("vid:prev:1", GI14N_ID, "Gi14n"))
     await _drain()
     usage_after_p1 = await st.get_tester_daily_usage(GI14N_ID)
@@ -2549,15 +2557,7 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     photo_kb = bot.sent_photos[-1]["reply_markup"]
     photo_cbs = [b.callback_data for row in photo_kb.inline_keyboard for b in row]
     assert any(c.startswith("vid:render_noveo:1") for c in photo_cbs)
-    assert not any(c.startswith("vid:render_anim14:1") for c in photo_cbs)
-
-    # Прямой клик по `vid:render_anim14:1` у внешнего тестера отклоняется за $0.00 (а у ADMIN_ID кнопка видна)
-    l_cnt_i2v = len(runner.launches)
-    await cb_handler(_cq("vid:render_anim14:1", GI14N_ID, "Gi14n"))
-    assert len(runner.launches) == l_cnt_i2v
-    assert "платное I2V-оживление отключено" in bot.sent_messages[-1]["text"]
-    kb_admin_prev = vf._kb_preview_ready(1, theme="true_crime", allow_paid_i2v=ctx._allow_paid_i2v_for_user(ADMIN_ID))
-    assert any(b.callback_data.startswith("vid:render_anim14:1") for row in kb_admin_prev.inline_keyboard for b in row)
+    assert any(c.startswith("vid:render_anim14:1") for c in photo_cbs)
 
     # 3. Целевая правка 1 сцены (`4 + 1 = 5 <= 5`) проходит, а полный реролл 4 кадров (`5 + 4 > 5`) блокируется!
     m_sc_edit = make_message(bot, text="Сцена 2: Старинный ключ и сургучная печать на зелёном сукне", uid=GI14N_ID, mid=102)
@@ -2573,9 +2573,12 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     assert len(runner.launches) == l_before_rscene
     assert "лимит сцен Nano Banana" in bot.sent_messages[-1]["text"]
 
-    # При исчерпанном лимите сцен сборка MP4 за $0.00 (Ken Burns) по-прежнему работает!
-    await cb_handler(_cq(f"vid:render_noveo:1:{rev_cur}", GI14N_ID, "Gi14n"))
+    # Тестовому пользователю доступен полный боевой рендер `✨ Оживить сцены 1 и 4 + MP4` (`vid:render_anim14`)!
+    l_before_anim14 = len(runner.launches)
+    await cb_handler(_cq(f"vid:render_anim14:1:{rev_cur}", GI14N_ID, "Gi14n"))
     await _drain()
+    assert runner.launches[l_before_anim14]["step"] == "render"
+    assert runner.launches[l_before_anim14]["request_payload"]["animate_scenes"] == [1, 4]
     assert (await st.get_video_job(1)).state == "done"
 
     # 4. Ролик #2 проходит (и текстовая правка внутри Ролика #2 разрешена), а Ролик #3 блокируется по `TESTER_DAILY_VIDEO_CAP=2`!
@@ -2605,6 +2608,12 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
         await ctx.handle_grouped_input([m_adm])
         await _drain()
     assert len([j for j in runner.launches if j["step"] == "script"]) >= 6
+
+    # Аварийный флаг `TESTER_ALLOW_PAID_I2V=0` также работает, если понадобится временно выключить платный I2V у тестеров
+    monkeypatch.setenv("TESTER_ALLOW_PAID_I2V", "0")
+    assert vf._is_tester_paid_i2v_allowed() is False
+    kb_off = vf._kb_preview_ready(1, theme="true_crime", allow_paid_i2v=ctx._allow_paid_i2v_for_user(GI14N_ID))
+    assert not any(b.callback_data.startswith("vid:render_anim14:") for row in kb_off.inline_keyboard for b in row)
 
 
 

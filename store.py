@@ -1250,10 +1250,18 @@ class Store:
                 "AND created_at >= ? AND created_at < ?",
                 (int(user_id), since_ts, until_ts),
             )).fetchone()
+            i2v_row = await (await db.execute(
+                "SELECT COUNT(*) FROM essay_costs "
+                "WHERE user_id=? AND kind='video_veo' "
+                "AND COALESCE(cost_usd, 0.0) > 0 "
+                "AND created_at >= ? AND created_at < ?",
+                (int(user_id), since_ts, until_ts),
+            )).fetchone()
         return {
             "day": day_s,
             "videos_used": int(v_row[0] or 0) if v_row else 0,
             "scenes_used": int(s_row[0] or 0) if s_row else 0,
+            "i2v_renders_used": int(i2v_row[0] or 0) if i2v_row else 0,
         }
 
     # ------------------------------------------------ WP9: Ручной трекер публикаций и метрик удержания

@@ -69,7 +69,8 @@ FALLBACK_TTS_MODEL = "eleven_v4"
 DEFAULT_VIDEO_TESTER_USERNAMES: tuple[str, ...] = ("pavelmosk", "gi14n")
 _ACTIVE_NB_THEMES: tuple[str, ...] = ("cinema", "cartoon", "true_crime")
 DEFAULT_TESTER_DAILY_VIDEO_CAP = 10
-DEFAULT_TESTER_DAILY_NANOBANANA_CAP = 20
+DEFAULT_TESTER_DAILY_NANOBANANA_CAP = 40
+DEFAULT_TESTER_DAILY_I2V_RENDERS_CAP = 20
 MAX_TESTER_VOICE_REROLLS_PER_JOB = 3
 
 
@@ -745,8 +746,17 @@ def _get_tester_daily_nanobanana_cap() -> int:
         return DEFAULT_TESTER_DAILY_NANOBANANA_CAP
 
 
+def _get_tester_daily_i2v_renders_cap() -> int:
+    raw = str(_get_video_env().get("TESTER_DAILY_I2V_RENDERS_CAP", DEFAULT_TESTER_DAILY_I2V_RENDERS_CAP)).strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return DEFAULT_TESTER_DAILY_I2V_RENDERS_CAP
+
+
 def _is_tester_paid_i2v_allowed() -> bool:
-    raw = str(_get_video_env().get("TESTER_ALLOW_PAID_I2V", "0") or "0").strip().lower()
+    val = _get_video_env().get("TESTER_ALLOW_PAID_I2V")
+    raw = str("1" if val is None or not str(val).strip() else val).strip().lower()
     return raw in ("1", "true", "yes", "on")
 
 
@@ -1361,14 +1371,20 @@ class VideoFlowContext:
     _mg_buffers: dict[str, _MediaGroupBuffer] = field(default_factory=dict)
     _recent_error_alerts: dict[tuple[int, str], float] = field(default_factory=dict)
 
+    def _merged_env_allowed_users(self) -> tuple[set[int], set[str]]:
+        raw_os = os.environ.get("VIDEO_ALLOWED_USERS", "")
+        raw_vf = str(_get_video_env().get("VIDEO_ALLOWED_USERS", "") or "")
+        combined = f"{raw_os},{raw_vf}".strip(",")
+        return _parse_video_allowed_env(combined)
+
     def __post_init__(self) -> None:
-        env_ids, env_names = _parse_video_allowed_env(os.environ.get("VIDEO_ALLOWED_USERS", ""))
+        env_ids, env_names = self._merged_env_allowed_users()
         self.allowed_user_ids.update(env_ids)
         self.allowed_usernames.update(env_names)
 
     def sync_testers_from_rows(self, rows: list[dict[str, Any]]) -> None:
-        """Синхронизирует in-memory whitelist с таблицей `video_testers` (без рестарта бота)."""
-        env_ids, env_names = _parse_video_allowed_env(os.environ.get("VIDEO_ALLOWED_USERS", ""))
+        """Синхронизирует in-memory whitelist с таблицей `video_testers` и `VIDEO_ALLOWED_USERS` (без рестарта бота)."""
+        env_ids, env_names = self._merged_env_allowed_users()
         new_ids: set[int] = set(env_ids)
         new_names: set[str] = set(env_names)
         for r in rows or []:
@@ -3153,12 +3169,23 @@ class VideoFlowContext:
         pre_j = await self.st.get_video_job(job_id)
         anim_req_chk = [int(x) for x in (animate_scenes or []) if int(x) > 0] if animate_scenes is not None else None
         wants_paid_i2v = bool(anim_req_chk) if anim_req_chk is not None else (not bool(no_veo))
-        if pre_j is not None and wants_paid_i2v and not self._allow_paid_i2v_for_user(pre_j.user_id):
-            await bot.send_message(
-                chat_id,
-                "ℹ️ В тестовом доступе платное I2V-оживление отключено — собери MP4 за $0.00 на статике (Ken Burns).",
-            )
-            return False
+        if pre_j is not None and wants_paid_i2v and not self._is_superadmin(pre_j.user_id):
+            if not self._allow_paid_i2v_for_user(pre_j.user_id):
+                await bot.send_message(
+                    chat_id,
+                    "ℹ️ В тестовом доступе платное I2V-оживление отключено — собери MP4 за $0.00 на статике (Ken Burns).",
+                )
+                return False
+            i2v_cap = _get_tester_daily_i2v_renders_cap()
+            if i2v_cap > 0:
+                usage_i2v = await self.st.get_tester_daily_usage(pre_j.user_id)
+                if int(usage_i2v.get("i2v_renders_used") or 0) >= i2v_cap:
+                    await bot.send_message(
+                        chat_id,
+                        f"⏳ Достигнут суточный лимит платных I2V-оживлений ({usage_i2v['i2v_renders_used']}/{i2v_cap}) — "
+                        f"сборка MP4 на статике ($0.00 · Ken Burns) по-прежнему доступна.",
+                    )
+                    return False
         if pre_j is not None:
             vlm_blocked, vlm_issues = _vlm_gate_state(pre_j)
             if vlm_blocked and not force_vlm_override:
