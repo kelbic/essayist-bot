@@ -2943,7 +2943,7 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
             script_payloads.append(dict(req))
             n_sc = int(req.get("n_scenes") or 4)
             vk = str(req.get("voice_key") or "author_male")
-            pver = str(req.get("prompt_version") or ("v3_story6_arc" if n_sc == 6 else "v3_director"))
+            pver = str(req.get("prompt_version") or ("v4_story6_intrigue" if n_sc == 6 else "v4_director_intrigue"))
             return {
                 "ok": True,
                 "step": "script",
@@ -3003,7 +3003,7 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
 
     assert script_payloads[-1]["voice_key"] == "sister_female"
     assert script_payloads[-1]["n_scenes"] == 4
-    assert script_payloads[-1]["prompt_version"] == "v3_director"
+    assert script_payloads[-1]["prompt_version"] == "v4_director_intrigue"
 
     # На карточке Шага 1 есть переключатель `[✅ ⚡ ~22с (4 сц.) | 📖 ~40с (6 сц.)]`
     j1 = await st.get_video_job(1)
@@ -3017,7 +3017,7 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     await cb_handler(_cq("vid:scenes:1:6", GI_UID, "Gi14n"))
     await _drain_bg()
     assert script_payloads[-1]["n_scenes"] == 6
-    assert script_payloads[-1]["prompt_version"] == "v3_story6_arc"
+    assert script_payloads[-1]["prompt_version"] == "v4_story6_intrigue"
     assert script_payloads[-1]["voice_key"] == "sister_female"
 
     j1_6 = await st.get_video_job(1)
@@ -3043,7 +3043,7 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     await _drain_bg()
     assert script_payloads[-1]["voice_key"] == "sister_female"
     assert script_payloads[-1]["n_scenes"] == 6
-    assert script_payloads[-1]["prompt_version"] == "v3_story6_arc"
+    assert script_payloads[-1]["prompt_version"] == "v4_story6_intrigue"
 
     # Если `@Gi14n` вручную переключает голос на `author_male`, её выбор запоминается в следующих роликах
     await cb_handler(_cq("vid:voice:2:author_male", GI_UID, "Gi14n"))
@@ -3072,11 +3072,227 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     assert len(script_payloads) == launches_pre_pv + 1
     assert script_payloads[-1]["voice_key"] == "author_male"
     assert script_payloads[-1]["n_scenes"] == 6
-    assert script_payloads[-1]["prompt_version"] == "v3_story6_arc"
+    assert script_payloads[-1]["prompt_version"] == "v4_story6_intrigue"
     # И на следующей карточке выбора длины у `@pavelmosk` его выбор `6` помечен `⭐`
     kb_len_saved = vf._kb_choose_length(99, preferred_scenes=(await st.get_video_user_prefs(PAVEL_UID))["preferred_scenes"])
     len_btn_txts = [b.text for row in kb_len_saved.inline_keyboard for b in row]
     assert any(t.startswith("⭐ ") and "6 сцен" in t for t in len_btn_txts)
+
+
+@pytest.mark.asyncio
+async def test_post_render_voice_swap_and_density_hint_card(tmp_path: Path, monkeypatch):
+    """Проверяет:
+    1) Мягкую подсказку `Плотность сюжета` на карточке Шага 1 при `target_scenes=6` и `recommended_scenes=4`.
+    2) Кнопку смены голоса (`мужской <-> женский`) ПОСЛЕ финального рендера MP4 (`done`) и на `preview_ready`:
+       переозвучивает через `revoice` с новым `voice_key` и автоматически пересобирает MP4 в том же режиме анимации
+       (`anim:1,2,4,6`) за `$0.00` на кадры/I2V, сохраняя липкий `preferred_voice` за пользователем.
+    """
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID", "voice_male_111")
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID_SISTER", "voice_sister_222")
+
+    # 1. Подсказка плотности на карточке Шага 1
+    card_6_on_4 = vf._format_script_card(
+        10,
+        {
+            "lang": "ru",
+            "theme": "cinema",
+            "target_scenes": 6,
+            "recommended_scenes": 4,
+            "hud_title": "РИО // ВЕРТОЛЁТ",
+            "voiceover_ru": "Короткая байка про полёт на вертолёте.",
+            "beats": [{"index": i, "title": f"С{i}", "visual": f"Кадр {i}"} for i in range(1, 7)],
+        },
+    )
+    assert "Плотность сюжета:" in card_6_on_4 and "⚡ ~22с (4 сц.)" in card_6_on_4
+
+    card_6_on_6 = vf._format_script_card(
+        10,
+        {
+            "lang": "ru",
+            "theme": "cinema",
+            "target_scenes": 6,
+            "recommended_scenes": 6,
+            "hud_title": "АРХИВ // ДЕЛО",
+            "voiceover_ru": "Многоходовая история с двумя поворотами.",
+            "beats": [{"index": i, "title": f"С{i}", "visual": f"Кадр {i}"} for i in range(1, 7)],
+        },
+    )
+    assert "Плотность сюжета:" not in card_6_on_6
+
+    # 2. Смена голоса после финального рендера (`done` -> `revoice` -> авто-`render` с сохранением `anim:1,2,4,6`)
+    st = store.Store(str(tmp_path / "swap_voice.db"), str(tmp_path / "pub.jsonl"))
+    await st.init()
+    bot = FakeBot()
+
+    def _on_launch(kw: dict):
+        step = kw["step"]
+        wd = Path(kw["work_dir"])
+        req = kw["request_payload"]
+        if step == "revoice":
+            (wd / "voice_clean_48k.wav").write_bytes(b"RIFFNEWVOICE")
+            (wd / "preview_audio.mp3").write_bytes(b"ID3NEWVOICE")
+            return {
+                "ok": True,
+                "step": "revoice",
+                "mode": req.get("revoice_mode", "voice_swap"),
+                "tts_path": str(wd / "voice_clean_48k.wav"),
+                "preview_mp3": str(wd / "preview_audio.mp3"),
+                "duration_s": 39.4,
+                "tts_chars": 420,
+                "cost_usd": 0.05,
+                "job_overrides": req.get("job_overrides") or {},
+            }
+        if step == "render":
+            out_p = Path(req["out_mp4"])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(b"\x00\x00\x00\x18ftypmp42REVOICED")
+            return {
+                "ok": True,
+                "step": "render",
+                "no_veo": bool(req.get("no_veo", False)),
+                "mp4_path": str(out_p),
+                "veo_cost_usd": 0.0,
+                "veo_billable_sec": 0,
+                "render": {"duration_s": 39.4, "size_mb": 4.2, "fps": 30},
+            }
+        return {"ok": True, "step": step}
+
+    runner = FakeRunner(_on_launch)
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=runner,
+        jobs_dir=tmp_path / "jobs_swap",
+        use_opus=False,
+    )
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    jid = await st.create_video_job(
+        user_id=ADMIN_ID,
+        source_text="Парадокс Ферми",
+        state="done",
+        lang="ru",
+        theme="cartoon",
+    )
+    wd = ctx.make_work_dir(jid)
+    prev_mp4 = wd / f"essayist_video_{jid}_cartoon_rhythm.mp4"
+    prev_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42ORIG")
+    shots6 = [
+        {"index": i, "t0": (i - 1) * 6.5, "t1": i * 6.5, "veo_duration": "4s", "veo_seconds": 4, "keyframe_path": str(wd / f"kf_{i}.jpg")}
+        for i in range(1, 7)
+    ]
+    for s in shots6:
+        Path(s["keyframe_path"]).write_bytes(b"\xff\xd8\xffJPEG")
+    (wd / "story_data.json").write_text(
+        json.dumps(
+            {
+                "theme": "cartoon",
+                "lang": "ru",
+                "duration_s": 41.7,
+                "cartoon_plan": {
+                    "shots": shots6,
+                    "rhythm_indices": [1, 2, 4, 6],
+                    "last_render_mode": "anim:1,2,4,6",
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    await st.update_video_job(
+        jid,
+        work_dir=str(wd),
+        mp4_path=str(prev_mp4),
+        script_json=json.dumps(
+            {
+                "lang": "ru",
+                "theme": "cartoon",
+                "target_scenes": 6,
+                "voice_key": "sister_female",
+                "narrator_gender": "female",
+                "voiceover_ru": "Машины могли бы заполнить галактику, но небо молчит.",
+                "beats": [{"index": i, "title": f"С{i}", "visual": f"Кадр {i}"} for i in range(1, 7)],
+            },
+            ensure_ascii=False,
+        ),
+        job_overrides_json=json.dumps({"voice_key": "sister_female", "target_scenes": 6, "__card_rev": "2"}),
+    )
+
+    # На готовом MP4 с женским голосом есть кнопка `🎙 Озвучить мужским (~$0.06 TTS, $0 кадры)`
+    kb_done_f = vf._kb_done(jid, lang="ru", n_shots=6, rev=2, voice_key="sister_female")
+    done_btns = {b.callback_data: b.text for row in kb_done_f.inline_keyboard for b in row}
+    assert f"vid:swapvoice:{jid}:author_male:2" in done_btns
+    assert "Озвучить мужским" in done_btns[f"vid:swapvoice:{jid}:author_male:2"]
+
+    class _M:
+        chat = SimpleNamespace(id=ADMIN_ID, type="private")
+        photo = None
+        audio = None
+        video = None
+        async def edit_text(self, *a, **kw): pass
+        async def edit_reply_markup(self, *a, **kw): pass
+
+    cq_swap = SimpleNamespace(
+        from_user=SimpleNamespace(id=ADMIN_ID, username="admin"),
+        data=f"vid:swapvoice:{jid}:author_male:2",
+        message=_M(),
+        bot=bot,
+        answer=AsyncMock(),
+    )
+    await cb_handler(cq_swap)
+    await _drain_bg()
+
+    # Запустились ровно 2 шага: `revoice` (с `author_male`) -> `render` (с сохранением `animate_scenes=[1, 2, 4, 6]`, 0 вызовов Nano Banana!)
+    assert [x["step"] for x in runner.launches] == ["revoice", "render"]
+    assert runner.launches[0]["request_payload"]["voice_key"] == "author_male"
+    assert runner.launches[1]["request_payload"]["no_veo"] is False
+    assert runner.launches[1]["request_payload"]["animate_scenes"] == [1, 2, 4, 6]
+
+    j_after = await st.get_video_job(jid)
+    assert j_after is not None and j_after.state == "done"
+    assert j_after.job_overrides().get("voice_key") == "author_male"
+    assert (await st.get_video_user_prefs(ADMIN_ID))["preferred_voice"] == "author_male"
+    assert len(bot.sent_videos) == 1
+    # А на новом MP4 с мужским голосом кнопка предлагает обратное переключение — `🎙 Озвучить женским`!
+    new_vid_kb = bot.sent_videos[-1]["reply_markup"]
+    new_done_cbs = [b.callback_data for row in new_vid_kb.inline_keyboard for b in row]
+    assert any(c.startswith(f"vid:swapvoice:{jid}:sister_female:") for c in new_done_cbs)
+
+    # 3. `last_render_mode == "no_veo"` распознаётся как статика (`no_veo=True`),
+    #    а при сбое `revoice` на `done` голос в БД НЕ перезаписывается и пользователю возвращается клавиатура `_kb_done`!
+    sd_noveo = {"cartoon_plan": {"last_render_mode": "no_veo", "shots": [{"index": 1}]}}
+    (wd / "story_data.json").write_text(json.dumps(sd_noveo), encoding="utf-8")
+    j_cur_done = await st.get_video_job(jid)
+    assert ctx._infer_previous_render_animation(j_cur_done) == (True, [])
+
+    def _on_fail_revoice(kw):
+        if kw["step"] == "revoice":
+            return {"ok": False, "step": "revoice", "error": "ElevenLabs 503"}
+        return {"ok": True}
+
+    runner.handler_fn = _on_fail_revoice
+    rev_now = vf._get_card_rev(j_cur_done)
+    cq_fail = SimpleNamespace(
+        from_user=SimpleNamespace(id=ADMIN_ID, username="admin"),
+        data=f"vid:swapvoice:{jid}:sister_female:{rev_now}",
+        message=_M(),
+        bot=bot,
+        answer=AsyncMock(),
+    )
+    await cb_handler(cq_fail)
+    await _drain_bg()
+
+    j_rb = await st.get_video_job(jid)
+    assert j_rb is not None and j_rb.state == "done"
+    assert j_rb.job_overrides().get("voice_key") == "author_male"
+    assert j_rb.script_dict().get("voice_key") == "author_male"
+    last_msg_kb = bot.sent_messages[-1].get("reply_markup")
+    assert last_msg_kb is not None
+    rb_cbs = [b.callback_data for row in last_msg_kb.inline_keyboard for b in row]
+    assert any(c.startswith(f"vid:swapvoice:{jid}:sister_female:") for c in rb_cbs)
 
 
 

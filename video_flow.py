@@ -1228,6 +1228,7 @@ def _kb_preview_ready(
     vlm_fail: bool = False,
     rev: int = 0,
     allow_paid_i2v: bool = True,
+    voice_key: str = "author_male",
 ) -> InlineKeyboardMarkup:
     cur_theme = _norm_theme(theme)
     rev_suf = f":{int(rev)}" if int(rev) > 0 else ""
@@ -1235,6 +1236,15 @@ def _kb_preview_ready(
     eff_n = max(1, int(n_shots or 4))
     eff_rhy_idxs = _compute_preset_indices_local(eff_n, "rhythm")
     eff_k = int(rhythm_count) if int(rhythm_count or 0) > 0 else len(eff_rhy_idxs)
+    try:
+        ib_pr = _get_image_backend()
+        dual_voices_pr = bool(ib_pr.has_dual_voices_configured())
+        cur_vk_pr = str(ib_pr.get_voice_profile(voice_key, theme=cur_theme)["key"]) if dual_voices_pr else "author_male"
+    except Exception:
+        dual_voices_pr = False
+        cur_vk_pr = "author_male"
+    other_vk_pr = "sister_female" if cur_vk_pr == "author_male" else "author_male"
+    swap_lbl_pr = "🎙 Женский голос (~$0.04)" if other_vk_pr == "sister_female" else "🎙 Мужской голос (~$0.04)"
     eff_full = veo_est_cost_usd if veo_est_cost_usd > 0 else _default_full_i2v_est_cost_usd(eff_n)
     eff_rhythm = (
         rhythm_est_cost_usd
@@ -1320,6 +1330,11 @@ def _kb_preview_ready(
                     InlineKeyboardButton(text="🎲 Дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}{rev_suf}"),
                     InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
                 ],
+                *(
+                    [[InlineKeyboardButton(text=swap_lbl_pr, callback_data=f"vid:swapvoice:{job_id}:{other_vk_pr}{rev_suf}")]]
+                    if dual_voices_pr
+                    else []
+                ),
                 [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
             ]
         )
@@ -1356,6 +1371,7 @@ def _kb_done(
     veo_est_cost_usd: float = 0.0,
     rev: int = 0,
     allow_paid_i2v: bool = True,
+    voice_key: str = "author_male",
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     rev_suf = f":{int(rev)}" if int(rev) > 0 else ""
@@ -1386,6 +1402,29 @@ def _kb_done(
                     )
                 ]
             )
+    try:
+        ib_dn = _get_image_backend()
+        dual_voices_dn = bool(ib_dn.has_dual_voices_configured())
+        cur_vk_dn = str(ib_dn.get_voice_profile(voice_key)["key"]) if dual_voices_dn else "author_male"
+    except Exception:
+        dual_voices_dn = False
+        cur_vk_dn = "author_male"
+    if dual_voices_dn:
+        other_vk_dn = "sister_female" if cur_vk_dn == "author_male" else "author_male"
+        tts_swap_est = 0.06 if eff_n >= 6 else 0.04
+        swap_done_lbl = (
+            f"🎙 Озвучить женским (~${tts_swap_est:.2f} TTS, $0 кадры)"
+            if other_vk_dn == "sister_female"
+            else f"🎙 Озвучить мужским (~${tts_swap_est:.2f} TTS, $0 кадры)"
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=swap_done_lbl,
+                    callback_data=f"vid:swapvoice:{job_id}:{other_vk_dn}{rev_suf}",
+                )
+            ]
+        )
     if str(lang or "ru").strip().lower() != "en":
         label = "🇬🇧 Отправить EN-дубль ($0.00 кэш)" if has_en else "🇬🇧 EN-дубль (~$0.04 TTS, $0.00 кадры)"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"vid:duben:{job_id}")])
@@ -1558,10 +1597,18 @@ def _format_script_card(
         voice_card_lbl = f"{str(script.get('voice_key') or 'author_male')} · v2"
     cur_card_scenes = 6 if (str(script.get("target_scenes") or "") == "6" or len(beats) >= 5) else 4
     fmt_len_badge = "📖 История ~40с" if cur_card_scenes == 6 else "⚡ ~22с"
+    raw_rec_sc = script.get("recommended_scenes")
+    rec_sc_val = int(raw_rec_sc) if str(raw_rec_sc or "").isdigit() else 0
+    density_hint_line = (
+        "\n💡 <b>Плотность сюжета:</b> материал компактный (одноходовая история/список) — в формате "
+        "<b>⚡ ~22с (4 сц.)</b> темп будет плотнее без растяжки (переключатель ниже — $0.00)."
+        if (cur_card_scenes == 6 and rec_sc_val == 4)
+        else ""
+    )
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
         f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · {fmt_len_badge} · Шаг 1/3 — Сценарий</b>\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{outlier_line}{vfit_warn}{fg_line}{sync_line}{pre_line}{ret_line}\n\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{outlier_line}{vfit_warn}{density_hint_line}{fg_line}{sync_line}{pre_line}{ret_line}\n\n"
         f"<b>Озвучка (<code>{html.escape(voice_card_lbl)}</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
         f"<b>План сцен ({len(beat_lines)}):</b>\n"
@@ -1582,12 +1629,18 @@ def _resolve_job_prompt_version(job_id: int, *, existing: str = "", n_scenes: in
     except Exception:
         if str(existing or "").strip():
             ex_s = str(existing).strip()[:64]
+            if n_scenes == 6 and ex_s == "v4_director_intrigue":
+                return "v4_story6_intrigue"
+            if n_scenes == 4 and ex_s == "v4_story6_intrigue":
+                return "v4_director_intrigue"
             if n_scenes == 6 and ex_s == "v3_director":
                 return "v3_story6_arc"
             if n_scenes == 4 and ex_s == "v3_story6_arc":
                 return "v3_director"
             return ex_s
-        base = os.environ.get("SCRIPT_PROMPT_VERSION", "").strip() or ("v3_story6_arc" if n_scenes == 6 else "v3_director")
+        base = os.environ.get("SCRIPT_PROMPT_VERSION", "").strip() or (
+            "v4_story6_intrigue" if n_scenes == 6 else "v4_director_intrigue"
+        )
         if os.environ.get("SCRIPT_AB_SPLIT", "").strip().lower() in ("1", "true", "yes", "on"):
             return f"{base}_{'b' if (int(job_id) % 2) == 1 else 'a'}"[:64]
         return base[:64]
@@ -3279,6 +3332,7 @@ class VideoFlowContext:
             vlm_fail=vlm_blocked_now,
             rev=cur_rev,
             allow_paid_i2v=allow_i2v_cur,
+            voice_key=active_vk_prev,
         )
         if sheet_p.is_file():
             sent = await bot.send_photo(
@@ -3433,12 +3487,265 @@ class VideoFlowContext:
         _track_task(self._await_revoice(bot, chat_id, job_id, unit_name, res_path))
         return True
 
-    async def _await_revoice(self, bot: Bot, chat_id: int, job_id: int, unit_name: str, res_path: Path) -> None:
+    def _infer_previous_render_animation(self, job: store.VideoJob) -> tuple[bool, list[int]]:
+        """Определяет `(no_veo, animate_scenes)` готового MP4, чтобы пересобрать его с новым голосом за $0.00 I2V из кэша."""
+        wd = Path(job.work_dir) if job.work_dir else None
+        cur_mp4 = str(getattr(job, "mp4_path", "") or "").strip()
+        if wd is not None and (wd / "story_data.json").is_file():
+            sd = _try_read_json(wd / "story_data.json") or {}
+            cplan = sd.get("cartoon_plan") if isinstance(sd.get("cartoon_plan"), dict) else {}
+            shots = [s for s in (cplan.get("shots") or []) if isinstance(s, dict)]
+            last_mode = str(cplan.get("last_render_mode") or "").strip()
+            if last_mode.startswith("anim:"):
+                idxs = sorted({int(x) for x in last_mode.split(":", 1)[1].split(",") if x.strip().isdigit() and int(x) > 0})
+                if idxs:
+                    return False, idxs
+                return True, []
+            if last_mode == "veo" and shots:
+                return False, [int(s.get("index") or (i + 1)) for i, s in enumerate(shots)]
+            if last_mode in ("noveo", "no_veo", "static", "none"):
+                return True, []
+            if cur_mp4 and not cur_mp4.endswith("_noveo.mp4") and shots:
+                if "_rhythm" in Path(cur_mp4).name:
+                    return False, _compute_preset_indices_local(len(shots), "rhythm")
+                if "_anim14" in Path(cur_mp4).name:
+                    return False, sorted({1, len(shots)})
+                if (wd / "veo_clips").is_dir() and any((wd / "veo_clips").glob("*.mp4")):
+                    return False, [int(s.get("index") or (i + 1)) for i, s in enumerate(shots)]
+        return True, []
+
+    def _build_revoice_rollback_kb(self, job_id: int, job: Any, rollback_state: str) -> InlineKeyboardMarkup:
+        cur_vk = _resolve_job_voice_key(job)
+        rev_rb = _get_card_rev(job)
+        if rollback_state == "done":
+            has_en_rb = bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file())
+            no_veo_rb, anim_rb = self._infer_previous_render_animation(job)
+            already_rb = set() if no_veo_rb else set(anim_rb)
+            allow_i2v_rb = self._allow_paid_i2v_for_user(job.user_id)
+            cur_th_rb = _norm_theme(getattr(job, "theme", "cartoon"))
+            can_full_rb = False
+            can_rhy_rb = False
+            full_est_rb = 0.0
+            rhy_est_rb = 0.0
+            n_shots_rb = 4
+            rhy_k_rb = 3
+            if allow_i2v_rb and cur_th_rb in _ACTIVE_NB_THEMES and job.work_dir:
+                sum_rb = _load_job_motion_plan_summary(job, already_animated=already_rb)
+                n_shots_rb = int(sum_rb.get("n_shots") or 4)
+                rhy_k_rb = len(sum_rb.get("rhythm_indices") or [])
+                if sum_rb.get("full_missing_indices"):
+                    can_full_rb = True
+                    full_est_rb = float(sum_rb.get("full_uncached_cost_usd") or 0.0)
+                if sum_rb.get("rhythm_missing_indices"):
+                    can_rhy_rb = True
+                    rhy_est_rb = float(sum_rb.get("rhythm_uncached_cost_usd") or 0.0)
+            return _kb_done(
+                job_id,
+                has_en=has_en_rb,
+                lang=getattr(job, "lang", "ru"),
+                can_upgrade_full=can_full_rb,
+                full_upgrade_cost_usd=full_est_rb,
+                can_upgrade_rhythm=can_rhy_rb,
+                rhythm_upgrade_cost_usd=rhy_est_rb,
+                n_shots=n_shots_rb,
+                rhythm_count=rhy_k_rb,
+                rev=rev_rb,
+                voice_key=cur_vk,
+            )
+        rv_sum_rb = _load_job_motion_plan_summary(job)
+        return _kb_preview_ready(
+            job_id,
+            theme=getattr(job, "theme", "dark"),
+            veo_est_cost_usd=float(rv_sum_rb.get("full_uncached_cost_usd") or 0.0),
+            rhythm_est_cost_usd=float(rv_sum_rb.get("rhythm_uncached_cost_usd") or 0.0),
+            n_shots=int(rv_sum_rb.get("n_shots") or 4),
+            rhythm_count=len(rv_sum_rb.get("rhythm_indices") or []),
+            vlm_fail=_vlm_gate_state(job)[0],
+            rev=rev_rb,
+            allow_paid_i2v=self._allow_paid_i2v_for_user(job.user_id),
+            voice_key=cur_vk,
+        )
+
+    @staticmethod
+    def _strip_pending_swap_meta(ov: dict[str, Any]) -> dict[str, Any]:
+        cleaned = dict(ov)
+        for k in (
+            "__pending_swap_voice",
+            "__pending_swap_uid",
+            "__pending_swap_uname",
+            "__pending_swap_from_done",
+            "__pending_swap_no_veo",
+            "__pending_swap_anim",
+        ):
+            cleaned.pop(k, None)
+        return cleaned
+
+    async def start_swap_voice_step(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job_id: int,
+        target_voice_key: str,
+        *,
+        caller_uid: int | None = None,
+        caller_username: str = "",
+        seed: int | None = None,
+    ) -> bool:
+        """Меняет голос озвучки (`author_male` <-> `sister_female`) на `preview_ready` или готовом MP4 (`done`) за $0 кадров/I2V."""
+        ib_sw = _get_image_backend()
+        if not ib_sw.has_dual_voices_configured():
+            await bot.send_message(chat_id, "⚠️ Второй голосовой профиль не настроен в окружении.")
+            return False
+        vp_target = ib_sw.get_voice_profile(target_voice_key)
+        new_vk = str(vp_target["key"])
+        if new_vk not in ("author_male", "sister_female"):
+            return False
+
+        pre_job = await self.st.get_video_job(job_id)
+        if pre_job is None:
+            await bot.send_message(chat_id, f"⚠️ Задача #{job_id} не найдена.")
+            return False
+        if not self._is_superadmin(pre_job.user_id):
+            ov_chk = pre_job.job_overrides()
+            used_rv = int(ov_chk.get("__reroll_count") or "0") if str(ov_chk.get("__reroll_count") or "0").isdigit() else 0
+            if used_rv >= MAX_TESTER_VOICE_REROLLS_PER_JOB:
+                await bot.send_message(
+                    chat_id,
+                    f"⏳ Достигнут лимит переозвучек для одного тестового ролика ({MAX_TESTER_VOICE_REROLLS_PER_JOB}/{MAX_TESTER_VOICE_REROLLS_PER_JOB}).",
+                )
+                return False
+
+        was_done = pre_job.state == "done"
+        auto_no_veo, auto_anim_scenes = self._infer_previous_render_animation(pre_job) if was_done else (True, [])
+        rollback_state = "done" if was_done else "preview_ready"
+
+        async def _notify(txt: str) -> None:
+            await bot.send_message(chat_id, txt)
+
+        ok, _att, unit_name, res_path = await self._claim_or_notify(
+            job_id, ("preview_ready", "done"), "revoicing", "revoice", _notify
+        )
+        if not ok:
+            return False
+
+        job = await self.st.get_video_job(job_id)
+        assert job is not None
+        pref_uid = int(caller_uid or job.user_id)
+        # НЕ мутируем `voice_key` в `script_json` / `wd/script.json` / `user_prefs` до успешного завершения `revoice`,
+        # чтобы при сбое откат к старому MP4 / превью сохранял актуальный старый голос!
+        ov_pending = self._strip_pending_swap_meta(job.job_overrides())
+        ov_pending["__pending_swap_voice"] = new_vk
+        ov_pending["__pending_swap_uid"] = str(pref_uid)
+        ov_pending["__pending_swap_uname"] = str(caller_username or "")
+        ov_pending["__pending_swap_from_done"] = "1" if was_done else "0"
+        ov_pending["__pending_swap_no_veo"] = "1" if auto_no_veo else "0"
+        ov_pending["__pending_swap_anim"] = ",".join(str(x) for x in (auto_anim_scenes or []))
+        await self.st.update_video_job(
+            job_id,
+            job_overrides_json=json.dumps(ov_pending, ensure_ascii=False),
+        )
+
+        wd = Path(job.work_dir)
+        wd.mkdir(parents=True, exist_ok=True)
+        if not (wd / "script.json").is_file() and job.script_dict():
+            (wd / "script.json").write_text(json.dumps(job.script_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+        live = _is_live_tts_enabled()
+        tail_action = " и автоматически пересобираю финальный MP4 поверх готовых кадров ($0.00 медиа)" if was_done else ""
+        await bot.send_message(
+            chat_id,
+            f"🎙 Видео #{job_id}: меняю озвучку на <b>{html.escape(str(vp_target['label']))}</b>"
+            f"{tail_action}{'' if live else ' [MOCK $0]'}…",
+            parse_mode="HTML",
+        )
+        worker_ov = self._strip_pending_swap_meta(ov_pending)
+        worker_ov["voice_key"] = new_vk
+        payload: dict[str, Any] = {
+            "stress_spec": "",
+            "revoice_mode": "voice_swap",
+            "tts_model": job.tts_model or DEFAULT_TTS_MODEL,
+            "voice_key": new_vk,
+            "voice_profile": "clone_clean",
+            "pad_rel_db": -18.5,
+            "job_overrides": worker_ov,
+            "overrides_path": str(self.overrides_path) if self.overrides_path else None,
+        }
+        if seed is not None:
+            payload["seed"] = int(seed)
+        try:
+            async with GLOBAL_WORKER_SEM:
+                await self.runner.launch(
+                    unit_name=unit_name,
+                    step="revoice",
+                    work_dir=wd,
+                    request_payload=payload,
+                    result_path=res_path,
+                    private_network=False,
+                    live_tts=live,
+                    memory_max="768M",
+                    runtime_max_sec=180,
+                )
+        except Exception as exc:
+            clean_ov_err = self._strip_pending_swap_meta(ov_pending)
+            await self.st.update_video_job(
+                job_id,
+                state=rollback_state,
+                unit_name="",
+                error_text=str(exc)[:350],
+                job_overrides_json=json.dumps(clean_ov_err, ensure_ascii=False),
+            )
+            rb_job = await self.st.get_video_job(job_id) or job
+            await bot.send_message(
+                chat_id,
+                f"⚠️ Видео #{job_id}: не удалось запустить смену голоса — {exc}",
+                reply_markup=self._build_revoice_rollback_kb(job_id, rb_job, rollback_state),
+            )
+            return False
+
+        _track_task(
+            self._await_revoice(
+                bot,
+                chat_id,
+                job_id,
+                unit_name,
+                res_path,
+                auto_render_after=was_done,
+                auto_render_no_veo=auto_no_veo,
+                auto_render_animate_scenes=auto_anim_scenes,
+                rollback_state=rollback_state,
+                requested_voice_key=new_vk,
+                caller_uid=pref_uid,
+                caller_username=caller_username,
+            )
+        )
+        return True
+
+    async def _await_revoice(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job_id: int,
+        unit_name: str,
+        res_path: Path,
+        *,
+        auto_render_after: bool = False,
+        auto_render_no_veo: bool = True,
+        auto_render_animate_scenes: list[int] | None = None,
+        rollback_state: str = "preview_ready",
+        requested_voice_key: str = "",
+        caller_uid: int | None = None,
+        caller_username: str = "",
+    ) -> None:
         try:
             res = await self.runner.wait_result(unit_name, res_path, max_wait_s=210.0)
             job = await self.st.get_video_job(job_id)
             if not job:
                 return
+            cur_ov_meta = job.job_overrides()
+            pend_vk = requested_voice_key or str(cur_ov_meta.get("__pending_swap_voice") or "").strip()
+            pend_uid = caller_uid or (int(cur_ov_meta["__pending_swap_uid"]) if str(cur_ov_meta.get("__pending_swap_uid") or "").isdigit() else job.user_id)
+            pend_uname = caller_username or str(cur_ov_meta.get("__pending_swap_uname") or "")
+
             tts_cost = float(res.get("cost_usd") or 0.0)
             tts_chars = int(res.get("tts_chars") or 0)
             if tts_cost > 0 or tts_chars > 0:
@@ -3457,31 +3764,102 @@ class VideoFlowContext:
 
             if not res.get("ok"):
                 err = str(res.get("error") or "Сбой revoice")[:350]
+                clean_ov_fail = self._strip_pending_swap_meta(cur_ov_meta)
                 if await self.st.update_video_job_if_state(
-                    job_id, ("revoicing",), state="preview_ready", unit_name="", error_text=err
+                    job_id,
+                    ("revoicing",),
+                    state=rollback_state,
+                    unit_name="",
+                    error_text=err,
+                    job_overrides_json=json.dumps(clean_ov_fail, ensure_ascii=False),
                 ):
-                    await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: сбой переозвучки — {err}")
+                    rb_job = await self.st.get_video_job(job_id) or job
+                    await bot.send_message(
+                        chat_id,
+                        f"⚠️ Видео #{job_id}: сбой переозвучки — {err}",
+                        reply_markup=self._build_revoice_rollback_kb(job_id, rb_job, rollback_state),
+                    )
                 return
 
-            new_overrides = dict(res.get("job_overrides") if isinstance(res.get("job_overrides"), dict) else job.job_overrides())
+            raw_res_ov = dict(res.get("job_overrides") if isinstance(res.get("job_overrides"), dict) else cur_ov_meta)
+            new_overrides = self._strip_pending_swap_meta(raw_res_ov)
             prev_rev_rv = int(str(new_overrides.get("__card_rev") or "0")) if str(new_overrides.get("__card_rev") or "0").isdigit() else 0
             rev_rv = prev_rev_rv + 1
             new_overrides["__card_rev"] = str(rev_rv)
+
+            updated_sc_json: str | None = None
+            committed_vk = str(res.get("voice_key") or pend_vk or "").strip()
+            if pend_vk or res.get("mode") == "voice_swap":
+                ib_ok = _get_image_backend()
+                vp_ok = ib_ok.get_voice_profile(committed_vk or pend_vk, theme=getattr(job, "theme", "cartoon"))
+                committed_vk = str(vp_ok["key"])
+                new_overrides["voice_key"] = committed_vk
+                if not self._is_superadmin(job.user_id):
+                    cur_rv_i = int(cur_ov_meta.get("__reroll_count") or "0") if str(cur_ov_meta.get("__reroll_count") or "0").isdigit() else 0
+                    new_overrides["__reroll_count"] = str(cur_rv_i + 1)
+                sc_disk = (_try_read_json(Path(job.work_dir) / "script.json") if job.work_dir else None) or job.script_dict() or {}
+                sc_disk["voice_key"] = committed_vk
+                sc_disk["narrator_gender"] = str(vp_ok["gender"])
+                updated_sc_json = json.dumps(sc_disk, ensure_ascii=False)
+                if job.work_dir:
+                    wd_ok = Path(job.work_dir)
+                    if (wd_ok / "script.json").is_file() or sc_disk:
+                        (wd_ok / "script.json").write_text(json.dumps(sc_disk, ensure_ascii=False, indent=2), encoding="utf-8")
+                    # Инвалидируем устаревший EN-дубль со старым голосом (`P2 #1`)
+                    stale_en = wd_ok / "final_en.mp4"
+                    if stale_en.is_file():
+                        try:
+                            stale_en.unlink()
+                        except OSError:
+                            pass
+
+            upd_kwargs: dict[str, Any] = {
+                "state": "preview_ready",
+                "tts_path": str(res.get("tts_path") or job.tts_path),
+                "align_path": str(res.get("align_path") or job.align_path),
+                "preview_mp3_path": str(res.get("preview_mp3") or job.preview_mp3_path),
+                "job_overrides_json": json.dumps(new_overrides, ensure_ascii=False),
+                "unit_name": "",
+                "error_text": "",
+            }
+            if updated_sc_json is not None:
+                upd_kwargs["script_json"] = updated_sc_json
+
             if not await self.st.update_video_job_if_state(
                 job_id,
                 ("revoicing",),
-                state="preview_ready",
-                tts_path=str(res.get("tts_path") or job.tts_path),
-                align_path=str(res.get("align_path") or job.align_path),
-                preview_mp3_path=str(res.get("preview_mp3") or job.preview_mp3_path),
-                job_overrides_json=json.dumps(new_overrides, ensure_ascii=False),
-                unit_name="",
-                error_text="",
+                **upd_kwargs,
             ):
                 return
+
+            if (pend_vk or res.get("mode") == "voice_swap") and committed_vk in ("author_male", "sister_female"):
+                await self.st.set_video_user_prefs(int(pend_uid), preferred_voice=committed_vk, username=pend_uname)
+
+            if auto_render_after:
+                # После смены голоса на готовом ролике сразу собираем новый финальный MP4 поверх кэшированных кадров/I2V ($0.00 медиа)
+                if await self.start_render_step(
+                    bot,
+                    chat_id,
+                    job_id,
+                    no_veo=auto_render_no_veo,
+                    animate_scenes=auto_render_animate_scenes,
+                    force_vlm_override=True,
+                ):
+                    return
+
             ov = res.get("override_result") or {}
-            is_reroll = (res.get("mode") == "reroll") or (not ov and res.get("seed") is not None)
-            if is_reroll:
+            is_voice_swap = res.get("mode") == "voice_swap"
+            is_reroll = (res.get("mode") == "reroll") or (not ov and res.get("seed") is not None and not is_voice_swap)
+            cur_vk_lbl = _resolve_job_voice_key(await self.st.get_video_job(job_id) or job)
+            if is_voice_swap:
+                try:
+                    vp_lbl_s = str(_get_image_backend().get_voice_profile(cur_vk_lbl)["label"])
+                except Exception:
+                    vp_lbl_s = cur_vk_lbl
+                scope_note = f"🎙 Голос изменён на <b>{html.escape(vp_lbl_s)}</b> — кадры сохранены ($0.00)."
+                audio_title = f"Превью #{job_id} ({cur_vk_lbl})"
+                head_lbl = f"🎙 <b>Новый голос #{job_id}</b>"
+            elif is_reroll:
                 seed_lbl = res.get("seed")
                 scope_note = f"🎲 Новый дубль голоса (<code>seed={html.escape(str(seed_lbl))}</code>) — словарь ударений не менялся."
                 audio_title = f"Превью #{job_id} (дубль seed={seed_lbl})"
@@ -3522,13 +3900,14 @@ class VideoFlowContext:
                 vlm_fail=_vlm_gate_state(cur_rv_job)[0],
                 rev=rev_rv,
                 allow_paid_i2v=self._allow_paid_i2v_for_user(cur_rv_job.user_id),
+                voice_key=_resolve_job_voice_key(cur_rv_job),
             )
             if mp3_p.is_file():
                 sent = await bot.send_audio(
                     chat_id,
                     audio=FSInputFile(str(mp3_p)),
                     title=audio_title,
-                    performer=f"clone_clean · {job.tts_model}",
+                    performer=f"{_resolve_job_voice_key(cur_rv_job)} · {job.tts_model}",
                     caption=cap,
                     parse_mode="HTML",
                     reply_markup=kb_rv,
@@ -3543,11 +3922,24 @@ class VideoFlowContext:
             await self.st.update_video_job_if_state(job_id, ("preview_ready",), card_msg_id=sent.message_id)
         except Exception as exc:
             log.exception("_await_revoice failed for job #%d", job_id)
+            err_job = await self.st.get_video_job(job_id)
+            clean_ov_exc = self._strip_pending_swap_meta(err_job.job_overrides()) if err_job else {}
             await self.st.update_video_job_if_state(
-                job_id, ("revoicing",), state="preview_ready", unit_name="", error_text=str(exc)[:350]
+                job_id,
+                ("revoicing",),
+                state=rollback_state,
+                unit_name="",
+                error_text=str(exc)[:350],
+                job_overrides_json=json.dumps(clean_ov_exc, ensure_ascii=False),
             )
             try:
-                await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: внутренний сбой переозвучки — {str(exc)[:200]}")
+                rb_job_exc = await self.st.get_video_job(job_id) or err_job
+                rb_kb_exc = self._build_revoice_rollback_kb(job_id, rb_job_exc, rollback_state) if rb_job_exc else None
+                await bot.send_message(
+                    chat_id,
+                    f"⚠️ Видео #{job_id}: внутренний сбой переозвучки — {str(exc)[:200]}",
+                    reply_markup=rb_kb_exc,
+                )
             except Exception:
                 pass
 
@@ -3569,54 +3961,58 @@ class VideoFlowContext:
         anim_req_chk = [int(x) for x in (animate_scenes or []) if int(x) > 0] if animate_scenes is not None else None
         wants_paid_i2v = bool(anim_req_chk) if anim_req_chk is not None else (not bool(no_veo))
         if pre_j is not None and wants_paid_i2v and not self._is_superadmin(pre_j.user_id):
-            if not self._allow_paid_i2v_for_user(pre_j.user_id):
-                await bot.send_message(
-                    chat_id,
-                    "ℹ️ В тестовом доступе платное I2V-оживление отключено — собери MP4 за $0.00 на статике (Ken Burns).",
-                )
-                return False
-            usage_i2v = await self.st.get_tester_daily_usage(pre_j.user_id)
-            i2v_cap = _get_tester_daily_i2v_renders_cap()
-            if i2v_cap > 0 and int(usage_i2v.get("i2v_renders_used") or 0) >= i2v_cap:
-                await bot.send_message(
-                    chat_id,
-                    f"⏳ Достигнут суточный лимит платных I2V-оживлений ({usage_i2v['i2v_renders_used']}/{i2v_cap}) — "
-                    f"черновик на статике ($0.00 · Ken Burns) по-прежнему доступен.",
-                )
-                return False
-            i2v_sec_cap = _get_tester_daily_i2v_sec_cap()
-            if i2v_sec_cap > 0:
-                used_sec = int(usage_i2v.get("i2v_sec_used") or 0)
-                plan_chk = _load_job_motion_plan_summary(pre_j)
-                n_chk = int(plan_chk.get("n_shots") or 4)
-                req_targets = anim_req_chk if anim_req_chk else list(range(1, n_chk + 1))
-                shots_chk = list(plan_chk.get("shots") or [])
-                if shots_chk:
-                    try:
-                        _ensure_twidgest_on_sys_path()
-                        from core.cartoon_video_engine import estimate_preset_upgrade_cost  # type: ignore[import-not-found]
+            # Сначала считаем `needed_sec` (некэшированные секунды fal.ai I2V): если все I2V-клипы уже лежат в `cartoon_veo`
+            # (`needed_sec == 0`, $0.00 при переозвучке готового MP4!), суточные лимиты платного I2V не должны блокировать пересборку!
+            plan_chk = _load_job_motion_plan_summary(pre_j)
+            n_chk = int(plan_chk.get("n_shots") or 4)
+            req_targets = anim_req_chk if anim_req_chk else list(range(1, n_chk + 1))
+            shots_chk = list(plan_chk.get("shots") or [])
+            if shots_chk:
+                try:
+                    _ensure_twidgest_on_sys_path()
+                    from core.cartoon_video_engine import estimate_preset_upgrade_cost  # type: ignore[import-not-found]
 
-                        cp_chk = plan_chk.get("cartoon_plan") or {}
-                        est_chk = estimate_preset_upgrade_cost(
-                            shots_chk,
-                            Path(pre_j.work_dir) if pre_j.work_dir else None,
-                            req_targets,
-                            model_id=str(cp_chk.get("i2v_model") or "") or None,
-                            generate_audio=bool(cp_chk.get("generate_audio", False)),
-                            live_fal=_is_live_cartoon_fal_enabled(),
-                        )
-                        needed_sec = int(est_chk["uncached_sec"])
-                    except Exception:
-                        needed_sec = len(req_targets) * 4
-                else:
+                    cp_chk = plan_chk.get("cartoon_plan") or {}
+                    est_chk = estimate_preset_upgrade_cost(
+                        shots_chk,
+                        Path(pre_j.work_dir) if pre_j.work_dir else None,
+                        req_targets,
+                        model_id=str(cp_chk.get("i2v_model") or "") or None,
+                        generate_audio=bool(cp_chk.get("generate_audio", False)),
+                        live_fal=_is_live_cartoon_fal_enabled(),
+                    )
+                    needed_sec = int(est_chk["uncached_sec"])
+                except Exception:
                     needed_sec = len(req_targets) * 4
-                if needed_sec > 0 and (used_sec + needed_sec > i2v_sec_cap):
+            else:
+                needed_sec = len(req_targets) * 4
+
+            if needed_sec > 0:
+                if not self._allow_paid_i2v_for_user(pre_j.user_id):
                     await bot.send_message(
                         chat_id,
-                        f"⏳ Достигнут суточный лимит живого видео I2V ({used_sec}/{i2v_sec_cap}с, запрос +{needed_sec}с) — "
+                        "ℹ️ В тестовом доступе платное I2V-оживление отключено — собери MP4 за $0.00 на статике (Ken Burns).",
+                    )
+                    return False
+                usage_i2v = await self.st.get_tester_daily_usage(pre_j.user_id)
+                i2v_cap = _get_tester_daily_i2v_renders_cap()
+                if i2v_cap > 0 and int(usage_i2v.get("i2v_renders_used") or 0) >= i2v_cap:
+                    await bot.send_message(
+                        chat_id,
+                        f"⏳ Достигнут суточный лимит платных I2V-оживлений ({usage_i2v['i2v_renders_used']}/{i2v_cap}) — "
                         f"черновик на статике ($0.00 · Ken Burns) по-прежнему доступен.",
                     )
                     return False
+                i2v_sec_cap = _get_tester_daily_i2v_sec_cap()
+                if i2v_sec_cap > 0:
+                    used_sec = int(usage_i2v.get("i2v_sec_used") or 0)
+                    if used_sec + needed_sec > i2v_sec_cap:
+                        await bot.send_message(
+                            chat_id,
+                            f"⏳ Достигнут суточный лимит живого видео I2V ({used_sec}/{i2v_sec_cap}с, запрос +{needed_sec}с) — "
+                            f"черновик на статике ($0.00 · Ken Burns) по-прежнему доступен.",
+                        )
+                        return False
         if pre_j is not None:
             vlm_blocked, vlm_issues = _vlm_gate_state(pre_j)
             if vlm_blocked and not force_vlm_override:
@@ -3933,6 +4329,7 @@ class VideoFlowContext:
                     rhythm_count=rhy_k_done,
                     rev=_get_card_rev(job),
                     allow_paid_i2v=allow_i2v_done,
+                    voice_key=_resolve_job_voice_key(job),
                 ),
             )
             await self.st.update_video_job_if_state(
@@ -4589,7 +4986,24 @@ class VideoFlowContext:
                 elif job.state == "scripting":
                     _track_task(self._await_script(bot, job.user_id, job.id, unit, res_p))
                 elif job.state == "revoicing":
-                    _track_task(self._await_revoice(bot, job.user_id, job.id, unit, res_p))
+                    rec_ov = job.job_overrides()
+                    rec_from_done = str(rec_ov.get("__pending_swap_from_done") or "") == "1"
+                    rec_no_veo = str(rec_ov.get("__pending_swap_no_veo") or "1") == "1"
+                    rec_anim_raw = str(rec_ov.get("__pending_swap_anim") or "")
+                    rec_anim = [int(x) for x in rec_anim_raw.split(",") if x.strip().isdigit() and int(x) > 0]
+                    _track_task(
+                        self._await_revoice(
+                            bot,
+                            job.user_id,
+                            job.id,
+                            unit,
+                            res_p,
+                            auto_render_after=rec_from_done,
+                            auto_render_no_veo=rec_no_veo,
+                            auto_render_animate_scenes=rec_anim if rec_from_done else None,
+                            rollback_state="done" if rec_from_done else "preview_ready",
+                        )
+                    )
                 elif job.state == "dubbing_en":
                     if "-dubenr-" in unit:
                         d_stage = "render"
@@ -4617,7 +5031,13 @@ class VideoFlowContext:
 
             # Юнит мёртв и result.json нет — мягкий откат в безопасное состояние
             has_cached_voice = bool(job.work_dir and (Path(job.work_dir) / "voice_clean_48k.wav").is_file())
-            if job.state == "dubbing_en":
+            dead_ov = job.job_overrides()
+            was_done_swap = (
+                job.state == "revoicing"
+                and str(dead_ov.get("__pending_swap_from_done") or "") == "1"
+                and bool(job.mp4_path and Path(job.mp4_path).is_file())
+            )
+            if job.state == "dubbing_en" or was_done_swap:
                 new_state = "done"
             elif job.state in ("rendering", "revoicing") and (job.sheet_path or job.preview_mp3_path):
                 new_state = "preview_ready"
@@ -4628,16 +5048,31 @@ class VideoFlowContext:
             else:
                 new_state = "failed"
             err = f"Прервано после рестарта (юнит {unit or 'none'} не активен, result.json отсутствует)."
-            await self.st.update_video_job(job.id, state=new_state, unit_name="", error_text=err)
+            clean_dead_ov = self._strip_pending_swap_meta(dead_ov)
+            await self.st.update_video_job(
+                job.id,
+                state=new_state,
+                unit_name="",
+                error_text=err,
+                job_overrides_json=json.dumps(clean_dead_ov, ensure_ascii=False),
+            )
             report.append({"job_id": job.id, "prev_state": job.state, "action": f"rolled_back:{new_state}", "unit": unit})
             try:
-                if new_state == "preview_ready":
+                if new_state == "done":
+                    rb_done_j = await self.st.get_video_job(job.id) or job
+                    await bot.send_message(
+                        job.user_id,
+                        f"⚠️ Видео #{job.id}: переозвучка была прервана рестартом — готовый ролик сохранён.",
+                        reply_markup=self._build_revoice_rollback_kb(job.id, rb_done_j, "done"),
+                    )
+                elif new_state == "preview_ready":
                     kb = _kb_preview_ready(
                         job.id,
                         theme=getattr(job, "theme", "dark"),
                         vlm_fail=_vlm_gate_state(job)[0],
                         rev=_get_card_rev(job),
                         allow_paid_i2v=self._allow_paid_i2v_for_user(job.user_id),
+                        voice_key=_resolve_job_voice_key(job),
                     )
                 elif new_state == "scene_failed":
                     kb = _kb_scene_failed(job.id)
@@ -4650,6 +5085,7 @@ class VideoFlowContext:
                         lang=getattr(job, "lang", "ru"),
                         rev=_get_card_rev(job),
                         allow_paid_i2v=self._allow_paid_i2v_for_user(job.user_id),
+                        voice_key=_resolve_job_voice_key(job),
                     )
                 else:
                     kb = None
@@ -4881,6 +5317,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     anim14_est_cost_usd=anim_up_b,
                     rev=cur_rev_b,
                     allow_paid_i2v=allow_i2v_b,
+                    voice_key=_resolve_job_voice_key(job),
                 )
             elif job.state == "scene_failed" or origin == "fail":
                 kb_back = _kb_scene_failed(job_id)
@@ -4896,6 +5333,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     vlm_fail=_vlm_gate_state(job)[0],
                     rev=cur_rev_b,
                     allow_paid_i2v=allow_i2v_b,
+                    voice_key=_resolve_job_voice_key(job),
                 )
             await cq.answer("Назад")
             await _safe_edit_markup(cq.message, kb=kb_back)
@@ -5213,6 +5651,34 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
         if action == "reroll":
             await cq.answer("Пишу другой дубль голоса…")
             if await ctx.start_reroll_voice_step(cq.bot, chat_id, job_id):
+                await _safe_edit_markup(cq.message, kb=None)
+            return
+
+        if action == "swapvoice" and len(parts) >= 4:
+            target_vk_cb = parts[3].strip().lower()
+            if len(parts) >= 5 and parts[4].isdigit():
+                if int(parts[4]) != _get_card_rev(job):
+                    await cq.answer("⚠️ Карточка устарела после правки — нажми кнопку на свежей карточке", show_alert=True)
+                    return
+            if job.state not in ("preview_ready", "done"):
+                await cq.answer(f"Смена голоса сейчас недоступна ({job.state})", show_alert=True)
+                return
+            was_done_sw = job.state == "done"
+            ans_sw = (
+                "Меняю голос и пересобираю финальный MP4 ($0 кадры)…"
+                if was_done_sw
+                else "Меняю голос превью ($0 кадры)…"
+            )
+            await cq.answer(ans_sw)
+            if await ctx.start_swap_voice_step(
+                cq.bot,
+                chat_id,
+                job_id,
+                target_vk_cb,
+                caller_uid=cq.from_user.id,
+                caller_username=getattr(cq.from_user, "username", None) or "",
+            ):
+                # Готовое MP4 предыдущего голоса остаётся в чате для сравнения (убираем только старую клавиатуру)
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
