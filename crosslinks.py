@@ -480,7 +480,7 @@ async def find_matching_twidgest_story(
                 match_method="deterministic",
             )
 
-    # 2. Быстрый LLM-матчер на google/gemini-2.5-flash-lite строго БЕЗ веб-поиска
+    # 2. Быстрый LLM-матчер на google/gemini-3.5-flash-lite строго БЕЗ веб-поиска
     if not allow_llm_fallback or not (tweet_text or "").strip():
         return None
     eff_key = _essayist_mod.resolve_llm_api_key(api_key)

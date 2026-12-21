@@ -114,11 +114,11 @@ def test_env_model_tiering_provider_routing_and_web_plugin(monkeypatch):
         assert p["provider"] == {"sort": "price", "allow_fallbacks": True}
 
     # Дефолтные модели по шагам:
-    assert captured_payloads[0]["model"] == "google/gemini-2.5-flash-lite"  # PLANNER
+    assert captured_payloads[0]["model"] == "google/gemini-3.5-flash-lite"  # PLANNER
     search_payloads = [p for p in captured_payloads if p.get("plugins")]
     assert len(search_payloads) == 2
     for sp in search_payloads:
-        assert sp["model"] == "google/gemini-2.5-flash-lite"
+        assert sp["model"] == "google/gemini-3.5-flash-lite"
         assert sp["plugins"] == [{"id": "web", "max_results": 5, "engine": "parallel"}]
 
     synth_payload = next(
@@ -130,8 +130,8 @@ def test_env_model_tiering_provider_routing_and_web_plugin(monkeypatch):
     draft_payload = next(
         p for p in captured_payloads if "ведущий автор русскоязычного медиа" in p["messages"][0]["content"][0]["text"]
     )
-    assert synth_payload["model"] == "google/gemini-2.5-flash"
-    assert critic_payload["model"] == "google/gemini-2.5-flash"
+    assert synth_payload["model"] == "google/gemini-3.5-flash"
+    assert critic_payload["model"] == "google/gemini-3.5-flash"
     assert draft_payload["model"] == "deepseek/deepseek-v3.2-exp"
 
     # Очищенный URL и заголовок переданы в SYNTHESIZER без utm_source:

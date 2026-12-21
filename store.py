@@ -1260,7 +1260,20 @@ class Store:
             i2v_row = await (await db.execute(
                 "SELECT COUNT(*) FROM essay_costs "
                 "WHERE user_id=? AND kind='video_veo' "
-                "AND COALESCE(cost_usd, 0.0) > 0 "
+                "AND (ok=1 OR COALESCE(cost_usd, 0.0) > 0) "
+                "AND (COALESCE(cost_usd, 0.0) > 0 OR chars > 0) "
+                "AND created_at >= ? AND created_at < ?",
+                (int(user_id), since_ts, until_ts),
+            )).fetchone()
+            i2v_sec_row = await (await db.execute(
+                "SELECT COALESCE(SUM("
+                "CASE "
+                "WHEN chars > 0 THEN chars "
+                "WHEN COALESCE(cost_usd, 0.0) > 0 THEN CAST(ROUND(cost_usd / 0.08) AS INTEGER) "
+                "ELSE 0 END"
+                "), 0) FROM essay_costs "
+                "WHERE user_id=? AND kind='video_veo' "
+                "AND (ok=1 OR COALESCE(cost_usd, 0.0) > 0) "
                 "AND created_at >= ? AND created_at < ?",
                 (int(user_id), since_ts, until_ts),
             )).fetchone()
@@ -1269,6 +1282,7 @@ class Store:
             "videos_used": int(v_row[0] or 0) if v_row else 0,
             "scenes_used": int(s_row[0] or 0) if s_row else 0,
             "i2v_renders_used": int(i2v_row[0] or 0) if i2v_row else 0,
+            "i2v_sec_used": int(i2v_sec_row[0] or 0) if i2v_sec_row else 0,
         }
 
     # ------------------------------------------------ WP9: Ручной трекер публикаций и метрик удержания

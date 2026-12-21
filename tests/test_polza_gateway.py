@@ -305,3 +305,124 @@ def test_essayist_hot_reload_env_by_mtime_with_5s_throttle(tmp_path, monkeypatch
     assert essayist.is_polza_gateway() is True
     assert essayist.resolve_llm_endpoint() == "https://polza.ai/api/v1/chat/completions"
     assert os.environ.get("OPENROUTER_MODEL_STRONG") == "deepseek/deepseek-v3.2"
+
+
+def test_polza_models_auto_resolver_russian_400_online_suffix_and_max1_retry(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("ESSAYIST_ENV_PATH", str(tmp_path / "nonexistent.env"))
+    monkeypatch.setenv("POLZA_API_KEY", "pza_auto_res_key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://polza.ai/api/v1")
+    monkeypatch.setenv("OPENROUTER_BASE_URL", "https://polza.ai/api/v1")
+    monkeypatch.setenv("USD_RUB_RATE", "100.0")
+    essayist._MODELS_CATALOG_CACHE.clear()
+    essayist._DEAD_MODEL_REMAP.clear()
+
+    # 1. Числовая сортировка версий (major, minor, patch), фильтрация спец-веток и потолка цены для FAST:
+    sample_catalog = [
+        {"id": "google/gemini-3.1-flash-lite", "top_provider": {"pricing": {"prompt_per_million": "20.0", "currency": "RUB"}}},
+        {"id": "google/gemini-3.5-flash-lite", "top_provider": {"pricing": {"prompt_per_million": "25.0", "currency": "RUB"}}},
+        {"id": "google/gemini-3.10-flash-lite", "top_provider": {"pricing": {"prompt_per_million": "30.0", "currency": "RUB"}}},
+        {"id": "google/gemini-3.12-flash-image", "top_provider": {"pricing": {"prompt_per_million": "20.0", "currency": "RUB"}}},
+        {"id": "google/gemini-3.12-flash-tts", "top_provider": {"pricing": {"prompt_per_million": "20.0", "currency": "RUB"}}},
+        {"id": "google/gemini-3.12-flash-thinking", "top_provider": {"pricing": {"prompt_per_million": "20.0", "currency": "RUB"}}},
+        {"id": "google/gemini-3.12-pro", "top_provider": {"pricing": {"prompt_per_million": "20.0", "currency": "RUB"}}},
+        {"id": "google/gemini-3.99-flash-lite", "top_provider": {"pricing": {"prompt_per_million": "500.0", "currency": "RUB"}}},  # $5.00/1M > $1.00 cap!
+    ]
+    picked = essayist.select_live_replacement_model("google/gemini-2.5-flash-lite", sample_catalog)
+    assert picked == "google/gemini-3.10-flash-lite"  # (3, 10) > (3, 5) > (3, 1), спец-ветки и $5/1M отсечены!
+
+    # `gemini-2.5-flash` (CRITIC, не lite) НЕ считается `-mini` из-за подстроки `geMINI` и корректно резолвится в `gemini-3.5-flash` ($1.50/1M),
+    # а обычный HTTP 400 про параметр (`parameter foo does not exist`) НЕ считается мёртвой моделью!
+    critic_cat = [
+        {"id": "google/gemini-3.5-flash-lite", "top_provider": {"pricing": {"prompt_per_million": "25.0", "currency": "RUB"}}},
+        {"id": "google/gemini-3.5-flash", "top_provider": {"pricing": {"prompt_per_million": "150.0", "currency": "RUB"}}},
+    ]
+    assert essayist.select_live_replacement_model("google/gemini-2.5-flash", critic_cat) == "google/gemini-3.5-flash"
+    assert essayist.is_dead_model_http_error(400, '{"error":{"message":"parameter cache_control does not exist"}}') is False
+    assert essayist.is_dead_model_http_error(400, '{"error":{"message":"Модель \\"google/gemini-2.5-flash-lite\\" не найдена"}}') is True
+
+    # 2. Прозрачный ремап мёртвой модели на русской ошибке 400 + сохранение суффикса `:online` + кэш `dead -> live`:
+    posted_models: list[str] = []
+    catalog_fetches = {"n": 0}
+
+    class _FakeResp:
+        def __init__(self, status: int, body: dict):
+            self.status = status
+            self._body = json.dumps(body, ensure_ascii=False)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def text(self):
+            return self._body
+
+    class _FakeSession:
+        def __init__(self, headers=None, timeout=None):
+            self.headers = headers or {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def get(self, url, headers=None, timeout=None):
+            assert url == "https://polza.ai/api/v1/models"
+            catalog_fetches["n"] += 1
+            return _FakeResp(
+                200,
+                {
+                    "data": [
+                        {"id": "google/gemini-3.1-flash-lite", "top_provider": {"pricing": {"prompt_per_million": "20.0", "currency": "RUB"}}},
+                        {"id": "google/gemini-3.5-flash-lite", "top_provider": {"pricing": {"prompt_per_million": "25.0", "currency": "RUB"}}},
+                    ]
+                },
+            )
+
+        def post(self, url, json=None, timeout=None):
+            posted_models.append(json["model"])
+            if json["model"].startswith("google/gemini-2.5-flash-lite"):
+                return _FakeResp(
+                    400,
+                    {"error": {"code": "BAD_REQUEST", "message": 'Модель "google/gemini-2.5-flash-lite" не найдена'}},
+                )
+            return _FakeResp(
+                200,
+                {
+                    "choices": [{"message": {"content": '{"questions": ["q1", "q2"]}'}}],
+                    "usage": {"prompt_tokens": 40, "completion_tokens": 12, "cost_rub": 0.04, "cost": 0.04},
+                },
+            )
+
+    monkeypatch.setattr(aiohttp, "ClientSession", _FakeSession)
+    caplog.set_level("WARNING")
+    client = essayist._OpenRouter("pza_auto_res_key", "google/gemini-2.5-flash-lite:online", max_attempts=1, base_delay=0.01)
+    out1 = asyncio.run(client.call("SYS", "USER", 120))
+    assert '"questions"' in out1
+    assert catalog_fetches["n"] == 1
+    assert posted_models == ["google/gemini-2.5-flash-lite:online", "google/gemini-3.5-flash-lite:online"]
+    assert any("auto-resolved via /models to google/gemini-3.5-flash-lite:online" in rec.message for rec in caplog.records)
+
+    # Повторный вызов сразу берёт живой ремап из памяти без лишнего 400 и без повторного GET /models!
+    out2 = asyncio.run(client.call("SYS", "USER2", 120))
+    assert '"questions"' in out2
+    assert catalog_fetches["n"] == 1
+    assert posted_models[-1] == "google/gemini-3.5-flash-lite:online"
+
+    # 3. Защита от бесконечной рекурсии (строго максимум 1 прозрачный ретрай, даже если замена тоже упала с 404):
+    essayist._DEAD_MODEL_REMAP.clear()
+    fail_posts: list[str] = []
+
+    class _AlwaysDeadSession(_FakeSession):
+        def post(self, url, json=None, timeout=None):
+            fail_posts.append(json["model"])
+            return _FakeResp(404, {"error": {"message": f"No endpoints found for {json['model']}"}})
+
+    monkeypatch.setattr(aiohttp, "ClientSession", _AlwaysDeadSession)
+    c_dead = essayist._OpenRouter("pza_auto_res_key", "google/gemini-2.5-flash-lite", max_attempts=1, base_delay=0.01)
+    out_dead = asyncio.run(c_dead.call("SYS", "USER", 120))
+    assert out_dead is None
+    assert fail_posts == ["google/gemini-2.5-flash-lite", "google/gemini-3.5-flash-lite"]
+

@@ -37,15 +37,15 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 POLZA_URL = "https://polza.ai/api/v1/chat/completions"
 RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504, 529}
 
-DEFAULT_MODEL_FAST = "google/gemini-2.5-flash-lite"
-DEFAULT_MODEL_CRITIC = "google/gemini-2.5-flash"
+DEFAULT_MODEL_FAST = "google/gemini-3.5-flash-lite"
+DEFAULT_MODEL_CRITIC = "google/gemini-3.5-flash"
 DEFAULT_MODEL_STRONG = "deepseek/deepseek-v3.2-exp"
 DEFAULT_MODEL_FALLBACK = "deepseek/deepseek-v3.2"
 
-POLZA_DEFAULT_MODEL_FAST = "google/gemini-2.5-flash-lite"
+POLZA_DEFAULT_MODEL_FAST = "google/gemini-3.5-flash-lite"
 POLZA_DEFAULT_MODEL_CRITIC = "deepseek/deepseek-v3.2"
 POLZA_DEFAULT_MODEL_STRONG = "deepseek/deepseek-v3.2"
-POLZA_DEFAULT_MODEL_FALLBACK = "google/gemini-2.5-flash-lite"
+POLZA_DEFAULT_MODEL_FALLBACK = "deepseek/deepseek-v3.2"
 
 DEFAULT_USD_RUB_RATE = 100.0
 ENV_RELOAD_INTERVAL_SEC = 5.0
@@ -215,6 +215,265 @@ def is_polza_gateway(endpoint_url: str | None = None) -> bool:
     return "polza.ai" in url.lower()
 
 
+def derive_models_catalog_url(chat_endpoint_url: str | None = None) -> str:
+    """Превращает `.../v1/chat/completions` в `.../v1/models`."""
+    ep = normalize_chat_completions_url(chat_endpoint_url) if chat_endpoint_url else resolve_llm_endpoint()
+    if ep.lower().endswith("/chat/completions"):
+        return ep[: -len("/chat/completions")] + "/models"
+    return ep.rstrip("/") + "/models"
+
+
+def split_model_routing_suffix(model_slug: str) -> tuple[str, str]:
+    """Отделяет суффиксы маршрутизации/веб-поиска (`:online`, `:nitro`, `:floor`) от базового слага модели."""
+    s = str(model_slug or "").strip()
+    if ":" in s:
+        base, suf = s.split(":", 1)
+        if base and suf:
+            return base.strip(), f":{suf.strip()}"
+    return s, ""
+
+
+_DEAD_MODEL_PATTERNS_LOW: tuple[str, ...] = (
+    "не найдена",
+    "не найден",
+    "недоступна",
+    "недоступен",
+    "не существует",
+    "модель удалена",
+    "no endpoints found",
+    "not a valid model",
+    "unknown model",
+    "noprovidersformodel",
+    "model not found",
+    "model_not_found",
+    "does not exist",
+    "is not available",
+)
+
+_NON_TEXT_MODEL_TOKENS: tuple[str, ...] = (
+    "-image", "/image", "-tts", "-audio", "-video", "omni-video",
+    "-embedding", "embedding-", "-live", "-customtools",
+    "nano-banana", "imagen", "veo", "whisper", "moderation", "rerank",
+)
+_EXPENSIVE_OR_REASONING_TOKENS_FOR_FAST: tuple[str, ...] = (
+    "-thinking", "-pro", "/pro", "-ultra", "-max", "opus", "reasoner", "-r1",
+)
+_FAST_SLOT_HINTS: tuple[str, ...] = (
+    "flash-lite", "-lite", "/lite", "-mini", "/mini", "haiku", "-nano", "/nano", "-fast",
+)
+_FAST_MAX_PROMPT_USD_PER_MTOK: float = 1.00
+_MODELS_CATALOG_TTL_S: float = 3600.0
+_MODELS_REFRESH_COOLDOWN_S: float = 60.0
+_MODELS_CATALOG_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_MODELS_LAST_FORCED_REFRESH: dict[str, float] = {}
+_DEAD_MODEL_REMAP: dict[tuple[str, str], str] = {}
+_DEAD_MODEL_REMAP_TS: dict[tuple[str, str], float] = {}
+
+
+def _get_cached_dead_remap(models_url: str, slug: str) -> str | None:
+    key = (models_url, slug)
+    val = _DEAD_MODEL_REMAP.get(key)
+    if not val:
+        return None
+    ts = _DEAD_MODEL_REMAP_TS.get(key)
+    if ts is not None and (time.monotonic() - ts) > _MODELS_CATALOG_TTL_S:
+        _DEAD_MODEL_REMAP.pop(key, None)
+        _DEAD_MODEL_REMAP_TS.pop(key, None)
+        return None
+    return val
+
+
+def is_dead_model_http_error(status: int, body: str) -> bool:
+    """True для HTTP 400/404 (и вложенных ошибок шлюза) про удалённую или несуществующую модель (RU + EN)."""
+    if status not in (200, 400, 404):
+        return False
+    low = str(body or "").lower()
+    if status == 200 and '"error"' not in low:
+        return False
+    if status != 404 and not any(ctx in low for ctx in ("модел", "model", "endpoint", "provider", "noprovidersformodel")):
+        return False
+    return any(tok in low for tok in _DEAD_MODEL_PATTERNS_LOW)
+
+
+def _extract_model_version_tuple(model_id: str) -> tuple[int, int, int]:
+    """Числовой кортеж версии `(major, minor, patch)` для корректной сортировки (`3.10 > 3.5 > 3.1 > 2.5`)."""
+    m = re.search(r"(?:^|[-/v])(\d+)(?:\.(\d+))?(?:\.(\d+))?(?=$|[-/a-z])", str(model_id or "").lower())
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1) or 0), int(m.group(2) or 0), int(m.group(3) or 0))
+
+
+def _extract_catalog_prompt_usd_per_mtok(
+    entry: dict,
+    *,
+    on_polza: bool,
+    usd_rub_rate: float = 100.0,
+) -> float | None:
+    """Извлекает входную цену за 1M токенов в USD из записи `/models` (поддерживает RUB на Polza и USD/tok на OpenRouter)."""
+    pr = (entry.get("top_provider") or {}).get("pricing") or entry.get("pricing")
+    if not isinstance(pr, dict):
+        return None
+    val_per_m: float | None = None
+    if pr.get("prompt_per_million") is not None:
+        try:
+            v = float(pr["prompt_per_million"])
+            if v > 0:
+                val_per_m = v
+        except (TypeError, ValueError):
+            pass
+    if val_per_m is None and pr.get("prompt") is not None:
+        try:
+            v = float(pr["prompt"])
+            if v > 0:
+                val_per_m = v * 1e6 if v < 0.05 else v
+        except (TypeError, ValueError):
+            pass
+    if val_per_m is None:
+        return None
+    rate = max(1.0, float(usd_rub_rate or 100.0))
+    return (val_per_m / rate) if on_polza else val_per_m
+
+
+def select_live_replacement_model(
+    dead_slug: str,
+    catalog_entries: list[dict],
+    *,
+    on_polza: bool = True,
+    usd_rub_rate: float = 100.0,
+    max_fast_usd_per_mtok: float = _FAST_MAX_PROMPT_USD_PER_MTOK,
+) -> str | None:
+    """Подбирает живую текстовую замену для удалённого `dead_slug` с сохранением `:online` и защитой цены `FAST`."""
+    base_dead, suffix = split_model_routing_suffix(dead_slug)
+    dead_low = base_dead.lower()
+    is_fast = any(h in dead_low for h in _FAST_SLOT_HINTS)
+    dead_provider = dead_low.split("/", 1)[0] if "/" in dead_low else ""
+
+    valid_entries: list[tuple[str, float | None]] = []
+    for item in catalog_entries or []:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "").strip()
+        if not cid or cid.lower() == dead_low:
+            continue
+        clow = cid.lower()
+        if any(bad in clow for bad in _NON_TEXT_MODEL_TOKENS):
+            continue
+        if is_fast and any(exp_t in clow for exp_t in _EXPENSIVE_OR_REASONING_TOKENS_FOR_FAST):
+            continue
+        p_usd = _extract_catalog_prompt_usd_per_mtok(item, on_polza=on_polza, usd_rub_rate=usd_rub_rate)
+        if is_fast and p_usd is not None and p_usd > max_fast_usd_per_mtok:
+            continue
+        valid_entries.append((cid, p_usd))
+
+    if not valid_entries:
+        return None
+
+    def _tier_rank(cid: str) -> int:
+        cl = cid.lower()
+        if is_fast:
+            if "flash-lite" in dead_low and "flash-lite" in cl:
+                return 50
+            if "haiku" in dead_low and "haiku" in cl:
+                return 50
+            if ("-mini" in dead_low or "/mini" in dead_low) and ("-mini" in cl or "/mini" in cl):
+                return 50
+            if "flash-lite" in cl:
+                return 45
+            if "gemini" in cl and "flash" in cl:
+                return 35
+            if cl.startswith("deepseek/deepseek-v"):
+                return 30
+            if "gpt-4o-mini" in cl or "gpt-4.1-mini" in cl or "haiku" in cl:
+                return 25
+            return 10
+        if "deepseek" in dead_low and cl.startswith("deepseek/deepseek-v"):
+            return 50
+        if "flash" in dead_low and "gemini" in cl and "flash" in cl and "lite" not in cl:
+            return 50
+        if "sonnet" in dead_low and "sonnet" in cl:
+            return 50
+        if dead_provider and cl.startswith(f"{dead_provider}/"):
+            return 35
+        if cl.startswith("deepseek/deepseek-v"):
+            return 30
+        if "gemini" in cl and "flash" in cl:
+            return 25
+        return 10
+
+    def _sort_key(pair: tuple[str, float | None]) -> tuple:
+        cid, p_usd = pair
+        cl = cid.lower()
+        is_stable = 0 if ("preview" in cl or "exp" in cl or "beta" in cl) else 1
+        ver = _extract_model_version_tuple(cid)
+        # При равном ранге и версии предпочитаем стабильную ветку и более дешёвый прайс
+        neg_price = -(p_usd if p_usd is not None else 0.35)
+        return (_tier_rank(cid), is_stable, ver, neg_price, cid)
+
+    best_id = max(valid_entries, key=_sort_key)[0]
+    return f"{best_id}{suffix}"
+
+
+async def fetch_gateway_models_catalog(
+    chat_endpoint_url: str,
+    headers: dict[str, str],
+    *,
+    force_refresh: bool = False,
+    timeout_s: float = 10.0,
+) -> list[dict]:
+    """Читает `GET .../models` с кэшем в памяти и 60-секундным кулдауном принудительной инвалидации."""
+    models_url = derive_models_catalog_url(chat_endpoint_url)
+    now = time.monotonic()
+    cached = _MODELS_CATALOG_CACHE.get(models_url)
+    if cached is not None:
+        ts_cached, data_cached = cached
+        if not force_refresh and (now - ts_cached) < _MODELS_CATALOG_TTL_S:
+            return data_cached
+        last_forced = _MODELS_LAST_FORCED_REFRESH.get(models_url, 0.0)
+        if force_refresh and (now - last_forced) < _MODELS_REFRESH_COOLDOWN_S and data_cached:
+            return data_cached
+    if force_refresh:
+        _MODELS_LAST_FORCED_REFRESH[models_url] = now
+    req_headers = {"Accept": "application/json"}
+    if headers.get("Authorization"):
+        req_headers["Authorization"] = headers["Authorization"]
+    async with aiohttp.ClientSession(headers=req_headers) as session:
+        async with session.get(models_url, timeout=aiohttp.ClientTimeout(total=timeout_s)) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"GET {models_url} returned HTTP {resp.status}")
+            payload = json.loads(await resp.text())
+    entries = list(payload.get("data") or []) if isinstance(payload, dict) else []
+    if entries:
+        _MODELS_CATALOG_CACHE[models_url] = (time.monotonic(), entries)
+    return entries
+
+
+async def resolve_live_gateway_model(
+    dead_slug: str,
+    *,
+    chat_endpoint_url: str,
+    headers: dict[str, str],
+    static_fallback: str = "",
+) -> str | None:
+    """Находит живую замену удалённой модели через `/models` и запоминает ремап `dead -> live` в памяти демона."""
+    models_url = derive_models_catalog_url(chat_endpoint_url)
+    on_polza = is_polza_gateway(chat_endpoint_url)
+    rate = get_usd_rub_rate()
+    try:
+        entries = await fetch_gateway_models_catalog(chat_endpoint_url, headers, force_refresh=True)
+        resolved = select_live_replacement_model(dead_slug, entries, on_polza=on_polza, usd_rub_rate=rate)
+        if resolved and resolved != dead_slug:
+            _DEAD_MODEL_REMAP[(models_url, dead_slug)] = resolved
+            _DEAD_MODEL_REMAP_TS[(models_url, dead_slug)] = time.monotonic()
+            return resolved
+    except Exception as exc:
+        logger.warning("Failed to refresh /models catalog from %s: %s", models_url, exc)
+    base_dead, suffix = split_model_routing_suffix(dead_slug)
+    fb_base, _ = split_model_routing_suffix(static_fallback)
+    if fb_base and fb_base.lower() != base_dead.lower():
+        return f"{fb_base}{suffix}"
+    return None
+
+
 def get_usd_rub_rate() -> float:
     """Курс конвертации RUB -> USD для usage.cost от Polza.ai (по умолчанию 100.0)."""
     raw = (os.environ.get("USD_RUB_RATE") or "").strip()
@@ -231,6 +490,7 @@ def get_usd_rub_rate() -> float:
 _FALLBACK_PRICING_PER_MTOK: tuple[tuple[str, float, float], ...] = (
     ("gemini-2.5-flash-lite", 0.10, 0.40),
     ("gemini-3.1-flash-lite", 0.25, 1.50),
+    ("gemini-3.5-flash-lite", 0.25, 1.50),
     ("gemini-2.5-flash", 0.30, 2.50),
     ("gemini-3-flash", 0.50, 3.00),
     ("gemini-3.5-flash", 1.50, 9.00),
@@ -664,17 +924,41 @@ class _OpenRouter:
             self._refresh_from_env()
         last = "unknown"
         cur_payload = dict(payload)
+        models_url = derive_models_catalog_url(self.base_url)
+        req_model_initial = str(cur_payload.get("model") or self.model or "").strip()
+        remapped = _get_cached_dead_remap(models_url, req_model_initial)
+        if remapped and remapped != req_model_initial:
+            self.model = remapped
+            cur_payload["model"] = remapped
         switched_dead_model = False
         stripped_optional = False
-        for attempt in range(1, self.max_attempts + 1):
+        attempt = 1
+        while attempt <= self.max_attempts:
             try:
                 async with aiohttp.ClientSession(headers=self._headers) as s:
                     async with s.post(self.base_url, json=cur_payload, timeout=self.timeout) as r:
                         body = await r.text()
-                        body_low = body.lower()
                         if r.status == 200:
                             data = json.loads(body)
                             if isinstance(data, dict) and "error" in data and not data.get("choices"):
+                                if is_dead_model_http_error(200, body) and not switched_dead_model:
+                                    dead_m = str(cur_payload.get("model") or "")
+                                    new_m = await resolve_live_gateway_model(
+                                        dead_m,
+                                        chat_endpoint_url=self.base_url,
+                                        headers=self._headers,
+                                        static_fallback=self.fallback_model,
+                                    )
+                                    if new_m and new_m != dead_m:
+                                        logger.warning(
+                                            "LLM model %s unavailable (embedded error) — auto-resolved via /models to %s",
+                                            dead_m,
+                                            new_m,
+                                        )
+                                        switched_dead_model = True
+                                        self.model = new_m
+                                        cur_payload = {**cur_payload, "model": new_m}
+                                        continue
                                 err = data.get("error") or {}
                                 code = int(err.get("code") or 0) if str(err.get("code") or "").isdigit() else 0
                                 if code in RETRYABLE_HTTP or code >= 500:
@@ -687,28 +971,38 @@ class _OpenRouter:
                                     return None
                             else:
                                 return data
-                        elif (
-                            r.status in (400, 404)
-                            and (
-                                "no endpoints found" in body_low
-                                or "not a valid model" in body_low
-                                or "unknown model" in body_low
-                                or "noprovidersformodel" in body_low
+                        elif is_dead_model_http_error(r.status, body) and not switched_dead_model:
+                            dead_m = str(cur_payload.get("model") or "")
+                            new_m = await resolve_live_gateway_model(
+                                dead_m,
+                                chat_endpoint_url=self.base_url,
+                                headers=self._headers,
+                                static_fallback=self.fallback_model,
                             )
-                            and not switched_dead_model
-                            and self.fallback_model
-                            and cur_payload.get("model") != self.fallback_model
-                        ):
-                            logger.warning(
-                                "LLM model %s unavailable (%d), switching to fallback %s",
-                                cur_payload.get("model"),
+                            if new_m and new_m != dead_m:
+                                logger.warning(
+                                    "LLM model %s unavailable (HTTP %d) — auto-resolved via /models to %s",
+                                    dead_m,
+                                    r.status,
+                                    new_m,
+                                )
+                                switched_dead_model = True
+                                self.model = new_m
+                                cur_payload = {**cur_payload, "model": new_m}
+                                continue
+                            if r.status == 400 and not stripped_optional:
+                                clean_p = _strip_optional_fields(cur_payload)
+                                if clean_p is not None:
+                                    stripped_optional = True
+                                    cur_payload = clean_p
+                                    continue
+                            logger.error(
+                                "LLM dead-model fallback exhausted for model=%s (HTTP %d): %s",
+                                dead_m,
                                 r.status,
-                                self.fallback_model,
+                                body[:260],
                             )
-                            switched_dead_model = True
-                            self.model = self.fallback_model
-                            cur_payload = {**cur_payload, "model": self.fallback_model}
-                            continue
+                            return None
                         elif r.status == 400 and not stripped_optional:
                             clean_p = _strip_optional_fields(cur_payload)
                             if clean_p is not None:
@@ -738,6 +1032,7 @@ class _OpenRouter:
                 last = f"{type(exc).__name__}: {exc}"
             if attempt < self.max_attempts:
                 await asyncio.sleep(self.base_delay * (2 ** (attempt - 1)))
+            attempt += 1
         logger.error(
             "LLM API failed after %d attempts: model=%s last=%s",
             self.max_attempts, cur_payload.get("model"), last,

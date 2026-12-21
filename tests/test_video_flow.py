@@ -1680,16 +1680,28 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert short_costs["cartoon"][0] == " (~$0.19)" and short_costs["cinema"][0] == " (~$0.19)"
     assert long_costs["cartoon"][0] == " (~$0.20)" and long_costs["cinema"][0] == " (~$0.20)"
 
-    # На Шаге 2 для `Кино` и `Мульт` доступны ДВЕ прозрачные кнопки: статика ($0.00 · Ken Burns) И оживление сцен 1 и 4!
-    kb_car_prev = vf._kb_preview_ready(jid_p, theme="cartoon", veo_est_cost_usd=0.48, anim14_est_cost_usd=0.24)
+    # На Шаге 2 для `Кино` и `Мульт` доступны ТРИ прозрачных пресета: `full` (ВСЕ сцены), `rhythm` (Живой ритм K/N) и `static` (Черновик $0.00)!
+    kb_car_prev = vf._kb_preview_ready(jid_p, theme="cartoon", veo_est_cost_usd=1.28, rhythm_est_cost_usd=0.96, n_shots=4)
     car_prev_cbs = {b.callback_data: b.text for row in kb_car_prev.inline_keyboard for b in row}
-    assert f"vid:render_noveo:{jid_p}" in car_prev_cbs and "$0.00 · Ken Burns" in car_prev_cbs[f"vid:render_noveo:{jid_p}"]
-    assert f"vid:render_anim14:{jid_p}" in car_prev_cbs and "Оживить сцены 1 и 4" in car_prev_cbs[f"vid:render_anim14:{jid_p}"]
+    assert f"vid:render_full:{jid_p}" in car_prev_cbs and "Живое видео: ВСЕ сцены (4/4 · +$1.28)" in car_prev_cbs[f"vid:render_full:{jid_p}"]
+    assert f"vid:render_rhythm:{jid_p}" in car_prev_cbs and "Живой ритм: 3/4 сцен (+$0.96)" in car_prev_cbs[f"vid:render_rhythm:{jid_p}"]
+    assert f"vid:render_noveo:{jid_p}" in car_prev_cbs and "Черновик: статика ($0.00)" in car_prev_cbs[f"vid:render_noveo:{jid_p}"]
 
-    # На готовом MP4 со статикой доступна отдельная явная кнопка `✨ Оживить сцены 1 и 4` (`vid:render_anim14:<id>`)
-    kb_car_done_nv = vf._kb_done(jid_p, has_en=False, lang="ru", can_upgrade_anim14=True, anim14_est_cost_usd=0.24)
+    # На готовом MP4 со статикой доступны кнопки инкрементального апгрейда до `full` и `rhythm`!
+    kb_car_done_nv = vf._kb_done(
+        jid_p,
+        has_en=False,
+        lang="ru",
+        can_upgrade_full=True,
+        full_upgrade_cost_usd=1.28,
+        can_upgrade_rhythm=True,
+        rhythm_upgrade_cost_usd=0.96,
+        n_shots=4,
+    )
     car_done_cbs = [b.callback_data for row in kb_car_done_nv.inline_keyboard for b in row]
-    assert f"vid:render_anim14:{jid_p}" in car_done_cbs and f"vid:tmenu:{jid_p}:done" in car_done_cbs
+    assert f"vid:render_full:{jid_p}" in car_done_cbs
+    assert f"vid:render_rhythm:{jid_p}" in car_done_cbs
+    assert f"vid:tmenu:{jid_p}:done" in car_done_cbs
 
     l_cnt = len(runner.launches)
     for t_pick, expected_btn_sub in (
@@ -1767,10 +1779,11 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     await _drain_bg()
     jc = await st.get_video_job(jid_c)
     assert jc is not None and jc.lang == "ru" and jc.theme == "cartoon" and jc.state == "script_edit"
-    kb_prev_c = vf._kb_preview_ready(jid_c, theme="cartoon", veo_est_cost_usd=0.48, anim14_est_cost_usd=0.24)
+    kb_prev_c = vf._kb_preview_ready(jid_c, theme="cartoon", veo_est_cost_usd=1.28, rhythm_est_cost_usd=0.96)
     btn_txts = [b.text for row in kb_prev_c.inline_keyboard for b in row]
-    assert any("$0.00 · Ken Burns" in t for t in btn_txts)
-    assert any("Оживить сцены 1 и 4" in t and "$0.24" in t for t in btn_txts)
+    assert any("Черновик: статика ($0.00)" in t for t in btn_txts)
+    assert any("Живое видео: ВСЕ сцены" in t and "$1.28" in t for t in btn_txts)
+    assert any("Живой ритм" in t and "$0.96" in t for t in btn_txts)
     assert any("Другой шаблон ($0 TTS)" in t for t in btn_txts)
     assert any("Перерисовать кадры" in t for t in btn_txts)
 
@@ -2407,6 +2420,7 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     """
     assert vf.DEFAULT_TESTER_DAILY_VIDEO_CAP == 10
     assert vf.DEFAULT_TESTER_DAILY_NANOBANANA_CAP == 40
+    assert vf.DEFAULT_TESTER_DAILY_I2V_SEC_CAP == 100
     monkeypatch.delenv("TESTER_ALLOW_PAID_I2V", raising=False)
     assert vf._is_tester_paid_i2v_allowed() is True
 
@@ -2414,6 +2428,7 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     monkeypatch.setenv("ELEVENLABS_VOICE_ID_SISTER", "voice_sister_222")
     monkeypatch.setenv("TESTER_DAILY_VIDEO_CAP", "2")
     monkeypatch.setenv("TESTER_DAILY_NANOBANANA_CAP", "5")
+    monkeypatch.setenv("TESTER_DAILY_I2V_SEC_CAP", "14")
     monkeypatch.setenv("VIDEO_ALLOWED_USERS", "999111222")
 
     st = store.Store(str(tmp_path / "gi14n.db"), str(tmp_path / "pub.jsonl"))
@@ -2567,15 +2582,19 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     assert usage_after_p1["videos_used"] == 1 and usage_after_p1["scenes_used"] == 4
     photo_kb = bot.sent_photos[-1]["reply_markup"]
     photo_cbs = [b.callback_data for row in photo_kb.inline_keyboard for b in row]
-    # Кнопка `✨ Оживить сцены 1 и 4 + MP4 (+~$...)` стоит ПЕРВОЙ строкой сразу после генерации сцен!
-    assert photo_kb.inline_keyboard[0][0].callback_data.startswith("vid:render_anim14:1")
-    assert "+~$" in photo_kb.inline_keyboard[0][0].text
+    # Кнопки `🔥 Живое видео: ВСЕ сцены` и `✨ Живой ритм` стоят первыми строками сразу после генерации сцен!
+    assert photo_kb.inline_keyboard[0][0].callback_data.startswith("vid:render_full:1")
+    assert "Живое видео: ВСЕ сцены" in photo_kb.inline_keyboard[0][0].text and "+$" in photo_kb.inline_keyboard[0][0].text
+    assert photo_kb.inline_keyboard[1][0].callback_data.startswith("vid:render_rhythm:1")
+    assert "Живой ритм: 3/4 сцен" in photo_kb.inline_keyboard[1][0].text
     assert any(c.startswith("vid:render_noveo:1") for c in photo_cbs)
 
-    # Даже если VLM вернул FAIL, кнопка оживления сцен 1 и 4 остаётся первой строкой (`vid:force_render_anim14`)!
-    kb_vlm_fail = vf._kb_preview_ready(1, theme="true_crime", anim14_est_cost_usd=0.96, vlm_fail=True, rev=1)
-    assert kb_vlm_fail.inline_keyboard[0][0].callback_data == "vid:force_render_anim14:1:1"
-    assert "+~$0.96" in kb_vlm_fail.inline_keyboard[0][0].text
+    # Даже если VLM вернул FAIL, кнопки `full` и `rhythm` остаются первыми строками (`vid:force_render_full`, `vid:force_render_rhythm`)!
+    kb_vlm_fail = vf._kb_preview_ready(1, theme="true_crime", veo_est_cost_usd=1.28, rhythm_est_cost_usd=0.96, vlm_fail=True, rev=1)
+    assert kb_vlm_fail.inline_keyboard[0][0].callback_data == "vid:force_render_full:1:1"
+    assert "+$1.28" in kb_vlm_fail.inline_keyboard[0][0].text
+    assert kb_vlm_fail.inline_keyboard[1][0].callback_data == "vid:force_render_rhythm:1:1"
+    assert "+$0.96" in kb_vlm_fail.inline_keyboard[1][0].text
 
     # 3. Целевая правка 1 сцены (`4 + 1 = 5 <= 5`) проходит, а полный реролл 4 кадров (`5 + 4 > 5`) блокируется!
     m_sc_edit = make_message(bot, text="Сцена 2: Старинный ключ и сургучная печать на зелёном сукне", uid=GI14N_ID, mid=102)
@@ -2591,13 +2610,23 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     assert len(runner.launches) == l_before_rscene
     assert "лимит сцен Nano Banana" in bot.sent_messages[-1]["text"]
 
-    # Тестовому пользователю доступен полный боевой рендер `✨ Оживить сцены 1 и 4 + MP4` (`vid:render_anim14`)!
-    l_before_anim14 = len(runner.launches)
-    await cb_handler(_cq(f"vid:render_anim14:1:{rev_cur}", GI14N_ID, "Gi14n"))
+    # Тестовому пользователю доступен боевой рендер `✨ Живой ритм: 3/4 сцен` (`vid:render_rhythm`, 12с <= 14с суточного лимита)!
+    l_before_rhythm = len(runner.launches)
+    await cb_handler(_cq(f"vid:render_rhythm:1:{rev_cur}", GI14N_ID, "Gi14n"))
     await _drain()
-    assert runner.launches[l_before_anim14]["step"] == "render"
-    assert runner.launches[l_before_anim14]["request_payload"]["animate_scenes"] == [1, 4]
+    assert runner.launches[l_before_rhythm]["step"] == "render"
+    assert runner.launches[l_before_rhythm]["request_payload"]["animate_scenes"] == [1, 2, 4]
     assert (await st.get_video_job(1)).state == "done"
+
+    # Фиксируем 12 секунд I2V за сегодня и проверяем `TESTER_DAILY_I2V_SEC_CAP=14`:
+    # запрос `full` на ещё 4 новых секунды (`12 + 4 = 16 > 14`) блокируется у тестера, а статика `$0.00` остаётся открыта!
+    await st.record_cost(0, GI14N_ID, True, 0, 0, 0, cost_usd=0.96, kind="video_veo", chars=12)
+    usage_i2v_now = await st.get_tester_daily_usage(GI14N_ID)
+    assert usage_i2v_now["i2v_sec_used"] >= 12
+    l_before_cap = len(runner.launches)
+    await cb_handler(_cq(f"vid:render_full:1:{rev_cur}", GI14N_ID, "Gi14n"))
+    assert len(runner.launches) == l_before_cap
+    assert "суточный лимит живого видео I2V" in bot.sent_messages[-1]["text"]
 
     # 4. Ролик #2 проходит (и текстовая правка внутри Ролика #2 разрешена), а Ролик #3 блокируется по `TESTER_DAILY_VIDEO_CAP=2`!
     m2 = make_message(bot, text="/v Дело об исчезнувшем саквояже на Николаевском вокзале", uid=GI14N_ID, mid=103)
@@ -2631,7 +2660,11 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     monkeypatch.setenv("TESTER_ALLOW_PAID_I2V", "0")
     assert vf._is_tester_paid_i2v_allowed() is False
     kb_off = vf._kb_preview_ready(1, theme="true_crime", allow_paid_i2v=ctx._allow_paid_i2v_for_user(GI14N_ID))
-    assert not any(b.callback_data.startswith("vid:render_anim14:") for row in kb_off.inline_keyboard for b in row)
+    assert not any(
+        b.callback_data.startswith(("vid:render_full:", "vid:render_rhythm:", "vid:render_anim14:"))
+        for row in kb_off.inline_keyboard
+        for b in row
+    )
 
 
 @pytest.mark.asyncio
@@ -2776,7 +2809,7 @@ async def test_post_job87_card_voice_profile_and_nonblocking_nb_vlm_note(
     assert "VLM-заметка</b> (не блокирует рендер)" in photo_msg["caption"]
     assert "VLM FAIL" not in photo_msg["caption"]
     first_btn = photo_msg["reply_markup"].inline_keyboard[0][0]
-    assert first_btn.callback_data.startswith(f"vid:render_anim14:{jid}")
+    assert first_btn.callback_data.startswith(f"vid:render_full:{jid}")
 
 
 @pytest.mark.asyncio

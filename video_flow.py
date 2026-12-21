@@ -71,6 +71,7 @@ _ACTIVE_NB_THEMES: tuple[str, ...] = ("cinema", "cartoon", "true_crime")
 DEFAULT_TESTER_DAILY_VIDEO_CAP = 10
 DEFAULT_TESTER_DAILY_NANOBANANA_CAP = 40
 DEFAULT_TESTER_DAILY_I2V_RENDERS_CAP = 20
+DEFAULT_TESTER_DAILY_I2V_SEC_CAP = 100
 MAX_TESTER_VOICE_REROLLS_PER_JOB = 3
 
 
@@ -754,6 +755,14 @@ def _get_tester_daily_i2v_renders_cap() -> int:
         return DEFAULT_TESTER_DAILY_I2V_RENDERS_CAP
 
 
+def _get_tester_daily_i2v_sec_cap() -> int:
+    raw = str(_get_video_env().get("TESTER_DAILY_I2V_SEC_CAP", DEFAULT_TESTER_DAILY_I2V_SEC_CAP)).strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return DEFAULT_TESTER_DAILY_I2V_SEC_CAP
+
+
 def _is_tester_paid_i2v_allowed() -> bool:
     val = _get_video_env().get("TESTER_ALLOW_PAID_I2V")
     raw = str("1" if val is None or not str(val).strip() else val).strip().lower()
@@ -771,8 +780,112 @@ def _default_anim14_est_cost_usd() -> float:
     return round(8.0 * _default_i2v_rate_usd_per_sec(), 2)
 
 
-def _default_full_i2v_est_cost_usd() -> float:
-    return round(16.0 * _default_i2v_rate_usd_per_sec(), 2)
+def _default_rhythm_est_cost_usd(n_shots: int = 4) -> float:
+    n = max(1, int(n_shots or 4))
+    k = n if n <= 2 else len({1, 2} | set(range(4, n + 1, 2)) | {n})
+    return round(float(k * 4) * _default_i2v_rate_usd_per_sec(), 2)
+
+
+def _default_full_i2v_est_cost_usd(n_shots: int = 4) -> float:
+    n = max(1, int(n_shots or 4))
+    return round(float(n * 4) * _default_i2v_rate_usd_per_sec(), 2)
+
+
+def _compute_preset_indices_local(n_shots: int, preset: str) -> list[int]:
+    try:
+        _ensure_twidgest_on_sys_path()
+        from core.cartoon_video_engine import compute_motion_preset_indices  # type: ignore[import-not-found]
+
+        return list(compute_motion_preset_indices(n_shots, preset))
+    except Exception:
+        n = max(0, int(n_shots or 0))
+        if n <= 0 or preset in ("static", "noveo"):
+            return []
+        if preset in ("full", "all", "veo"):
+            return list(range(1, n + 1))
+        if preset == "anim14":
+            return sorted({1, n})
+        return list(range(1, n + 1)) if n <= 2 else sorted({1, 2} | set(range(4, n + 1, 2)) | {n})
+
+
+def _load_job_motion_plan_summary(
+    job: store.VideoJob | None,
+    *,
+    already_animated: set[int] | list[int] | None = None,
+) -> dict[str, Any]:
+    """Читает реальные бакеты `cartoon_plan` текущего джоба и считает инкрементальную оценку `+$...` и секунды с учётом кэша."""
+    n_default = 4
+    if job is not None:
+        sc_b = (job.script_dict() or {}).get("beats")
+        if isinstance(sc_b, list) and len(sc_b) >= 3:
+            n_default = len(sc_b)
+    wd = Path(job.work_dir) if (job is not None and job.work_dir) else None
+    sd = (_try_read_json(wd / "story_data.json") or {}) if (wd and (wd / "story_data.json").is_file()) else {}
+    cp = sd.get("cartoon_plan") if isinstance(sd.get("cartoon_plan"), dict) else {}
+    shots = [s for s in (cp.get("shots") or []) if isinstance(s, dict)]
+    n_shots = len(shots) if shots else max(1, n_default)
+    full_idxs = _compute_preset_indices_local(n_shots, "full")
+    rhythm_idxs = _compute_preset_indices_local(n_shots, "rhythm")
+    done_set = {int(x) for x in (already_animated or ()) if int(x) > 0}
+    if not done_set and cp:
+        last_rm = str(cp.get("last_render_mode") or "").strip()
+        if last_rm == "veo":
+            done_set = set(full_idxs)
+        elif last_rm.startswith("anim:"):
+            done_set = {int(x) for x in last_rm.split(":", 1)[1].split(",") if x.strip().isdigit()}
+
+    if shots:
+        try:
+            _ensure_twidgest_on_sys_path()
+            from core.cartoon_video_engine import estimate_preset_upgrade_cost  # type: ignore[import-not-found]
+
+            live_flag = _is_live_cartoon_fal_enabled()
+            i2v_mod = str(cp.get("i2v_model") or "") or None
+            gen_aud = bool(cp.get("generate_audio", False))
+            est_full = estimate_preset_upgrade_cost(
+                shots, wd, full_idxs, model_id=i2v_mod, generate_audio=gen_aud, already_animated=done_set, live_fal=live_flag
+            )
+            est_rhy = estimate_preset_upgrade_cost(
+                shots, wd, rhythm_idxs, model_id=i2v_mod, generate_audio=gen_aud, already_animated=done_set, live_fal=live_flag
+            )
+            return {
+                "n_shots": n_shots,
+                "full_indices": full_idxs,
+                "rhythm_indices": rhythm_idxs,
+                "full_cost_usd": float(est_full["total_preset_cost_usd"]),
+                "full_uncached_cost_usd": float(est_full["uncached_cost_usd"]),
+                "full_uncached_sec": int(est_full["uncached_sec"]),
+                "full_missing_indices": list(est_full["missing_indices"]),
+                "rhythm_cost_usd": float(est_rhy["total_preset_cost_usd"]),
+                "rhythm_uncached_cost_usd": float(est_rhy["uncached_cost_usd"]),
+                "rhythm_uncached_sec": int(est_rhy["uncached_sec"]),
+                "rhythm_missing_indices": list(est_rhy["missing_indices"]),
+                "shots": shots,
+                "cartoon_plan": cp,
+            }
+        except Exception:
+            pass
+
+    full_def = float(cp.get("veo_est_cost_usd") or _default_full_i2v_est_cost_usd(n_shots))
+    rhy_def = float(cp.get("rhythm_est_cost_usd") or _default_rhythm_est_cost_usd(n_shots))
+    miss_full = sorted(set(full_idxs) - done_set)
+    miss_rhy = sorted(set(rhythm_idxs) - done_set)
+    rate = _default_i2v_rate_usd_per_sec()
+    return {
+        "n_shots": n_shots,
+        "full_indices": full_idxs,
+        "rhythm_indices": rhythm_idxs,
+        "full_cost_usd": full_def,
+        "full_uncached_cost_usd": round(len(miss_full) * 4.0 * rate, 4) if done_set else full_def,
+        "full_uncached_sec": len(miss_full) * 4,
+        "full_missing_indices": miss_full,
+        "rhythm_cost_usd": rhy_def,
+        "rhythm_uncached_cost_usd": round(len(miss_rhy) * 4.0 * rate, 4) if done_set else rhy_def,
+        "rhythm_uncached_sec": len(miss_rhy) * 4,
+        "rhythm_missing_indices": miss_rhy,
+        "shots": shots,
+        "cartoon_plan": cp,
+    }
 
 
 def _resolve_job_voice_key(job: store.VideoJob, script: dict[str, Any] | None = None, *, theme: str | None = None) -> str:
@@ -1020,8 +1133,11 @@ def _kb_preview_ready(
     *,
     theme: str = "cartoon",
     veo_est_cost_usd: float = 0.0,
+    rhythm_est_cost_usd: float = 0.0,
     anim14_est_cost_usd: float = 0.0,
     anim14_partial: bool = False,
+    n_shots: int = 4,
+    rhythm_count: int = 0,
     vlm_fail: bool = False,
     rev: int = 0,
     allow_paid_i2v: bool = True,
@@ -1029,12 +1145,19 @@ def _kb_preview_ready(
     cur_theme = _norm_theme(theme)
     rev_suf = f":{int(rev)}" if int(rev) > 0 else ""
     is_nb_theme = cur_theme in _ACTIVE_NB_THEMES
-    eff_anim14 = (
-        anim14_est_cost_usd
-        if anim14_est_cost_usd > 0
-        else (round(veo_est_cost_usd * 0.5, 2) if veo_est_cost_usd > 0 else _default_anim14_est_cost_usd())
+    eff_n = max(1, int(n_shots or 4))
+    eff_rhy_idxs = _compute_preset_indices_local(eff_n, "rhythm")
+    eff_k = int(rhythm_count) if int(rhythm_count or 0) > 0 else len(eff_rhy_idxs)
+    eff_full = veo_est_cost_usd if veo_est_cost_usd > 0 else _default_full_i2v_est_cost_usd(eff_n)
+    eff_rhythm = (
+        rhythm_est_cost_usd
+        if rhythm_est_cost_usd > 0
+        else (
+            round(eff_full * eff_k / max(1, eff_n), 2)
+            if veo_est_cost_usd > 0
+            else _default_rhythm_est_cost_usd(eff_n)
+        )
     )
-    part_note = " · частично" if anim14_partial else ""
     if vlm_fail:
         if is_nb_theme:
             fail_rows: list[list[InlineKeyboardButton]] = []
@@ -1042,15 +1165,24 @@ def _kb_preview_ready(
                 fail_rows.append(
                     [
                         InlineKeyboardButton(
-                            text=f"✨ Оживить сцены 1 и 4 + MP4 (+~${eff_anim14:.2f}{part_note})",
-                            callback_data=f"vid:force_render_anim14:{job_id}{rev_suf}",
+                            text=f"🔥 Живое видео: ВСЕ сцены ({eff_n}/{eff_n} · +${eff_full:.2f})",
+                            callback_data=f"vid:force_render_full:{job_id}{rev_suf}",
                         )
                     ]
                 )
+                if eff_k < eff_n:
+                    fail_rows.append(
+                        [
+                            InlineKeyboardButton(
+                                text=f"✨ Живой ритм: {eff_k}/{eff_n} сцен (+${eff_rhythm:.2f})",
+                                callback_data=f"vid:force_render_rhythm:{job_id}{rev_suf}",
+                            )
+                        ]
+                    )
             fail_rows.extend(
                 [
-                    [InlineKeyboardButton(text="⚠️ Собрать MP4 ($0.00 · Ken Burns) несмотря на FAIL", callback_data=f"vid:force_render_noveo:{job_id}{rev_suf}")],
-                    [InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
+                    [InlineKeyboardButton(text="⚠️ Черновик: статика ($0.00) несмотря на FAIL", callback_data=f"vid:force_render_noveo:{job_id}{rev_suf}")],
+                    [InlineKeyboardButton(text=f"🔄 Перерисовать кадры (~${eff_n * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
                     [
                         InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
                         InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
@@ -1076,17 +1208,26 @@ def _kb_preview_ready(
             nb_rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"✨ Оживить сцены 1 и 4 + MP4 (+~${eff_anim14:.2f}{part_note})",
-                        callback_data=f"vid:render_anim14:{job_id}{rev_suf}",
+                        text=f"🔥 Живое видео: ВСЕ сцены ({eff_n}/{eff_n} · +${eff_full:.2f})",
+                        callback_data=f"vid:render_full:{job_id}{rev_suf}",
                     )
                 ]
             )
+            if eff_k < eff_n:
+                nb_rows.append(
+                    [
+                        InlineKeyboardButton(
+                            text=f"✨ Живой ритм: {eff_k}/{eff_n} сцен (+${eff_rhythm:.2f})",
+                            callback_data=f"vid:render_rhythm:{job_id}{rev_suf}",
+                        )
+                    ]
+                )
         nb_rows.extend(
             [
-                [InlineKeyboardButton(text="🚀 Собрать MP4 на статике ($0.00 · Ken Burns)", callback_data=f"vid:render_noveo:{job_id}{rev_suf}")],
+                [InlineKeyboardButton(text="🖼 Черновик: статика ($0.00)", callback_data=f"vid:render_noveo:{job_id}{rev_suf}")],
                 [
                     InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
-                    InlineKeyboardButton(text="🔄 Перерисовать кадры (~$0.16)", callback_data=f"vid:rscene:{job_id}{rev_suf}"),
+                    InlineKeyboardButton(text=f"🔄 Перерисовать кадры (~${eff_n * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}"),
                 ],
                 [
                     InlineKeyboardButton(text="🎲 Дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}{rev_suf}"),
@@ -1116,6 +1257,12 @@ def _kb_done(
     *,
     has_en: bool = False,
     lang: str = "ru",
+    can_upgrade_full: bool = False,
+    full_upgrade_cost_usd: float = 0.0,
+    can_upgrade_rhythm: bool = False,
+    rhythm_upgrade_cost_usd: float = 0.0,
+    n_shots: int = 4,
+    rhythm_count: int = 0,
     can_upgrade_anim14: bool = False,
     anim14_est_cost_usd: float = 0.0,
     can_upgrade_veo: bool = False,
@@ -1125,12 +1272,33 @@ def _kb_done(
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     rev_suf = f":{int(rev)}" if int(rev) > 0 else ""
-    if allow_paid_i2v and can_upgrade_anim14:
-        est_a = f"~${anim14_est_cost_usd:.2f}" if anim14_est_cost_usd > 0 else f"~${_default_anim14_est_cost_usd():.2f}"
-        rows.append([InlineKeyboardButton(text=f"✨ Оживить сцены 1 и 4 ({est_a})", callback_data=f"vid:render_anim14:{job_id}{rev_suf}")])
-    elif allow_paid_i2v and can_upgrade_veo:
-        est_s = f"~${veo_est_cost_usd:.2f}" if veo_est_cost_usd > 0 else f"~${_default_full_i2v_est_cost_usd():.2f}"
-        rows.append([InlineKeyboardButton(text=f"✨ Апгрейд через I2V ({est_s})", callback_data=f"vid:upgrade_veo:{job_id}{rev_suf}")])
+    eff_n = max(1, int(n_shots or 4))
+    eff_k = int(rhythm_count) if int(rhythm_count or 0) > 0 else len(_compute_preset_indices_local(eff_n, "rhythm"))
+    if allow_paid_i2v and (can_upgrade_full or can_upgrade_veo):
+        fc = full_upgrade_cost_usd if full_upgrade_cost_usd > 0 else (
+            veo_est_cost_usd if veo_est_cost_usd > 0 else _default_full_i2v_est_cost_usd(eff_n)
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🔥 Живое видео: ВСЕ сцены ({eff_n}/{eff_n} · +${fc:.2f})",
+                    callback_data=f"vid:render_full:{job_id}{rev_suf}",
+                )
+            ]
+        )
+    if allow_paid_i2v and (can_upgrade_rhythm or (can_upgrade_anim14 and not can_upgrade_full)):
+        rc = rhythm_upgrade_cost_usd if rhythm_upgrade_cost_usd > 0 else (
+            anim14_est_cost_usd if anim14_est_cost_usd > 0 else _default_rhythm_est_cost_usd(eff_n)
+        )
+        if eff_k < eff_n or not (can_upgrade_full or can_upgrade_veo):
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"✨ Живой ритм: {eff_k}/{eff_n} сцен (+${rc:.2f})",
+                        callback_data=f"vid:render_rhythm:{job_id}{rev_suf}",
+                    )
+                ]
+            )
     if str(lang or "ru").strip().lower() != "en":
         label = "🇬🇧 Отправить EN-дубль ($0.00 кэш)" if has_en else "🇬🇧 EN-дубль (~$0.04 TTS, $0.00 кадры)"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"vid:duben:{job_id}")])
@@ -2882,32 +3050,37 @@ class VideoFlowContext:
         job_theme_cur = _norm_theme(getattr(job, "theme", "dark"))
         is_nb_cur = job_theme_cur in _ACTIVE_NB_THEMES
         allow_i2v_cur = self._allow_paid_i2v_for_user(job.user_id)
-        veo_est = float(meta.get("veo_est_cost_usd") or pf.get("veo_est_cost_usd") or 0.0)
-        veo_sec = int(meta.get("veo_total_sec") or pf.get("veo_total_sec") or 0)
-        anim14_est = float(meta.get("anim14_est_cost_usd") or pf.get("anim14_est_cost_usd") or 0.0)
+        plan_sum_cur = _load_job_motion_plan_summary(job) if is_nb_cur else {}
+        c_shots = int(meta.get("cartoon_shots") or pf.get("cartoon_shots") or plan_sum_cur.get("n_shots") or 4)
+        veo_est = float(
+            plan_sum_cur.get("full_uncached_cost_usd")
+            or meta.get("veo_est_cost_usd")
+            or pf.get("veo_est_cost_usd")
+            or _default_full_i2v_est_cost_usd(c_shots)
+        )
+        rhythm_est = float(
+            plan_sum_cur.get("rhythm_uncached_cost_usd")
+            or meta.get("rhythm_est_cost_usd")
+            or pf.get("rhythm_est_cost_usd")
+            or _default_rhythm_est_cost_usd(c_shots)
+        )
+        rhythm_k = len(plan_sum_cur.get("rhythm_indices") or _compute_preset_indices_local(c_shots, "rhythm"))
+        anim14_est = float(meta.get("anim14_est_cost_usd") or pf.get("anim14_est_cost_usd") or rhythm_est)
         anim14_partial = bool(meta.get("anim14_partial_kb_indices"))
-        if is_nb_cur and (veo_est <= 0 or anim14_est <= 0):
-            sd_c = _try_read_json(Path(job.work_dir) / "story_data.json") or {}
-            cp_c = sd_c.get("cartoon_plan") if isinstance(sd_c.get("cartoon_plan"), dict) else {}
-            veo_est = veo_est or float(cp_c.get("veo_est_cost_usd") or _default_full_i2v_est_cost_usd())
-            veo_sec = veo_sec or int(cp_c.get("total_video_sec") or 16)
-            anim14_est = anim14_est or float(cp_c.get("anim14_est_cost_usd") or round(veo_est * 0.5, 2))
-            anim14_partial = anim14_partial or bool(cp_c.get("anim14_partial_kb_indices"))
 
         cur_rev = _get_card_rev(job)
         theme_lbl_cur = _theme_badge(job_theme_cur)
         if is_nb_cur:
-            c_shots = int(meta.get("cartoon_shots") or pf.get("cartoon_shots") or 4)
             head_em = "🕵️" if job_theme_cur == "true_crime" else ("🎬" if job_theme_cur == "cinema" else "🎨")
             i2v_cap_line = (
-                f"\n• Оживить сцены 1 и 4 (<code>fal.ai I2V</code>): <b>+~${anim14_est:.2f}</b>"
+                f"\n• Живое видео (<code>fal.ai I2V</code>): все {c_shots}/{c_shots} (<b>+${veo_est:.2f}</b>) · ритм {rhythm_k}/{c_shots} (<b>+${rhythm_est:.2f}</b>)"
                 if allow_i2v_cur
                 else ""
             )
             caption = (
                 f"{head_em} <b>Раскадровка #{job_id} · {theme_lbl_cur} · Шаг 2/3 — Превью готово</b>\n"
                 f"• Кадров Nano Banana: <b>{c_shots}</b> ({dur_s:.1f}с) · Расход сейчас: <b>{cost_s}</b>\n"
-                f"• Сборка MP4 на статике (Ken Burns): <b>$0.00</b>"
+                f"• Черновик на статике (Ken Burns): <b>$0.00</b>"
                 f"{i2v_cap_line}{note_blk}\n\n"
                 f"<i>Правка одной сцены (~$0.04, $0 TTS): <code>Сцена 2: ...</code> · Ударение: <code>винЯт</code>.</i>"
             )[:1020]
@@ -2925,8 +3098,11 @@ class VideoFlowContext:
             job_id,
             theme=job_theme_cur,
             veo_est_cost_usd=veo_est,
+            rhythm_est_cost_usd=rhythm_est,
             anim14_est_cost_usd=anim14_est,
             anim14_partial=anim14_partial,
+            n_shots=c_shots,
+            rhythm_count=rhythm_k,
             vlm_fail=vlm_blocked_now,
             rev=cur_rev,
             allow_paid_i2v=allow_i2v_cur,
@@ -3161,16 +3337,15 @@ class VideoFlowContext:
                 f"{scope_note}\n"
                 f"Суммарный расход: <b>${tot_cost:.4f}</b>"
             )
-            anim_est_rv = 0.0
             cur_rv_job = job_fresh or job
-            if cur_rv_job.work_dir:
-                sd_rv = _try_read_json(Path(cur_rv_job.work_dir) / "story_data.json") or {}
-                cp_rv = sd_rv.get("cartoon_plan") if isinstance(sd_rv.get("cartoon_plan"), dict) else {}
-                anim_est_rv = float(cp_rv.get("anim14_est_cost_usd") or 0.0)
+            rv_sum = _load_job_motion_plan_summary(cur_rv_job)
             kb_rv = _kb_preview_ready(
                 job_id,
                 theme=getattr(cur_rv_job, "theme", "dark"),
-                anim14_est_cost_usd=anim_est_rv,
+                veo_est_cost_usd=float(rv_sum.get("full_uncached_cost_usd") or 0.0),
+                rhythm_est_cost_usd=float(rv_sum.get("rhythm_uncached_cost_usd") or 0.0),
+                n_shots=int(rv_sum.get("n_shots") or 4),
+                rhythm_count=len(rv_sum.get("rhythm_indices") or []),
                 vlm_fail=_vlm_gate_state(cur_rv_job)[0],
                 rev=rev_rv,
                 allow_paid_i2v=self._allow_paid_i2v_for_user(cur_rv_job.user_id),
@@ -3227,14 +3402,46 @@ class VideoFlowContext:
                     "ℹ️ В тестовом доступе платное I2V-оживление отключено — собери MP4 за $0.00 на статике (Ken Burns).",
                 )
                 return False
+            usage_i2v = await self.st.get_tester_daily_usage(pre_j.user_id)
             i2v_cap = _get_tester_daily_i2v_renders_cap()
-            if i2v_cap > 0:
-                usage_i2v = await self.st.get_tester_daily_usage(pre_j.user_id)
-                if int(usage_i2v.get("i2v_renders_used") or 0) >= i2v_cap:
+            if i2v_cap > 0 and int(usage_i2v.get("i2v_renders_used") or 0) >= i2v_cap:
+                await bot.send_message(
+                    chat_id,
+                    f"⏳ Достигнут суточный лимит платных I2V-оживлений ({usage_i2v['i2v_renders_used']}/{i2v_cap}) — "
+                    f"черновик на статике ($0.00 · Ken Burns) по-прежнему доступен.",
+                )
+                return False
+            i2v_sec_cap = _get_tester_daily_i2v_sec_cap()
+            if i2v_sec_cap > 0:
+                used_sec = int(usage_i2v.get("i2v_sec_used") or 0)
+                plan_chk = _load_job_motion_plan_summary(pre_j)
+                n_chk = int(plan_chk.get("n_shots") or 4)
+                req_targets = anim_req_chk if anim_req_chk else list(range(1, n_chk + 1))
+                shots_chk = list(plan_chk.get("shots") or [])
+                if shots_chk:
+                    try:
+                        _ensure_twidgest_on_sys_path()
+                        from core.cartoon_video_engine import estimate_preset_upgrade_cost  # type: ignore[import-not-found]
+
+                        cp_chk = plan_chk.get("cartoon_plan") or {}
+                        est_chk = estimate_preset_upgrade_cost(
+                            shots_chk,
+                            Path(pre_j.work_dir) if pre_j.work_dir else None,
+                            req_targets,
+                            model_id=str(cp_chk.get("i2v_model") or "") or None,
+                            generate_audio=bool(cp_chk.get("generate_audio", False)),
+                            live_fal=_is_live_cartoon_fal_enabled(),
+                        )
+                        needed_sec = int(est_chk["uncached_sec"])
+                    except Exception:
+                        needed_sec = len(req_targets) * 4
+                else:
+                    needed_sec = len(req_targets) * 4
+                if needed_sec > 0 and (used_sec + needed_sec > i2v_sec_cap):
                     await bot.send_message(
                         chat_id,
-                        f"⏳ Достигнут суточный лимит платных I2V-оживлений ({usage_i2v['i2v_renders_used']}/{i2v_cap}) — "
-                        f"сборка MP4 на статике ($0.00 · Ken Burns) по-прежнему доступна.",
+                        f"⏳ Достигнут суточный лимит живого видео I2V ({used_sec}/{i2v_sec_cap}с, запрос +{needed_sec}с) — "
+                        f"черновик на статике ($0.00 · Ken Burns) по-прежнему доступен.",
                     )
                     return False
         if pre_j is not None:
@@ -3242,13 +3449,7 @@ class VideoFlowContext:
             if vlm_blocked and not force_vlm_override:
                 iss_s = "; ".join(vlm_issues[:3]) or "VLM QC failed"
                 pre_theme = _norm_theme(getattr(pre_j, "theme", "cartoon"))
-                veo_est_b = 0.0
-                anim14_est_b = 0.0
-                if pre_theme in _ACTIVE_NB_THEMES and pre_j.work_dir:
-                    sd_v = _try_read_json(Path(pre_j.work_dir) / "story_data.json") or {}
-                    cp_v = sd_v.get("cartoon_plan") if isinstance(sd_v.get("cartoon_plan"), dict) else {}
-                    veo_est_b = float(cp_v.get("veo_est_cost_usd") or _default_full_i2v_est_cost_usd())
-                    anim14_est_b = float(cp_v.get("anim14_est_cost_usd") or _default_anim14_est_cost_usd())
+                v_sum = _load_job_motion_plan_summary(pre_j) if pre_theme in _ACTIVE_NB_THEMES else {}
                 await bot.send_message(
                     chat_id,
                     f"🔴 <b>Видео #{job_id}: рендер заблокирован (VLM FAIL)</b>\n"
@@ -3258,8 +3459,10 @@ class VideoFlowContext:
                     reply_markup=_kb_preview_ready(
                         job_id,
                         theme=pre_theme,
-                        veo_est_cost_usd=veo_est_b,
-                        anim14_est_cost_usd=anim14_est_b,
+                        veo_est_cost_usd=float(v_sum.get("full_uncached_cost_usd") or 0.0),
+                        rhythm_est_cost_usd=float(v_sum.get("rhythm_uncached_cost_usd") or 0.0),
+                        n_shots=int(v_sum.get("n_shots") or 4),
+                        rhythm_count=len(v_sum.get("rhythm_indices") or []),
                         vlm_fail=True,
                         rev=_get_card_rev(pre_j),
                         allow_paid_i2v=self._allow_paid_i2v_for_user(pre_j.user_id),
@@ -3313,30 +3516,54 @@ class VideoFlowContext:
                 runtime_max_sec=360,
             )
         elif is_nb_ren:
-            sd_r = _try_read_json(wd / "story_data.json") or {}
-            cp_r = sd_r.get("cartoon_plan") if isinstance(sd_r.get("cartoon_plan"), dict) else {}
-            shots_r = list(cp_r.get("shots") or [])
-            n_shots_r = max(2, len(shots_r) or 4)
-            eff_anim_list = anim_list if anim_list else (
-                sorted({1, n_shots_r}) if animate_scenes is not None else []
+            plan_r = _load_job_motion_plan_summary(job)
+            cp_r = plan_r.get("cartoon_plan") or {}
+            shots_r = list(plan_r.get("shots") or [])
+            n_shots_r = len(shots_r) if shots_r else max(4, int(plan_r.get("n_shots") or 4))
+            eff_anim_list = sorted({int(x) for x in anim_list if 1 <= int(x) <= n_shots_r}) if anim_list else (
+                sorted({1, n_shots_r}) if animate_scenes is not None else list(range(1, n_shots_r + 1))
             )
-            is_anim14 = bool(eff_anim_list) and len(eff_anim_list) < n_shots_r
-            suffix_mp4 = f"{ren_theme}_anim14" if is_anim14 else ren_theme
+            is_partial_i2v = bool(eff_anim_list) and len(eff_anim_list) < n_shots_r
+            if not is_partial_i2v:
+                suffix_mp4 = ren_theme
+            elif len(eff_anim_list) == 2 and eff_anim_list[0] == 1:
+                suffix_mp4 = f"{ren_theme}_anim14"
+            else:
+                suffix_mp4 = f"{ren_theme}_rhythm"
             out_mp4 = wd / f"essayist_video_{job_id}_{suffix_mp4}.mp4"
             _swap_cached_en_mp4_for_theme(wd, f"{ren_theme}_noveo", suffix_mp4)
-            if is_anim14:
-                veo_est_r = float(cp_r.get("anim14_est_cost_usd") or _default_anim14_est_cost_usd())
-                veo_sec_r = int(cp_r.get("anim14_total_sec") or 8)
-                scenes_lbl = ", ".join(f"#{x}" for x in eff_anim_list)
-            else:
-                veo_est_r = float(cp_r.get("veo_est_cost_usd") or _default_full_i2v_est_cost_usd())
-                veo_sec_r = int(cp_r.get("total_video_sec") or 16)
-                scenes_lbl = "все сцены"
             live_veo_flag = _is_live_cartoon_fal_enabled()
+            veo_est_r = 0.0
+            veo_sec_r = 0
+            if shots_r:
+                try:
+                    _ensure_twidgest_on_sys_path()
+                    from core.cartoon_video_engine import estimate_preset_upgrade_cost  # type: ignore[import-not-found]
+
+                    est_r = estimate_preset_upgrade_cost(
+                        shots_r,
+                        wd,
+                        eff_anim_list,
+                        model_id=str(cp_r.get("i2v_model") or "") or None,
+                        generate_audio=bool(cp_r.get("generate_audio", False)),
+                        live_fal=live_veo_flag,
+                    )
+                    veo_est_r = float(est_r["uncached_cost_usd"])
+                    veo_sec_r = int(est_r["uncached_sec"])
+                except Exception:
+                    pass
+            if veo_sec_r <= 0 and not shots_r:
+                veo_sec_r = len(eff_anim_list) * 4
+                veo_est_r = round(float(veo_sec_r) * _default_i2v_rate_usd_per_sec(), 2)
+            scenes_lbl = (
+                f"все {n_shots_r}/{n_shots_r} сцен"
+                if len(eff_anim_list) == n_shots_r
+                else f"сцены {', '.join(f'#{x}' for x in eff_anim_list)} ({len(eff_anim_list)}/{n_shots_r})"
+            )
             await bot.send_message(
                 chat_id,
                 f"✨ Видео #{job_id} ({_theme_badge(ren_theme)}): оживляю {scenes_lbl} через <code>fal.ai I2V 9:16</code> "
-                f"({veo_sec_r}с, ~${veo_est_r:.2f}{'' if live_veo_flag else ' [MOCK $0]'}) и монтирую MP4… ~1–2 мин.",
+                f"(+{veo_sec_r}с из API, +~${veo_est_r:.2f}{'' if live_veo_flag else ' [MOCK $0]'}) и монтирую MP4… ~1–2 мин.",
                 parse_mode="HTML",
             )
             req_payload_v: dict[str, Any] = {
@@ -3418,7 +3645,15 @@ class VideoFlowContext:
                 return
 
             veo_cost = float(res.get("veo_cost_usd") or res.get("cost_usd") or 0.0)
-            if veo_cost > 0:
+            info = res.get("render") or {}
+            veo_billable_sec = int(
+                res.get("veo_billable_sec")
+                or (info.get("veo_billable_sec") if isinstance(info, dict) else 0)
+                or 0
+            )
+            if veo_billable_sec <= 0 and veo_cost > 0:
+                veo_billable_sec = max(1, int(round(veo_cost / max(0.01, _default_i2v_rate_usd_per_sec()))))
+            if veo_cost > 0 or veo_billable_sec > 0:
                 await self.st.record_cost(
                     job.channel_id or 0,
                     job.user_id,
@@ -3426,13 +3661,13 @@ class VideoFlowContext:
                     0, 0, 0,
                     cost_usd=veo_cost,
                     kind="video_veo",
-                    chars=0,
+                    chars=veo_billable_sec,
                 )
-                await self.st.add_video_job_cost(job_id, veo_cost)
-                job = await self.st.get_video_job(job_id) or job
+                if veo_cost > 0:
+                    await self.st.add_video_job_cost(job_id, veo_cost)
+                    job = await self.st.get_video_job(job_id) or job
 
             mp4_path = str(res.get("mp4_path") or "")
-            info = res.get("render") or {}
             mp4_p = Path(mp4_path)
             if not mp4_p.is_file():
                 if await self.st.update_video_job_if_state(
@@ -3481,15 +3716,29 @@ class VideoFlowContext:
             # Сохраняем mp4_path заранее, но переводим в `done` ТОЛЬКО ПОСЛЕ успешной доставки!
             await self.st.update_video_job_if_state(job_id, ("rendering",), mp4_path=mp4_path)
             has_en_ready = bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file())
-            anim14_up_est = 0.0
-            can_up_anim14 = False
+            can_up_full = False
+            can_up_rhythm = False
+            full_up_est = 0.0
+            rhy_up_est = 0.0
+            n_shots_done = 4
+            rhy_k_done = 3
             allow_i2v_done = self._allow_paid_i2v_for_user(job.user_id)
-            if allow_i2v_done and cur_done_theme in _ACTIVE_NB_THEMES and (is_no_veo_done or bool(failed_i2v_done)) and job.work_dir:
-                wd_d = Path(job.work_dir)
-                sd_d = _try_read_json(wd_d / "story_data.json") or {}
-                cp_d = sd_d.get("cartoon_plan") if isinstance(sd_d.get("cartoon_plan"), dict) else {}
-                anim14_up_est = float(cp_d.get("anim14_est_cost_usd") or _default_anim14_est_cost_usd())
-                can_up_anim14 = True
+            if allow_i2v_done and cur_done_theme in _ACTIVE_NB_THEMES and job.work_dir:
+                failed_idx_set = {
+                    int(x.get("index"))
+                    for x in failed_i2v_done
+                    if isinstance(x, dict) and str(x.get("index") or "").isdigit()
+                }
+                already_anim_set = {int(x) for x in anim_idxs_done if str(x).isdigit()} - failed_idx_set
+                sum_done = _load_job_motion_plan_summary(job, already_animated=already_anim_set)
+                n_shots_done = int(sum_done.get("n_shots") or 4)
+                rhy_k_done = len(sum_done.get("rhythm_indices") or [])
+                if sum_done.get("full_missing_indices"):
+                    can_up_full = True
+                    full_up_est = float(sum_done.get("full_uncached_cost_usd") or 0.0)
+                if sum_done.get("rhythm_missing_indices"):
+                    can_up_rhythm = True
+                    rhy_up_est = float(sum_done.get("rhythm_uncached_cost_usd") or 0.0)
             await bot.send_video(
                 chat_id,
                 video=FSInputFile(str(mp4_p)),
@@ -3503,8 +3752,12 @@ class VideoFlowContext:
                     job_id,
                     has_en=has_en_ready,
                     lang=getattr(job, "lang", "ru"),
-                    can_upgrade_anim14=can_up_anim14,
-                    anim14_est_cost_usd=anim14_up_est,
+                    can_upgrade_full=can_up_full,
+                    full_upgrade_cost_usd=full_up_est,
+                    can_upgrade_rhythm=can_up_rhythm,
+                    rhythm_upgrade_cost_usd=rhy_up_est,
+                    n_shots=n_shots_done,
+                    rhythm_count=rhy_k_done,
                     rev=_get_card_rev(job),
                     allow_paid_i2v=allow_i2v_done,
                 ),
@@ -4383,18 +4636,14 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             elif job.state == "scene_failed" or origin == "fail":
                 kb_back = _kb_scene_failed(job_id)
             else:
-                veo_est_b = 0.0
-                anim_est_b = 0.0
-                if cur_theme in _ACTIVE_NB_THEMES and job.work_dir:
-                    sd_b = _try_read_json(Path(job.work_dir) / "story_data.json") or {}
-                    cp_b = sd_b.get("cartoon_plan") if isinstance(sd_b.get("cartoon_plan"), dict) else {}
-                    veo_est_b = float(cp_b.get("veo_est_cost_usd") or _default_full_i2v_est_cost_usd())
-                    anim_est_b = float(cp_b.get("anim14_est_cost_usd") or _default_anim14_est_cost_usd())
+                b_sum = _load_job_motion_plan_summary(job) if cur_theme in _ACTIVE_NB_THEMES else {}
                 kb_back = _kb_preview_ready(
                     job_id,
                     theme=cur_theme,
-                    veo_est_cost_usd=veo_est_b,
-                    anim14_est_cost_usd=anim_est_b,
+                    veo_est_cost_usd=float(b_sum.get("full_uncached_cost_usd") or 0.0),
+                    rhythm_est_cost_usd=float(b_sum.get("rhythm_uncached_cost_usd") or 0.0),
+                    n_shots=int(b_sum.get("n_shots") or 4),
+                    rhythm_count=len(b_sum.get("rhythm_indices") or []),
                     vlm_fail=_vlm_gate_state(job)[0],
                     rev=cur_rev_b,
                     allow_paid_i2v=allow_i2v_b,
@@ -4636,7 +4885,22 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             return
 
         # Проверка ревизии карточки `rev` на платных/рендер-кнопках (все живые карточки несут `:rev >= 1`)
-        if action in ("rebuild_scene", "rscene", "reroll", "force_render_noveo", "force_render_anim14", "force_render", "render_noveo", "render_anim14", "upgrade_veo", "render") and len(parts) >= 4 and parts[3].isdigit():
+        if action in (
+            "rebuild_scene",
+            "rscene",
+            "reroll",
+            "force_render_noveo",
+            "force_render_full",
+            "force_render_rhythm",
+            "force_render_anim14",
+            "force_render",
+            "render_noveo",
+            "render_full",
+            "render_rhythm",
+            "render_anim14",
+            "upgrade_veo",
+            "render",
+        ) and len(parts) >= 4 and parts[3].isdigit():
             clicked_rev = int(parts[3])
             cur_job_rev = _get_card_rev(job)
             if clicked_rev != cur_job_rev:
@@ -4704,22 +4968,27 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
-        if action in ("render_anim14", "force_render_anim14"):
-            n_beats_a = max(2, len((job.script_dict() or {}).get("beats") or []) or 4)
-            if job.work_dir:
-                sd_a = _try_read_json(Path(job.work_dir) / "story_data.json") or {}
-                cp_a = sd_a.get("cartoon_plan") if isinstance(sd_a.get("cartoon_plan"), dict) else {}
-                if isinstance(cp_a.get("shots"), list) and cp_a["shots"]:
-                    n_beats_a = max(2, len(cp_a["shots"]))
-            anim_pair = sorted({1, n_beats_a})
-            await cq.answer("Оживляю сцены 1 и 4 + собираю MP4…")
+        if action in ("render_full", "force_render_full", "render_rhythm", "force_render_rhythm", "render_anim14", "force_render_anim14"):
+            sum_act = _load_job_motion_plan_summary(job)
+            n_beats_a = max(1, int(sum_act.get("n_shots") or 4))
+            if action in ("render_full", "force_render_full"):
+                anim_targets_cb = _compute_preset_indices_local(n_beats_a, "full")
+                ans_lbl = f"Оживляю все {n_beats_a}/{n_beats_a} сцен + собираю MP4…"
+            elif action in ("render_rhythm", "force_render_rhythm"):
+                anim_targets_cb = _compute_preset_indices_local(n_beats_a, "rhythm")
+                ans_lbl = f"Оживляю ритм ({len(anim_targets_cb)}/{n_beats_a} сцен) + собираю MP4…"
+            else:
+                n_leg = len(sum_act.get("shots") or []) or max(2, len((job.script_dict() or {}).get("beats") or []) or 4)
+                anim_targets_cb = sorted({1, n_leg})
+                ans_lbl = "Оживляю крайние сцены + собираю MP4…"
+            await cq.answer(ans_lbl)
             if await ctx.start_render_step(
                 cq.bot,
                 chat_id,
                 job_id,
                 no_veo=False,
-                animate_scenes=anim_pair,
-                force_vlm_override=(action == "force_render_anim14"),
+                animate_scenes=anim_targets_cb,
+                force_vlm_override=action.startswith("force_"),
             ):
                 await _safe_edit_markup(cq.message, kb=None)
             return

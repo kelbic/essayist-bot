@@ -261,7 +261,7 @@ def test_deterministic_and_fast_llm_story_matching_24h_same_channel(tmp_path, mo
     async def _fake_fast_matcher(self, payload):
         seen_matcher_payloads.append(payload)
         assert "plugins" not in payload
-        assert payload["model"] == "google/gemini-2.5-flash-lite"
+        assert payload["model"] == "google/gemini-3.5-flash-lite"
         return {
             "choices": [{
                 "message": {
@@ -291,7 +291,7 @@ def test_deterministic_and_fast_llm_story_matching_24h_same_channel(tmp_path, mo
 
 
 def test_anti_repeat_prompt_card_preview_native_reply_and_deleted_fallback(tmp_path, monkeypatch):
-    now = datetime(2026, 12, 2, 19, 0, 0, tzinfo=timezone.utc)
+    now = datetime.now(timezone.utc)
     tw_db = _seed_twidgest_db(str(tmp_path / "tw_pub.db"), now)
     es_db = str(tmp_path / "es_pub.db")
     local_store = store.Store(es_db, publish_log=str(tmp_path / "pub.jsonl"))
