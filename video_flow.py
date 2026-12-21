@@ -698,6 +698,56 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
     )
 
 
+def _kb_choose_length(job_id: int, *, preferred_scenes: int = 0) -> InlineKeyboardMarkup:
+    m4 = "⭐ " if int(preferred_scenes or 0) == 4 else ""
+    m6 = "⭐ " if int(preferred_scenes or 0) == 6 else ""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"{m4}⚡ ~22с (4 сцены)", callback_data=f"vid:len:{job_id}:4"),
+                InlineKeyboardButton(text=f"{m6}📖 ~40с (6 сцен)", callback_data=f"vid:len:{job_id}:6"),
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vid:back_lang:{job_id}"),
+                InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
+            ],
+        ]
+    )
+
+
+def _format_choose_lang_card(job_id: int, source_text: str) -> str:
+    return (
+        f"🎬 <b>Видео #{job_id} — выбери язык сценария</b> ($0.00)\n"
+        f"<i>{html.escape(_safe_excerpt(source_text or '[фото]', 200))}</i>\n\n"
+        f"Сначала выберем язык и длину ролика (<b>⚡ ~22с</b> или <b>📖 ~40с</b>), "
+        f"а затем напишем сценарий. Визуальный шаблон "
+        f"(<b>🎬 Кино</b>, <b>🎨 Мульт</b> или <b>🕵️ True Crime</b>) "
+        f"можно переключать прямо на карточке сценария."
+    )
+
+
+def _format_choose_length_card(
+    job_id: int,
+    *,
+    lang: str,
+    source_text: str,
+    preferred_scenes: int = 0,
+) -> str:
+    lang_badge = "🇬🇧 EN" if str(lang or "ru").strip().lower() == "en" else "🇷🇺 RU"
+    pref_note = (
+        "\n\n<i>⭐ Отмечен твой последний выбранный формат.</i>"
+        if int(preferred_scenes or 0) in (4, 6)
+        else ""
+    )
+    return (
+        f"🎬 <b>Видео #{job_id} · {lang_badge} — выбери длину ролика</b> ($0.00)\n"
+        f"<i>{html.escape(_safe_excerpt(source_text or '[фото]', 200))}</i>\n\n"
+        f"• <b>⚡ ~22с (4 сцены)</b> — быстрый хук + плотный факт и развязка\n"
+        f"• <b>📖 ~40с (6 сцен)</b> — 6-актная мини-история с поворотом в середине"
+        f"{pref_note}"
+    )
+
+
 _CACHED_IMAGE_BACKEND: Any = None
 
 
@@ -1881,7 +1931,7 @@ class VideoFlowContext:
         job_id: int,
         *,
         allowed_from: tuple[str, ...] = (
-            "choose_format", "choose_lang", "needs_source_text", "script_edit", "preview_ready", "scene_failed", "failed"
+            "choose_format", "choose_lang", "choose_length", "needs_source_text", "script_edit", "preview_ready", "scene_failed", "failed"
         ),
         angle_hint: str = "",
         edit_instruction: str = "",
@@ -4693,7 +4743,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
         if action == "go":
             ok, _, reason = await ctx.st.claim_video_job_transition(
                 job_id,
-                ("choose_format", "choose_lang", "failed"),
+                ("choose_format", "choose_lang", "choose_length", "failed"),
                 "choose_lang",
                 check_global_busy=False,
                 bump_attempt=False,
@@ -4704,11 +4754,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             await cq.answer("Выбери язык сценария")
             await _safe_edit_markup(
                 cq.message,
-                f"🎬 <b>Видео #{job_id} — выбери язык сценария</b> ($0.00)\n"
-                f"<i>{html.escape(_safe_excerpt(job.source_text or '[фото]', 200))}</i>\n\n"
-                f"Сначала напишем сценарий, а формат длины (<b>⚡ ~22с</b> / <b>📖 ~40с</b>) и визуальный шаблон "
-                f"(<b>🎬 Кино</b>, <b>🎨 Мульт</b> или <b>🕵️ True Crime</b>) "
-                f"можно переключать прямо на карточке.",
+                _format_choose_lang_card(job_id, job.source_text),
                 kb=_kb_choose_lang(job_id),
             )
             return
@@ -4720,19 +4766,83 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if lang_pick not in ("ru", "en"):
                 await cq.answer("Неверный язык", show_alert=True)
                 return
-            if job.state not in ("choose_lang", "choose_format", "failed"):
-                await cq.answer(f"Выбор языка недоступен ({job.state})", show_alert=True)
+            ok, _, reason = await ctx.st.claim_video_job_transition(
+                job_id,
+                ("choose_lang", "choose_length", "choose_format", "failed"),
+                "choose_length",
+                check_global_busy=False,
+                bump_attempt=False,
+            )
+            if not ok:
+                await cq.answer(f"Выбор языка недоступен ({reason})", show_alert=True)
                 return
             await ctx.st.update_video_job(job_id, lang=lang_pick, theme=theme_pick)
+            prefs_len = await ctx.st.get_video_user_prefs(cq.from_user.id)
+            pref_sc_ui = int(prefs_len.get("preferred_scenes") or 0)
             lang_lbl = "🇬🇧 English" if lang_pick == "en" else "🇷🇺 Русский"
-            await cq.answer(f"{lang_lbl} — пишу сценарий…")
+            await cq.answer(f"{lang_lbl} — выбери длину ролика")
+            await _safe_edit_markup(
+                cq.message,
+                _format_choose_length_card(
+                    job_id,
+                    lang=lang_pick,
+                    source_text=job.source_text,
+                    preferred_scenes=pref_sc_ui,
+                ),
+                kb=_kb_choose_length(job_id, preferred_scenes=pref_sc_ui),
+            )
+            return
+
+        if action == "len" and len(parts) >= 4:
+            raw_len_pick = parts[3].strip()
+            if raw_len_pick not in ("4", "6"):
+                await cq.answer("Неверный формат длины", show_alert=True)
+                return
+            if job.state not in ("choose_length", "choose_lang", "choose_format", "failed"):
+                await cq.answer(f"Выбор длины недоступен ({job.state})", show_alert=True)
+                return
+            want_len_scenes = int(raw_len_pick)
+            await ctx.st.set_video_user_prefs(
+                cq.from_user.id,
+                preferred_scenes=want_len_scenes,
+                username=getattr(cq.from_user, "username", None) or "",
+            )
+            ov_len = job.job_overrides()
+            ov_len["target_scenes"] = want_len_scenes
+            pver_len = _resolve_job_prompt_version(job_id, n_scenes=want_len_scenes)
+            await ctx.st.update_video_job(
+                job_id,
+                prompt_version=pver_len,
+                job_overrides_json=json.dumps(ov_len, ensure_ascii=False),
+            )
+            len_lbl = "📖 История ~40с (6 сцен)" if want_len_scenes == 6 else "⚡ ~22с (4 сцены)"
+            await cq.answer(f"{len_lbl} — пишу сценарий…")
             if await ctx.start_script_step(
                 cq.bot,
                 chat_id,
                 job_id,
-                allowed_from=("choose_lang", "choose_format", "failed"),
+                allowed_from=("choose_length", "choose_lang", "choose_format", "failed"),
             ):
                 await _safe_edit_markup(cq.message, kb=None)
+            return
+
+        if action == "back_lang":
+            ok, _, reason = await ctx.st.claim_video_job_transition(
+                job_id,
+                ("choose_length",),
+                "choose_lang",
+                check_global_busy=False,
+                bump_attempt=False,
+            )
+            if not ok:
+                await cq.answer(f"Сейчас недоступно ({reason})", show_alert=True)
+                return
+            await cq.answer("Назад к выбору языка")
+            await _safe_edit_markup(
+                cq.message,
+                _format_choose_lang_card(job_id, job.source_text),
+                kb=_kb_choose_lang(job_id),
+            )
             return
 
         if action == "tmenu":
@@ -4966,7 +5076,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         if action == "essay":
             ok, _, reason = await ctx.st.claim_video_job_transition(
-                job_id, ("choose_format", "choose_lang", "script_edit"), "choose_essay_channel",
+                job_id, ("choose_format", "choose_lang", "choose_length", "script_edit"), "choose_essay_channel",
                 check_global_busy=False, bump_attempt=False,
             )
             if not ok:
@@ -5205,7 +5315,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     cq.bot,
                     chat_id,
                     job_id,
-                    allowed_from=("choose_format", "choose_lang", "needs_source_text", "script_edit", "failed"),
+                    allowed_from=("choose_format", "choose_lang", "choose_length", "needs_source_text", "script_edit", "failed"),
                     force_unfurl=True,
                 ):
                     await _safe_edit_markup(cq.message, kb=None)

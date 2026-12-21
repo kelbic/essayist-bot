@@ -1580,9 +1580,21 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     await cb_handler(_FakeCQ("vid:back_fmt:1"))
     assert (await st.get_video_job(1)).state == "choose_format"
 
-    # Снова `vid:go:1` -> выбираем `🇬🇧 English` (`vid:lang:1:en`) -> дефолтный шаблон `cartoon` (`Мульт`)
+    # Снова `vid:go:1` -> выбираем `🇬🇧 English` (`vid:lang:1:en`) -> открывается `choose_length` ($0.00 до генерации промпта!)
     await cb_handler(_FakeCQ("vid:go:1"))
     await cb_handler(_FakeCQ("vid:lang:1:en"))
+    j_len = await st.get_video_job(1)
+    assert j_len is not None and j_len.lang == "en" and j_len.state == "choose_length"
+    assert runner.launches == []  # $0.00 и 0 вызовов LLM до выбора длины ролика!
+    len_kb = edited[-1][1]
+    len_cbs = [b.callback_data for row in len_kb.inline_keyboard for b in row]
+    assert len_cbs == ["vid:len:1:4", "vid:len:1:6", "vid:back_lang:1", "vid:cancel:1"]
+
+    # Кнопка «⬅️ Назад» на выборе длины возвращает `choose_lang`, затем снова выбираем EN и `⚡ ~22с (4 сцены)` (`vid:len:1:4`)
+    await cb_handler(_FakeCQ("vid:back_lang:1"))
+    assert (await st.get_video_job(1)).state == "choose_lang"
+    await cb_handler(_FakeCQ("vid:lang:1:en"))
+    await cb_handler(_FakeCQ("vid:len:1:4"))
     await _drain_bg()
     j_en = await st.get_video_job(1)
     assert j_en is not None and j_en.lang == "en" and j_en.theme == "cartoon" and j_en.state == "script_edit"
@@ -1658,6 +1670,7 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     jid_p = await st.create_video_job(user_id=ADMIN_ID, source_text="Зимой Земля ближе к Солнцу", state="choose_format")
     await cb_handler(_FakeCQ(f"vid:go:{jid_p}"))
     await cb_handler(_FakeCQ(f"vid:lang:{jid_p}:ru"))
+    await cb_handler(_FakeCQ(f"vid:len:{jid_p}:4"))
     await _drain_bg()
     jp = await st.get_video_job(jid_p)
     assert jp is not None and jp.lang == "ru" and jp.theme == "cartoon" and jp.state == "script_edit"
@@ -1776,6 +1789,7 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     # 9. Обратная совместимость прямых callback `vid:lang:<id>:<lang>:<theme>` и проверки `render_anim14` systemd-run
     jid_c = await st.create_video_job(user_id=ADMIN_ID, source_text="Как робот переплыл океан", state="choose_format")
     await cb_handler(_FakeCQ(f"vid:lang:{jid_c}:ru:cartoon"))
+    await cb_handler(_FakeCQ(f"vid:len:{jid_c}:4"))
     await _drain_bg()
     jc = await st.get_video_job(jid_c)
     assert jc is not None and jc.lang == "ru" and jc.theme == "cartoon" and jc.state == "script_edit"
@@ -1964,6 +1978,7 @@ async def test_pavelmosk_video_tester_access_and_isolation(tmp_path: Path, monke
     # 4. `@pavelmosk` проходит сценарий -> правит сцену -> рендерит MP4 без Veo -> получает кэшированный EN-дубль
     await cb_handler(_make_cq("vid:go:1", PAVEL_ID, "pavelmosk"))
     await cb_handler(_make_cq("vid:lang:1:ru:cartoon", PAVEL_ID, "pavelmosk"))
+    await cb_handler(_make_cq("vid:len:1:4", PAVEL_ID, "pavelmosk"))
     await _drain_bg()
     j_pavel = await st.get_video_job(1)
     assert j_pavel is not None and j_pavel.state == "script_edit" and j_pavel.theme == "cartoon"
@@ -2556,6 +2571,8 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
 
     await cb_handler(_cq("vid:go:1", GI14N_ID, "Gi14n"))
     await cb_handler(_cq("vid:lang:1:ru", GI14N_ID, "Gi14n"))
+    assert (await st.get_video_job(1)).state == "choose_length"
+    await cb_handler(_cq("vid:len:1:4", GI14N_ID, "Gi14n"))
     await _drain()
 
     await cb_handler(_cq("vid:theme:1:true_crime", GI14N_ID, "Gi14n"))
@@ -3038,14 +3055,28 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     assert script_payloads[-1]["voice_key"] == "author_male"
     assert script_payloads[-1]["n_scenes"] == 6
 
-    # 4. У другого тестера (`@pavelmosk`) стартовый дефолт остаётся `author_male` и `4` сцены
-    m_pv_1 = make_message(bot, text="/v Инженерный разбор сбоя DNS", uid=PAVEL_UID, mid=801)
+    # 4. У другого тестера (`@pavelmosk`) стартовый дефолт остаётся `author_male` и `4` сцены,
+    #    а при обычном входе (без `/v`) выбор длины `📖 ~40с (6 сцен)` идёт СРАЗУ после языка ДО генерации промпта!
+    m_pv_1 = make_message(bot, text="Инженерный разбор сбоя DNS", uid=PAVEL_UID, mid=801, forward=True)
     m_pv_1.from_user.username = "pavelmosk"
     await ctx.handle_grouped_input([m_pv_1])
+    pv_jid = 4
+    launches_pre_pv = len(script_payloads)
+    await cb_handler(_cq(f"vid:go:{pv_jid}", PAVEL_UID, "pavelmosk"))
+    await cb_handler(_cq(f"vid:lang:{pv_jid}:ru", PAVEL_UID, "pavelmosk"))
+    assert (await st.get_video_job(pv_jid)).state == "choose_length"
+    assert len(script_payloads) == launches_pre_pv  # 0 вызовов LLM до выбора длины!
+
+    await cb_handler(_cq(f"vid:len:{pv_jid}:6", PAVEL_UID, "pavelmosk"))
     await _drain_bg()
+    assert len(script_payloads) == launches_pre_pv + 1
     assert script_payloads[-1]["voice_key"] == "author_male"
-    assert script_payloads[-1]["n_scenes"] == 4
-    assert script_payloads[-1]["prompt_version"] == "v3_director"
+    assert script_payloads[-1]["n_scenes"] == 6
+    assert script_payloads[-1]["prompt_version"] == "v3_story6_arc"
+    # И на следующей карточке выбора длины у `@pavelmosk` его выбор `6` помечен `⭐`
+    kb_len_saved = vf._kb_choose_length(99, preferred_scenes=(await st.get_video_user_prefs(PAVEL_UID))["preferred_scenes"])
+    len_btn_txts = [b.text for row in kb_len_saved.inline_keyboard for b in row]
+    assert any(t.startswith("⭐ ") and "6 сцен" in t for t in len_btn_txts)
 
 
 

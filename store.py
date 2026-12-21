@@ -1338,7 +1338,7 @@ class Store:
                 "WHERE user_id=? AND created_at >= ? AND created_at < ?"
                 + excl_clause +
                 " AND ("
-                "state NOT IN ('choose_format', 'choose_lang', 'choose_essay_channel', 'routed_essay', 'cancelled') "
+                "state NOT IN ('choose_format', 'choose_lang', 'choose_length', 'choose_essay_channel', 'routed_essay', 'cancelled') "
                 "OR COALESCE(cost_usd, 0.0) > 0 OR tts_path != '' OR mp4_path != ''"
                 ")",
                 v_params,
