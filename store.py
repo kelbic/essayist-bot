@@ -150,6 +150,7 @@ class VideoJob:
     tts_model: str = "eleven_multilingual_v2"
     lang: str = "ru"
     theme: str = "dark"
+    prompt_version: str = ""
 
     def media_paths(self) -> list[str]:
         try:
@@ -197,6 +198,7 @@ _VIDEO_JOB_UPDATABLE_COLS = frozenset(
         "tts_model",
         "lang",
         "theme",
+        "prompt_version",
     }
 )
 
@@ -313,7 +315,8 @@ CREATE TABLE IF NOT EXISTS video_jobs (
     scene_source       TEXT NOT NULL DEFAULT '',
     tts_model          TEXT NOT NULL DEFAULT 'eleven_multilingual_v2',
     lang               TEXT NOT NULL DEFAULT 'ru',
-    theme              TEXT NOT NULL DEFAULT 'dark'
+    theme              TEXT NOT NULL DEFAULT 'dark',
+    prompt_version     TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_video_jobs_user_state ON video_jobs(user_id, state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_video_jobs_card ON video_jobs(user_id, card_msg_id);
@@ -427,6 +430,7 @@ class Store:
             ("tts_model", "TEXT NOT NULL DEFAULT 'eleven_multilingual_v2'"),
             ("lang", "TEXT NOT NULL DEFAULT 'ru'"),
             ("theme", "TEXT NOT NULL DEFAULT 'dark'"),
+            ("prompt_version", "TEXT NOT NULL DEFAULT ''"),
         )
         for col, ctype in extra:
             if col not in vcols:
@@ -957,6 +961,7 @@ class Store:
             tts_model=str(d.get("tts_model") or "eleven_multilingual_v2"),
             lang=("en" if str(d.get("lang") or "ru").strip().lower() == "en" else "ru"),
             theme=(str(d.get("theme") or "dark").strip().lower() if str(d.get("theme") or "dark").strip().lower() in _ALLOWED_VIDEO_THEMES else "dark"),
+            prompt_version=str(d.get("prompt_version") or ""),
         )
 
     async def create_video_job(
@@ -972,20 +977,22 @@ class Store:
         tts_model: str = "eleven_multilingual_v2",
         lang: str = "ru",
         theme: str = "dark",
+        prompt_version: str = "",
     ) -> int:
         now = _now()
         lang_norm = "en" if str(lang or "ru").strip().lower() == "en" else "ru"
         theme_norm = str(theme or "dark").strip().lower() if str(theme or "dark").strip().lower() in _ALLOWED_VIDEO_THEMES else "dark"
+        pver_norm = str(prompt_version or "").strip()[:64]
         media_json = json.dumps(list(media_paths or []), ensure_ascii=False)
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")
             cur = await db.execute(
                 "INSERT INTO video_jobs("
                 "user_id, source_msg_id, channel_id, source_text, media_json, "
-                "state, work_dir, tts_model, lang, theme, created_at, updated_at"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "state, work_dir, tts_model, lang, theme, prompt_version, created_at, updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (int(user_id), source_msg_id, channel_id, source_text or "",
-                 media_json, state, work_dir, tts_model, lang_norm, theme_norm, now, now),
+                 media_json, state, work_dir, tts_model, lang_norm, theme_norm, pver_norm, now, now),
             )
             await db.commit()
             return int(cur.lastrowid)

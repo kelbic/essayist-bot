@@ -1420,21 +1420,30 @@ async def test_default_flux_disabled_and_script_3_hook_variants_instant_swap(
         script_json=json.dumps(script3, ensure_ascii=False),
     )
 
-    # 2. Клавиатура и карточка показывают 3 кнопки `vid:var:<jid>:0..2` (<= 64 байт) и превью всех 3 хуков
+    # 2. Чистая карточка Шага 1: убраны `Вариант 1/3`, `📋 Формула:`, `3 варианта подачи` и кнопки `1️⃣/2️⃣/3️⃣`,
+    #    но старые `video_jobs` с `len(variants) > 1` (и даже с пустым top-level `voiceover_ru`) читаются без потерь!
     kb = vf._kb_script_edit(jid, script=script3)
-    var_row = kb.inline_keyboard[0]
-    assert len(var_row) == 3
-    assert [b.callback_data for b in var_row] == [f"vid:var:{jid}:0", f"vid:var:{jid}:1", f"vid:var:{jid}:2"]
-    assert all(len((b.callback_data or "").encode("utf-8")) <= 64 for b in var_row)
-    assert "✅" in var_row[0].text and "✅" not in var_row[1].text
+    all_cbs = [b.callback_data or "" for r in kb.inline_keyboard for b in r]
+    assert not any(cb.startswith("vid:var:") for cb in all_cbs)
 
     card_txt = vf._format_script_card(jid, script3)
-    assert "Вариант 1/3 · КОНФЛИКТ" in card_txt
+    assert "Вариант 1/3" not in card_txt
+    assert "3 варианта подачи" not in card_txt
+    assert "Формула:" not in card_txt
     assert "1. <b>СБОЙ</b> — терминал" in card_txt
     assert "voyager spacecraft" in card_txt
-    assert "МАСШТАБ" in card_txt and "АБСУРД" in card_txt
 
-    # 3. Реальный callback router `vid:var:<jid>:1` -> мгновенная замена в SQLite + script.json за $0.00
+    legacy_only_variants = {
+        "schema": "canvas_story_script_v2",
+        "active_variant": 1,
+        "variants": script3["variants"],
+    }
+    card_legacy = vf._format_script_card(jid, legacy_only_variants)
+    assert "Двадцать шесть миллиардов километров" in card_legacy
+    assert "26 МЛРД КМ // СИГНАЛ" in card_legacy
+    assert "1. <b>ОРБИТА</b> — траектория" in card_legacy
+
+    # 3. Обратная совместимость: старый callback `vid:var:<jid>:1` из истории чата не падает и обновляет карточку за $0.00
     router = vf.create_video_router(ctx)
     cb_handler = router.callback_query.handlers[0].callback
     edited: list[tuple[str, object]] = []
@@ -1468,8 +1477,9 @@ async def test_default_flux_disabled_and_script_3_hook_variants_instant_swap(
     assert "Двадцать шесть миллиардов" in sc_after["voiceover_ru"]
     assert sc_after["hud_title"] == "26 МЛРД КМ // СИГНАЛ"
     assert json.loads((wd / "script.json").read_text("utf-8"))["active_variant"] == 1
-    assert edited and "Вариант 2/3 · МАСШТАБ" in edited[-1][0]
-    assert "✅" in edited[-1][1].inline_keyboard[0][1].text
+    assert edited and "26 МЛРД КМ // СИГНАЛ" in edited[-1][0]
+    assert "Вариант 2/3" not in edited[-1][0]
+    assert not any((b.callback_data or "").startswith("vid:var:") for r in edited[-1][1].inline_keyboard for b in r)
     assert any("$0.00" in a for a in answers)
 
     # Не-админ игнорируется
@@ -2767,6 +2777,93 @@ async def test_post_job87_card_voice_profile_and_nonblocking_nb_vlm_note(
     assert "VLM FAIL" not in photo_msg["caption"]
     first_btn = photo_msg["reply_markup"].inline_keyboard[0][0]
     assert first_btn.callback_data.startswith(f"vid:render_anim14:{jid}")
+
+
+@pytest.mark.asyncio
+async def test_video_jobs_prompt_version_migration_and_ab_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет миграцию `video_jobs.prompt_version` и опциональный `SCRIPT_AB_SPLIT=1` по `job_id % 2` ($0.00)."""
+    import sqlite3 as _sq3
+
+    db_file = tmp_path / "legacy_pver.db"
+    with _sq3.connect(str(db_file)) as c0:
+        c0.execute(
+            "CREATE TABLE video_jobs ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, source_msg_id INTEGER, "
+            "channel_id INTEGER, source_text TEXT NOT NULL DEFAULT '', media_json TEXT NOT NULL DEFAULT '[]', "
+            "state TEXT NOT NULL DEFAULT 'choose_format', script_json TEXT NOT NULL DEFAULT '', "
+            "work_dir TEXT NOT NULL DEFAULT '', tts_path TEXT NOT NULL DEFAULT '', align_path TEXT NOT NULL DEFAULT '', "
+            "sheet_path TEXT NOT NULL DEFAULT '', mp4_path TEXT NOT NULL DEFAULT '', cost_usd REAL NOT NULL DEFAULT 0.0, "
+            "unit_name TEXT NOT NULL DEFAULT '', error_text TEXT NOT NULL DEFAULT '', card_msg_id INTEGER, "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)"
+        )
+    st = store.Store(str(db_file))
+    await st.init()
+    with _sq3.connect(str(db_file)) as c1:
+        cols = {r[1] for r in c1.execute("PRAGMA table_info(video_jobs)").fetchall()}
+    assert "prompt_version" in cols
+
+    monkeypatch.setenv("SCRIPT_PROMPT_VERSION", "v2_single")
+    monkeypatch.setenv("SCRIPT_AB_SPLIT", "1")
+    monkeypatch.setenv("SCRIPT_PROMPT_VERSION_A", "v2_arm_even")
+    monkeypatch.setenv("SCRIPT_PROMPT_VERSION_B", "v2_arm_odd")
+
+    payloads_seen: list[dict] = []
+
+    class _AbRunner:
+        async def launch(self, **kw) -> None:
+            payloads_seen.append(dict(kw["request_payload"]))
+            pver = kw["request_payload"].get("prompt_version", "")
+            Path(kw["result_path"]).write_text(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "step": "script",
+                        "script": {
+                            "prompt_version": pver,
+                            "hud_title": "SINGLE // TEST",
+                            "voiceover_ru": "Короткий сценарий для проверки версии промпта.",
+                            "beats": [{"index": 1, "title": "СЦЕНА 1", "visual": "Свеча на столе"}],
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+        async def wait_result(self, _u: str, res_p: Path, max_wait_s: float = 10.0) -> dict:
+            return json.loads(Path(res_p).read_text("utf-8"))
+
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=_AbRunner(),  # type: ignore[arg-type]
+        jobs_dir=tmp_path / "jobs_ab",
+        use_opus=False,
+    )
+    bot = FakeBot()
+    j1 = await st.create_video_job(user_id=ADMIN_ID, source_text="Topic odd", state="choose_format", theme="cinema")
+    j2 = await st.create_video_job(user_id=ADMIN_ID, source_text="Topic even", state="choose_format", theme="cinema")
+    assert j1 == 1 and j2 == 2
+
+    await ctx.start_script_step(bot, ADMIN_ID, j1)
+    await ctx.start_script_step(bot, ADMIN_ID, j2)
+    for _ in range(8):
+        if not vf._BG_TASKS:
+            break
+        await asyncio.gather(*list(vf._BG_TASKS))
+
+    row1 = await st.get_video_job(j1)
+    row2 = await st.get_video_job(j2)
+    assert row1 is not None and row1.prompt_version == "v2_arm_odd"
+    assert row2 is not None and row2.prompt_version == "v2_arm_even"
+    assert (row1.script_dict() or {}).get("prompt_version") == "v2_arm_odd"
+    assert (row2.script_dict() or {}).get("prompt_version") == "v2_arm_even"
+    assert [p["prompt_version"] for p in payloads_seen] == ["v2_arm_odd", "v2_arm_even"]
+
 
 
 

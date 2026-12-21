@@ -914,24 +914,6 @@ def _kb_script_edit(
     voice_key: str | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
-    variants = (script.get("variants") if isinstance(script, dict) else None) or []
-    if isinstance(variants, list) and len(variants) >= 2:
-        try:
-            active_idx = int((script or {}).get("active_variant") or 0)
-        except (TypeError, ValueError):
-            active_idx = 0
-        var_row: list[InlineKeyboardButton] = []
-        for idx, v in enumerate(variants[:3]):
-            if not isinstance(v, dict):
-                continue
-            num_em = _VARIANT_NUM_EMOJI[idx] if idx < len(_VARIANT_NUM_EMOJI) else f"{idx + 1}."
-            raw_lbl = str(v.get("angle_label") or f"Угол {idx + 1}").strip()
-            short_lbl = raw_lbl[:11].capitalize() if raw_lbl.isupper() else raw_lbl[:11]
-            mark = "✅ " if idx == active_idx else ""
-            cb_data = f"vid:var:{job_id}:{idx}"
-            var_row.append(InlineKeyboardButton(text=f"{mark}{num_em} {short_lbl}", callback_data=cb_data))
-        if len(var_row) >= 2:
-            rows.append(var_row)
     cur_theme = _norm_theme((script or {}).get("theme") or "cartoon")
     if cur_theme not in _ACTIVE_NB_THEMES:
         cur_theme = "cartoon"
@@ -1182,13 +1164,33 @@ def _kb_retry_step(job_id: int, step: str, *, label: str = "🔄 Повтори�
     )
 
 
+def _legacy_active_variant_dict(script: dict[str, Any] | None) -> dict[str, Any]:
+    """Обратная совместимость для чтения старых `video_jobs`, где `len(variants) > 1`."""
+    if not isinstance(script, dict):
+        return {}
+    variants = script.get("variants")
+    if not isinstance(variants, list) or not variants:
+        return {}
+    try:
+        a_idx = max(0, min(len(variants) - 1, int(script.get("active_variant") or 0)))
+    except (TypeError, ValueError):
+        a_idx = 0
+    v = variants[a_idx]
+    return v if isinstance(v, dict) else {}
+
+
 def _extract_script_voiceover(script: dict[str, Any] | None) -> str:
-    """Безопасно извлекает текст озвучки (`en` -> `voiceover_en`, `ru` -> `voiceover_ru`) без `'None'`."""
+    """Безопасно извлекает текст озвучки (`en` -> `voiceover_en`, `ru` -> `voiceover_ru`, включая старые `variants[]`) без `'None'`."""
     if not isinstance(script, dict):
         return ""
     lang_norm = "en" if str(script.get("lang") or "ru").strip().lower() == "en" else "ru"
     cand = (script.get("voiceover_en") or script.get("voiceover_ru") or "") if lang_norm == "en" else (script.get("voiceover_ru") or "")
     s = re.sub(r"\s+", " ", str(cand).strip())
+    if not s or s.lower() in {"none", "null", "n/a", "undefined"}:
+        act_v = _legacy_active_variant_dict(script)
+        if act_v:
+            cand_v = (act_v.get("voiceover_en") or act_v.get("voiceover_ru") or "") if lang_norm == "en" else (act_v.get("voiceover_ru") or "")
+            s = re.sub(r"\s+", " ", str(cand_v).strip())
     return "" if s.lower() in {"none", "null", "n/a", "undefined"} else s
 
 
@@ -1204,6 +1206,7 @@ def _format_script_card(
     lang_badge = "🇬🇧 EN" if lang_norm == "en" else "🇷🇺 RU"
     theme_norm = _norm_theme(script.get("theme") or "dark")
     theme_badge = _theme_badge(theme_norm)
+    legacy_v = _legacy_active_variant_dict(script)
     vo = _extract_script_voiceover(script)[:1400]
     wc_written = len(vo.split())
     try:
@@ -1212,8 +1215,8 @@ def _format_script_card(
         wc = int(_est_swc(vo, lang=lang_norm)) if vo else 0
     except Exception:
         wc = wc_written
-    hud = str(script.get("hud_title") or "CANVAS V2").strip()[:60]
-    beats = list(script.get("beats") or [])
+    hud = str(script.get("hud_title") or legacy_v.get("hud_title") or "CANVAS V2").strip()[:60]
+    beats = list(script.get("beats") or legacy_v.get("beats") or [])
     beat_wcs = list(script.get("beat_word_counts") or [])
     beat_lines = []
     max_show_beats = 10 if theme_norm == "story" else 6
@@ -1229,33 +1232,12 @@ def _format_script_card(
     arch = str(sp.get("archetype") or "").strip()
     arch_note = f" · 🎥 <code>{html.escape(arch[:20])}</code>" if arch else ""
     osint_note = " · 🔎 OSINT" if osint_enriched else ""
-    media_queries = [str(q).strip() for q in (script.get("media_queries") or []) if str(q or "").strip()][:2]
+    raw_mq = script.get("media_queries") or legacy_v.get("media_queries") or []
+    media_queries = [str(q).strip() for q in raw_mq if str(q or "").strip()][:2]
     mq_line = (
         f"\n🖼 Авто-фото ($0.00): <code>{html.escape(', '.join(media_queries)[:120])}</code>"
         if (media_queries and theme_norm not in _ACTIVE_NB_THEMES) else ""
     )
-    variants = script.get("variants") if isinstance(script.get("variants"), list) else []
-    active_var_badge = ""
-    variants_block = ""
-    if len(variants) >= 2:
-        try:
-            a_idx = max(0, min(len(variants) - 1, int(script.get("active_variant") or 0)))
-        except (TypeError, ValueError):
-            a_idx = 0
-        act_lbl = str((variants[a_idx] or {}).get("angle_label") or f"УГОЛ {a_idx + 1}").strip()[:22]
-        active_var_badge = f" · <b>Вариант {a_idx + 1}/{len(variants)} · {html.escape(act_lbl)}</b>"
-        hook_rows: list[str] = []
-        for vi, vv in enumerate(variants[:3]):
-            if not isinstance(vv, dict):
-                continue
-            em = _VARIANT_NUM_EMOJI[vi] if vi < len(_VARIANT_NUM_EMOJI) else f"{vi + 1}."
-            vlbl = html.escape(str(vv.get("angle_label") or f"УГОЛ {vi + 1}").strip()[:18])
-            prev_raw = str(vv.get("hook_preview") or vv.get("voiceover_ru") or "").strip()
-            prev_s = html.escape((prev_raw[:82].rstrip() + "…") if len(prev_raw) > 82 else prev_raw)
-            cur_mark = " <b>(выбран)</b>" if vi == a_idx else ""
-            hook_rows.append(f"{em} <b>{vlbl}</b>{cur_mark}: <i>{prev_s}</i>")
-        if hook_rows:
-            variants_block = "\n\n<b>3 варианта подачи ($0.00 переключение):</b>\n" + "\n".join(hook_rows)
     unf_line = f"\n🔗 Источник: <i>{html.escape(unfurl_summary[:140])}</i>" if unfurl_summary else ""
     cliches = [str(c) for c in (script.get("cliche_warnings") or []) if c]
     cliche_line = (
@@ -1305,12 +1287,6 @@ def _format_script_card(
         + html.escape(" · ".join(sync_warns[:2])[:220])
         if sync_warns else ""
     )
-    cp_card = store.extract_concept_passport_dict(script)
-    concept_card_line = (
-        f"\n📋 <b>Формула:</b> <code>{html.escape(cp_card['format_tag'])}</code> · "
-        f"{html.escape(cp_card['angle_label'])} · <i>«{html.escape(cp_card['hook_text'][:88])}»</i>"
-        if cp_card.get("hook_text") else ""
-    )
     out_doc = script.get("source_outlier") if isinstance(script.get("source_outlier"), dict) else {}
     outlier_line = ""
     if out_doc and float(out_doc.get("multiplier") or 0) >= 5.0:
@@ -1327,19 +1303,32 @@ def _format_script_card(
         voice_card_lbl = f"{str(script.get('voice_key') or 'author_male')} · v2"
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
-        f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · Шаг 1/3 — Сценарий</b>{active_var_badge}\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{outlier_line}{concept_card_line}{vfit_warn}{fg_line}{sync_line}{pre_line}{ret_line}\n\n"
+        f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · Шаг 1/3 — Сценарий</b>\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{outlier_line}{vfit_warn}{fg_line}{sync_line}{pre_line}{ret_line}\n\n"
         f"<b>Озвучка (<code>{html.escape(voice_card_lbl)}</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
         f"<b>План сцен ({len(beat_lines)}):</b>\n"
         + "\n".join(beat_lines)
-        + variants_block
         + cliche_line
         + "\n\n<i>Как поправить прямо в чате:\n"
           "• Правка одной сцены ($0.00 на Шаге 1 / ~$0.04 после превью): <code>Сцена 2: Крупный план сургучной печати</code>\n"
           "• Дословная озвучка: <code>Текст: ...</code> (или <code>Text: ...</code>)\n"
           "• Общая правка сценария: просто напиши текстом.</i>"
     )
+
+
+def _resolve_job_prompt_version(job_id: int, *, existing: str = "") -> str:
+    if str(existing or "").strip():
+        return str(existing).strip()[:64]
+    try:
+        _ensure_twidgest_on_sys_path()
+        from core.canvas_story_engine import resolve_script_prompt_version as _res_pver  # type: ignore[import-not-found]
+        return str(_res_pver(None, job_id=job_id))
+    except Exception:
+        base = os.environ.get("SCRIPT_PROMPT_VERSION", "").strip() or "v2_single"
+        if os.environ.get("SCRIPT_AB_SPLIT", "").strip().lower() in ("1", "true", "yes", "on"):
+            return f"{base}_{'b' if (int(job_id) % 2) == 1 else 'a'}"[:64]
+        return base[:64]
 
 
 def _safe_excerpt(text: str, limit: int = 240) -> str:
@@ -1677,9 +1666,9 @@ class VideoFlowContext:
         elif edit_instruction:
             mode_lbl = "правлю сценарий"
         elif has_url:
-            mode_lbl = "распаковываю ссылку и пишу сценарий (5–6 сцен)"
+            mode_lbl = "распаковываю ссылку и пишу сценарий (4 сцены)"
         else:
-            mode_lbl = "пишу сценарий и план 5–6 сцен"
+            mode_lbl = "пишу сценарий и план 4 сцен"
         job_lang = "en" if str(getattr(job, "lang", "ru") or "ru").strip().lower() == "en" else "ru"
         job_theme = _norm_theme(getattr(job, "theme", "dark") or "dark")
         lang_tag = "🇬🇧 EN" if job_lang == "en" else "🇷🇺 RU"
@@ -1688,8 +1677,15 @@ class VideoFlowContext:
 
         cur_sc_for_step = job.script_dict() or {}
         step_voice_key = _resolve_job_voice_key(job, cur_sc_for_step, theme=job_theme)
+        step_prompt_ver = _resolve_job_prompt_version(
+            job_id,
+            existing=str(getattr(job, "prompt_version", "") or cur_sc_for_step.get("prompt_version") or ""),
+        )
+        if step_prompt_ver != str(getattr(job, "prompt_version", "") or ""):
+            await self.st.update_video_job(job_id, prompt_version=step_prompt_ver)
         media_paths = job.media_paths()
         payload = {
+            "job_id": job_id,
             "source_text": job.source_text,
             "lang": job_lang,
             "theme": job_theme,
@@ -1705,6 +1701,7 @@ class VideoFlowContext:
             "force_unfurl": bool(force_unfurl),
             "use_opus": self.use_opus and not bool(literal_text),
             "voice_key": step_voice_key,
+            "prompt_version": step_prompt_ver,
         }
         try:
             async with GLOBAL_WORKER_SEM:
@@ -1796,9 +1793,16 @@ class VideoFlowContext:
                 vp_def = _get_image_backend().get_voice_profile(None, theme=eff_sc_theme)
                 script["voice_key"] = vp_def["key"]
                 script["narrator_gender"] = vp_def["gender"]
+            eff_pver_saved = str(
+                script.get("prompt_version")
+                or getattr(job, "prompt_version", "")
+                or _resolve_job_prompt_version(job_id)
+            ).strip()[:64]
+            script["prompt_version"] = eff_pver_saved
             update_fields: dict[str, Any] = {
                 "state": "script_edit",
                 "theme": eff_sc_theme,
+                "prompt_version": eff_pver_saved,
                 "script_json": json.dumps(script, ensure_ascii=False),
                 "job_overrides_json": json.dumps(ov_sc, ensure_ascii=False),
                 "unit_name": "",
