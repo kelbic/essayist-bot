@@ -1205,7 +1205,13 @@ def _format_script_card(
     theme_norm = _norm_theme(script.get("theme") or "dark")
     theme_badge = _theme_badge(theme_norm)
     vo = _extract_script_voiceover(script)[:1400]
-    wc = len(vo.split())
+    wc_written = len(vo.split())
+    try:
+        _ensure_twidgest_on_sys_path()
+        from core.canvas_story_engine import estimate_spoken_word_count as _est_swc  # type: ignore[import-not-found]
+        wc = int(_est_swc(vo, lang=lang_norm)) if vo else 0
+    except Exception:
+        wc = wc_written
     hud = str(script.get("hud_title") or "CANVAS V2").strip()[:60]
     beats = list(script.get("beats") or [])
     beat_wcs = list(script.get("beat_word_counts") or [])
@@ -1226,7 +1232,7 @@ def _format_script_card(
     media_queries = [str(q).strip() for q in (script.get("media_queries") or []) if str(q or "").strip()][:2]
     mq_line = (
         f"\n🖼 Авто-фото ($0.00): <code>{html.escape(', '.join(media_queries)[:120])}</code>"
-        if media_queries else ""
+        if (media_queries and theme_norm not in _ACTIVE_NB_THEMES) else ""
     )
     variants = script.get("variants") if isinstance(script.get("variants"), list) else []
     active_var_badge = ""
@@ -1314,18 +1320,23 @@ def _format_script_card(
         olk = int(out_doc.get("likes") or 0)
         obadge = "🔥 <b>Нишевый выброс ≥10×:</b>" if om >= 10.0 else "⚡ <b>Выше медианы автора:</b>"
         outlier_line = f"\n{obadge} <b>{om:.1f}×</b> у @{ou} ({olk} лайков при медиане {omed})"
+    try:
+        vp_card = _get_image_backend().get_voice_profile(script.get("voice_key"), theme=theme_norm)
+        voice_card_lbl = f"{vp_card['label']} · {vp_card['key']} · v2"
+    except Exception:
+        voice_card_lbl = f"{str(script.get('voice_key') or 'author_male')} · v2"
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
         f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · Шаг 1/3 — Сценарий</b>{active_var_badge}\n"
         f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{outlier_line}{concept_card_line}{vfit_warn}{fg_line}{sync_line}{pre_line}{ret_line}\n\n"
-        f"<b>Озвучка (<code>clone_clean · v2</code>):</b>\n"
+        f"<b>Озвучка (<code>{html.escape(voice_card_lbl)}</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
         f"<b>План сцен ({len(beat_lines)}):</b>\n"
         + "\n".join(beat_lines)
         + variants_block
         + cliche_line
         + "\n\n<i>Как поправить прямо в чате:\n"
-          "• Правка сцены ($0.00, без смены голоса): <code>Сцена 5: Вояджер упирается в куб</code>\n"
+          "• Правка одной сцены ($0.00 на Шаге 1 / ~$0.04 после превью): <code>Сцена 2: Крупный план сургучной печати</code>\n"
           "• Дословная озвучка: <code>Текст: ...</code> (или <code>Text: ...</code>)\n"
           "• Общая правка сценария: просто напиши текстом.</i>"
     )
@@ -1897,14 +1908,14 @@ class VideoFlowContext:
         if is_cartoon:
             await bot.send_message(
                 chat_id,
-                f"🎨 Видео #{job_id} (<b>Мульт · бумага</b>): синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
+                f"🎨 Видео #{job_id} (<b>Мульт · бумага</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
                 f"{'' if live else ' [MOCK $0]'} и рисую {max(3, est_flux)} milestone-кадра через <code>Google Nano Banana</code> (~$0.16)…",
                 parse_mode="HTML",
             )
         elif is_cinema:
             await bot.send_message(
                 chat_id,
-                f"🎬 Видео #{job_id} (<b>Кино · 35mm</b>): синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
+                f"🎬 Видео #{job_id} (<b>Кино · 35mm</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
                 f"{'' if live else ' [MOCK $0]'} и снимаю {max(3, est_flux)} кино-кадра 9:16 через <code>Google Nano Banana</code> (~$0.16)…",
                 parse_mode="HTML",
             )
@@ -2403,18 +2414,25 @@ class VideoFlowContext:
                 verdict = str(vlm_obj.get("verdict") or "SKIPPED").upper()
                 vlm_fail_rec = False
                 vlm_iss_rec: list[str] = []
+                cur_j_rec = await self.st.get_video_job(job_id)
+                is_nb_rec = _norm_theme(getattr(cur_j_rec, "theme", "dark")) in _ACTIVE_NB_THEMES
                 if verdict == "PASS":
                     meta["vlm_status"] = (
                         f"PASS ({vlm_obj.get('passed_count', 5)}/{vlm_obj.get('total_checks', 5)}, "
                         f"{float(vlm_obj.get('elapsed_s') or 0):.0f}с)"
                     )
                 elif verdict == "FAIL":
-                    vlm_fail_rec = True
                     vlm_iss_rec = [str(x) for x in (vlm_obj.get("issues") or []) if x][:4] or ["visual quality check failed"]
-                    meta["vlm_status"] = f"FAIL ({'; '.join(vlm_iss_rec[:2])[:90]})"
+                    if is_nb_rec:
+                        # Для шаблонов Nano Banana (`cinema`, `cartoon`, `true_crime`) VLM работает как неблокирующая `⚠️ VLM-заметка`!
+                        vlm_fail_rec = False
+                        meta["vlm_advisory_issues"] = list(vlm_iss_rec)
+                        meta["vlm_status"] = f"WARN ({'; '.join(vlm_iss_rec[:2])[:90]})"
+                    else:
+                        vlm_fail_rec = True
+                        meta["vlm_status"] = f"FAIL ({'; '.join(vlm_iss_rec[:2])[:90]})"
                 else:
                     meta["vlm_status"] = "SKIPPED"
-                cur_j_rec = await self.st.get_video_job(job_id)
                 ov_rec = cur_j_rec.job_overrides() if cur_j_rec else {}
                 ov_rec["__vlm_fail"] = "1" if vlm_fail_rec else "0"
                 ov_rec["__vlm_override"] = "0"
@@ -2583,7 +2601,12 @@ class VideoFlowContext:
                         elif verdict == "FAIL":
                             issues = [str(x) for x in (vlm_obj.get("issues") or []) if x]
                             iss_txt = "; ".join(issues[:4]) or "visual quality check failed"
-                            if repaired_once or is_cartoon_prev:
+                            if is_cartoon_prev:
+                                # Для шаблонов Nano Banana (`cinema`, `cartoon`, `true_crime`) вердикт VLM — неблокирующая `⚠️ VLM-заметка`!
+                                vlm_final_fail = False
+                                meta["vlm_advisory_issues"] = issues[:4] or [iss_txt]
+                                meta["vlm_status"] = f"WARN ({iss_txt[:90]})"
+                            elif repaired_once:
                                 vlm_final_fail = True
                                 vlm_final_issues = issues[:4] or [iss_txt]
                                 meta["vlm_status"] = f"FAIL ({iss_txt[:90]})"
@@ -2817,12 +2840,13 @@ class VideoFlowContext:
         vlm_s = f"\n👁 VLM QC: <code>{html.escape(str(meta['vlm_status'])[:95])}</code>" if meta.get("vlm_status") else ""
 
         is_scene_rebuild = str(meta.get("step") or "") == "rebuild-scene"
+        active_vk_prev = _resolve_job_voice_key(job)
         if mp3_p.is_file() and not is_scene_rebuild:
             await bot.send_audio(
                 chat_id,
                 audio=FSInputFile(str(mp3_p)),
                 title=f"Превью видео #{job_id} (голос + пад + SFX)",
-                performer=f"clone_clean · {job.tts_model}",
+                performer=f"{active_vk_prev} · {job.tts_model}",
                 caption=f"🎙 Аудио-превью #{job_id} · {dur_s:.1f}с · {lufs_s} · trim -{trim_s:.2f}с · ударений: {acutes}",
             )
 
@@ -2840,7 +2864,13 @@ class VideoFlowContext:
             iss_preview = "; ".join(vlm_issues_now[:3]) if vlm_issues_now else str(meta.get("vlm_status") or "FAIL")
             notes.append(f"🔴 <b>VLM FAIL</b> (рендер заблокирован до пересборки или явного подтверждения): {html.escape(iss_preview[:150])}")
         elif str(meta.get("vlm_status") or "").startswith("WARN"):
-            notes.append("⚠️ VLM заметил расхождение кадра с текстом — проверь лист или поправь сцену («Сцена N: …»)")
+            adv_list = [str(x).strip() for x in (meta.get("vlm_advisory_issues") or []) if str(x).strip()]
+            adv_s = "; ".join(adv_list[:2])[:150] if adv_list else str(meta.get("vlm_status"))[4:].strip(" ()")[:150]
+            notes.append(
+                f"⚠️ <b>VLM-заметка</b> (не блокирует рендер): {html.escape(adv_s)}"
+                if adv_s
+                else "⚠️ <b>VLM-заметка</b>: проверь кадры или поправь сцену («Сцена N: …»)"
+            )
         if pf.get("warnings"):
             notes.append("ℹ️ " + html.escape(", ".join(str(w) for w in pf["warnings"][:3])))
         note_blk = ("\n" + "\n".join(notes)) if notes else ""

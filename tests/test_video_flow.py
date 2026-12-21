@@ -2624,4 +2624,150 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     assert not any(b.callback_data.startswith("vid:render_anim14:") for row in kb_off.inline_keyboard for b in row)
 
 
+@pytest.mark.asyncio
+async def test_post_job87_card_voice_profile_and_nonblocking_nb_vlm_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет UI-фиксы по итогам `job_87` ($0.00):
+    1) Карточка Шага 1 на шаблонах Nano Banana (`true_crime` / `cinema` / `cartoon`) скрывает `🖼 Авто-фото ($0.00)`,
+       показывает реальный активный профиль озвучки (`🎙 Автор (М) · author_male · v2` / `🎙 Сестра (Ж) · sister_female · v2`)
+       вместо захардкоженного `clone_clean · v2`, считает произносимые слова и обновляет подсказку на `Сцена 2: Крупный план сургучной печати`.
+    2) Вердикт `VLM FAIL` на Nano Banana шаблонах (`true_crime` / `cinema` / `cartoon`) НЕ блокирует рендер (`__vlm_fail == "0"`),
+       показывается как `⚠️ VLM-заметка (не блокирует рендер)` и оставляет штатную кнопку `vid:render_anim14`.
+    """
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID", "voice_male_test")
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID_SISTER", "voice_sister_test")
+
+    tc_script_male = {
+        "theme": "true_crime",
+        "lang": "ru",
+        "voice_key": "author_male",
+        "hud_title": "АРХИВ // 1537",
+        "voiceover_ru": "Пустой кувшин стоял у свечи в каменном шатре 1537 года.",
+        "media_queries": ["ambroise pare portrait", "siege of turin"],
+        "beats": [
+            {"index": 1, "title": "ШАТЁР", "visual": "Пустой кувшин у восковой свечи"},
+            {"index": 2, "title": "ПОВЯЗКА", "visual": "Чистый льняной бинт на дубовом столе"},
+            {"index": 3, "title": "УТРО", "visual": "Спящие силуэты в полумраке"},
+            {"index": 4, "title": "ТРАКТАТ", "visual": "Сургучная печать на рукописи"},
+        ],
+    }
+    card_male = vf._format_script_card(87, tc_script_male)
+    assert "clone_clean" not in card_male
+    assert "author_male · v2" in card_male
+    assert "Авто-фото" not in card_male
+    assert "Сцена 2: Крупный план сургучной печати" in card_male
+    # 9 слов в тексте + `1537` (4 произносимых слова) = 13 произносимых слов!
+    assert "13 слов" in card_male
+
+    tc_script_female = {**tc_script_male, "voice_key": "sister_female"}
+    card_female = vf._format_script_card(87, tc_script_female)
+    assert "sister_female · v2" in card_female
+
+    # Проверяем неблокирующий VLM FAIL на `true_crime`
+    st = store.Store(str(tmp_path / "nb_vlm.db"))
+    await st.init()
+    bot = FakeBot()
+
+    class _NbVlmFailRunner:
+        def __init__(self) -> None:
+            self._res: dict[str, dict] = {}
+
+        async def launch(self, **kw) -> None:
+            step = kw["step"]
+            unit = kw["unit_name"]
+            wd: Path = kw["work_dir"]
+            wd.mkdir(parents=True, exist_ok=True)
+            if step == "preview-gen":
+                (wd / "voice_clean_48k.wav").write_bytes(b"RIFF")
+                mp3 = wd / "preview_audio.mp3"
+                mp3.write_bytes(b"ID3")
+                sheet = wd / "contact_sheet_12.jpg"
+                sheet.write_bytes(b"\xff\xd8\xffTC")
+                res = {
+                    "ok": True,
+                    "step": "preview-gen",
+                    "theme": "true_crime",
+                    "cost_usd": 0.04,
+                    "tts_chars": 210,
+                    "flux_cost_usd": 0.16,
+                    "flux_calls": 4,
+                    "flux_ok": 4,
+                    "flux_generated": 4,
+                    "duration_s": 19.5,
+                    "preview_mp3": str(mp3),
+                    "sheet_path": str(sheet),
+                    "scene_source": "true_crime_nano_banana",
+                    "anim14_est_cost_usd": 0.64,
+                }
+            elif step == "preflight-sheet":
+                sheet = wd / "contact_sheet_12.jpg"
+                res = {
+                    "ok": True,
+                    "step": "preflight-sheet",
+                    "sheet_path": str(sheet),
+                    "preflight": {"ok": True, "theme": "true_crime", "errors": [], "max_subs": 1},
+                }
+            elif step == "vlm-critique":
+                res = {
+                    "ok": True,
+                    "step": "vlm-critique",
+                    "vlm": {
+                        "ok": True,
+                        "verdict": "FAIL",
+                        "passed_count": 3,
+                        "total_checks": 4,
+                        "elapsed_s": 4.2,
+                        "issues": ["Frame 2 bandage looks dark in shadow"],
+                    },
+                }
+            else:
+                raise AssertionError(f"Unexpected step {step} for NB non-blocking VLM!")
+            self._res[unit] = res
+            kw["result_path"].write_text(json.dumps(res), encoding="utf-8")
+
+        async def wait_result(self, unit_name: str, result_path: Path, *, max_wait_s: float = 640.0) -> dict:
+            return self._res[unit_name]
+
+        async def is_active(self, unit_name: str) -> bool:
+            return False
+
+        async def stop(self, unit_name: str) -> None:
+            pass
+
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=_NbVlmFailRunner(),  # type: ignore[arg-type]
+        jobs_dir=tmp_path / "jobs_nb",
+        use_opus=True,
+        enable_vlm_qc=True,
+    )
+    jid = await st.create_video_job(
+        user_id=ADMIN_ID,
+        source_text="Ambroise Pare 1537",
+        state="script_edit",
+        theme="true_crime",
+    )
+    await st.update_video_job(jid, script_json=json.dumps(tc_script_male, ensure_ascii=False))
+    assert await ctx.start_preview_step(bot, ADMIN_ID, jid) is True
+    for _ in range(10):
+        if not vf._BG_TASKS:
+            break
+        await asyncio.gather(*list(vf._BG_TASKS))
+
+    j_nb = await st.get_video_job(jid)
+    assert j_nb is not None and j_nb.state == "preview_ready"
+    assert j_nb.job_overrides().get("__vlm_fail") == "0"
+    assert vf._vlm_gate_state(j_nb) == (False, [])
+    photo_msg = bot.sent_photos[-1]
+    assert "VLM-заметка</b> (не блокирует рендер)" in photo_msg["caption"]
+    assert "VLM FAIL" not in photo_msg["caption"]
+    first_btn = photo_msg["reply_markup"].inline_keyboard[0][0]
+    assert first_btn.callback_data.startswith(f"vid:render_anim14:{jid}")
+
+
+
 
