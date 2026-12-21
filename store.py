@@ -328,6 +328,13 @@ CREATE TABLE IF NOT EXISTS video_testers (
     note       TEXT,
     granted_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS video_user_prefs (
+    user_id          INTEGER PRIMARY KEY,
+    username         TEXT NOT NULL DEFAULT '',
+    preferred_voice  TEXT NOT NULL DEFAULT '',
+    preferred_scenes INTEGER NOT NULL DEFAULT 0,
+    updated_at       TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS video_publications (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     job_id         INTEGER NOT NULL,
@@ -1214,6 +1221,92 @@ class Store:
                 "SELECT key, username, user_id, enabled, note, granted_at FROM video_testers ORDER BY granted_at ASC"
             )).fetchall()
         return [dict(r) for r in rows]
+
+    async def get_video_user_prefs(self, user_id: int) -> dict:
+        """Возвращает липкие настройки пользователя (`preferred_voice`, `preferred_scenes`, `username`)."""
+        uid = int(user_id)
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            row = await (
+                await db.execute(
+                    "SELECT user_id, username, preferred_voice, preferred_scenes, updated_at "
+                    "FROM video_user_prefs WHERE user_id=?",
+                    (uid,),
+                )
+            ).fetchone()
+            t_row = await (
+                await db.execute(
+                    "SELECT username FROM video_testers WHERE user_id=? AND username != '' "
+                    "ORDER BY enabled DESC, granted_at DESC LIMIT 1",
+                    (uid,),
+                )
+            ).fetchone()
+        tester_uname = str(t_row["username"] if t_row else "").lstrip("@").strip().lower()
+        if row is None:
+            return {
+                "user_id": uid,
+                "username": tester_uname,
+                "preferred_voice": "",
+                "preferred_scenes": 0,
+                "updated_at": "",
+            }
+        pref_uname = str(row["username"] or "").lstrip("@").strip().lower() or tester_uname
+        return {
+            "user_id": uid,
+            "username": pref_uname,
+            "preferred_voice": str(row["preferred_voice"] or "").strip().lower(),
+            "preferred_scenes": int(row["preferred_scenes"] or 0),
+            "updated_at": str(row["updated_at"] or ""),
+        }
+
+    async def set_video_user_prefs(
+        self,
+        user_id: int,
+        *,
+        preferred_voice: str | None = None,
+        preferred_scenes: int | None = None,
+        username: str | None = None,
+    ) -> dict:
+        """Сохраняет выбранный пользователем голос (`author_male`/`sister_female`) и/или формат длины (`4`/`6`)."""
+        uid = int(user_id)
+        cur = await self.get_video_user_prefs(uid)
+        new_voice = (
+            str(preferred_voice).strip().lower()
+            if preferred_voice is not None
+            else str(cur.get("preferred_voice") or "")
+        )
+        if new_voice not in ("", "author_male", "sister_female"):
+            new_voice = str(cur.get("preferred_voice") or "")
+        new_scenes = (
+            int(preferred_scenes)
+            if preferred_scenes is not None
+            else int(cur.get("preferred_scenes") or 0)
+        )
+        if new_scenes not in (0, 4, 6):
+            new_scenes = int(cur.get("preferred_scenes") or 0)
+        clean_uname = str(username or "").lstrip("@").strip().lower() or str(cur.get("username") or "")
+        now = _now()
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute(
+                "INSERT INTO video_user_prefs(user_id, username, preferred_voice, preferred_scenes, updated_at) "
+                "VALUES(?, ?, ?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET "
+                "username=CASE WHEN excluded.username != '' THEN excluded.username ELSE video_user_prefs.username END, "
+                "preferred_voice=excluded.preferred_voice, "
+                "preferred_scenes=excluded.preferred_scenes, "
+                "updated_at=excluded.updated_at",
+                (uid, clean_uname, new_voice, new_scenes, now),
+            )
+            await db.commit()
+        return {
+            "user_id": uid,
+            "username": clean_uname,
+            "preferred_voice": new_voice,
+            "preferred_scenes": new_scenes,
+            "updated_at": now,
+        }
 
     async def get_tester_daily_usage(
         self,

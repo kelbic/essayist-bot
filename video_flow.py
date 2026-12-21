@@ -891,14 +891,31 @@ def _load_job_motion_plan_summary(
 def _resolve_job_voice_key(job: store.VideoJob, script: dict[str, Any] | None = None, *, theme: str | None = None) -> str:
     ov = job.job_overrides()
     sc = script if isinstance(script, dict) else (job.script_dict() or {})
-    user_pinned = str(ov.get("voice_key") or "").strip()
+    user_pinned = str(ov.get("voice_key") or sc.get("voice_key") or "").strip()
     if user_pinned:
-        return user_pinned
+        try:
+            eff_t_pin = _norm_theme(theme or getattr(job, "theme", "") or sc.get("theme") or "cartoon")
+            return str(_get_image_backend().get_voice_profile(user_pinned, theme=eff_t_pin)["key"])
+        except Exception:
+            return user_pinned
     eff_t = _norm_theme(theme or getattr(job, "theme", "") or sc.get("theme") or "cartoon")
     try:
         return str(_get_image_backend().resolve_default_voice_key_for_theme(eff_t))
     except Exception:
-        return str(sc.get("voice_key") or "author_male").strip() or "author_male"
+        return "author_male"
+
+
+_FEMALE_VOICE_DEFAULT_USERNAMES: frozenset[str] = frozenset({"gi14n"})
+
+
+def _resolve_job_target_scenes(job: store.VideoJob | None, script: dict[str, Any] | None = None) -> int:
+    ov = job.job_overrides() if job is not None else {}
+    sc = script if isinstance(script, dict) else ((job.script_dict() or {}) if job is not None else {})
+    for raw_v in (ov.get("target_scenes"), sc.get("target_scenes")):
+        if str(raw_v or "").isdigit() and int(raw_v) in (4, 6):
+            return int(raw_v)
+    beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
+    return 6 if len(beats) >= 5 else 4
 
 
 def _revalidate_script_for_theme(script: dict[str, Any], theme: str) -> dict[str, Any]:
@@ -945,16 +962,18 @@ _TEMPLATE_BASE_ROWS: tuple[tuple[tuple[str, str], ...], ...] = (
 
 
 def _estimate_template_cost_tails(script: dict[str, Any] | None = None) -> dict[str, tuple[str, str]]:
-    """Динамически оценивает `(full_cost_tail, post_tts_rebuild_tail)` по длине озвучки и числу сцен."""
+    """Динамически оценивает `(full_cost_tail, post_tts_rebuild_tail)` по длине озвучки и числу сцен (`4` или `6`)."""
     sc = script if isinstance(script, dict) else {}
     lang_s = str(sc.get("lang") or "ru").strip().lower()
     vo = str(sc.get("voiceover_en") if lang_s == "en" else (sc.get("voiceover_ru") or sc.get("voiceover_en") or "")).strip()
-    wc = len(vo.split()) if vo else 0
-    tts_usd = max(0.03, round((len(vo) / 1000.0) * 0.11, 2)) if vo else 0.04
     beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
-    n_cartoon = max(3, min(6, len(beats) or 4))
-    n_cinema = max(3, min(5, len(beats) or 4))
-    n_tc = max(3, min(6, len(beats) or 4))
+    def_scenes = 6 if (str(sc.get("target_scenes") or "") == "6" or len(beats) >= 5) else 4
+    default_tts_usd = 0.06 if def_scenes == 6 else 0.04
+    tts_usd = max(0.03, round((len(vo) / 1000.0) * 0.11, 2)) if vo else default_tts_usd
+    n_frames = max(3, min(6, len(beats) or def_scenes))
+    n_cartoon = n_frames
+    n_cinema = n_frames
+    n_tc = n_frames
     kf_cartoon_usd = n_cartoon * 0.0398
     kf_cinema_usd = n_cinema * 0.0398
     kf_tc_usd = n_tc * 0.0398
@@ -1025,12 +1044,30 @@ def _kb_script_edit(
     script: dict[str, Any] | None = None,
     *,
     voice_key: str | None = None,
+    target_scenes: int | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     cur_theme = _norm_theme((script or {}).get("theme") or "cartoon")
     if cur_theme not in _ACTIVE_NB_THEMES:
         cur_theme = "cartoon"
-    rows.extend(_build_theme_grid_rows(job_id, cur_theme=cur_theme, script=script, show_rebuild_cost=False))
+    beats_list = [b for b in ((script or {}).get("beats") or []) if isinstance(b, dict)]
+    raw_tsc = target_scenes or (script or {}).get("target_scenes") or (6 if len(beats_list) >= 5 else 4)
+    cur_scenes = 6 if int(raw_tsc) == 6 else 4
+    sc_for_cost = dict(script or {})
+    sc_for_cost.setdefault("target_scenes", cur_scenes)
+    rows.extend(_build_theme_grid_rows(job_id, cur_theme=cur_theme, script=sc_for_cost, show_rebuild_cost=False))
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=("✅ " if cur_scenes == 4 else "") + "⚡ ~22с (4 сц.)",
+                callback_data=f"vid:scenes:{job_id}:4",
+            ),
+            InlineKeyboardButton(
+                text=("✅ " if cur_scenes == 6 else "") + "📖 ~40с (6 сц.)",
+                callback_data=f"vid:scenes:{job_id}:6",
+            ),
+        ]
+    )
     try:
         ib = _get_image_backend()
         dual_voices_ok = bool(ib.has_dual_voices_configured())
@@ -1051,16 +1088,16 @@ def _kb_script_edit(
                 ),
             ]
         )
-    beats_list = [b for b in ((script or {}).get("beats") or []) if isinstance(b, dict)]
-    n_car = max(3, min(6, len(beats_list) or 4))
-    n_cin = max(3, min(5, len(beats_list) or 4))
-    n_tc = max(3, min(6, len(beats_list) or 4))
+    n_frames_btn = max(3, min(6, len(beats_list) or cur_scenes))
+    n_car = n_frames_btn
+    n_cin = n_frames_btn
+    n_tc = n_frames_btn
     vo_s = str(
         (script or {}).get("voiceover_en")
         if str((script or {}).get("lang") or "ru").strip().lower() == "en"
         else ((script or {}).get("voiceover_ru") or (script or {}).get("voiceover_en") or "")
     ).strip()
-    tts_est = max(0.03, round((len(vo_s) / 1000.0) * 0.11, 2)) if vo_s else 0.04
+    tts_est = max(0.03, round((len(vo_s) / 1000.0) * 0.11, 2)) if vo_s else (0.06 if cur_scenes == 6 else 0.04)
     car_word = "кадра" if n_car in (3, 4) else "кадров"
     cin_word = "кино-кадра" if n_cin in (3, 4) else "кино-кадров"
     tc_word = "нуар-кадра" if n_tc in (3, 4) else "нуар-кадров"
@@ -1469,9 +1506,11 @@ def _format_script_card(
         voice_card_lbl = f"{vp_card['label']} · {vp_card['key']} · v2"
     except Exception:
         voice_card_lbl = f"{str(script.get('voice_key') or 'author_male')} · v2"
+    cur_card_scenes = 6 if (str(script.get("target_scenes") or "") == "6" or len(beats) >= 5) else 4
+    fmt_len_badge = "📖 История ~40с" if cur_card_scenes == 6 else "⚡ ~22с"
     # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
     return (
-        f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · Шаг 1/3 — Сценарий</b>\n"
+        f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · {fmt_len_badge} · Шаг 1/3 — Сценарий</b>\n"
         f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{outlier_line}{vfit_warn}{fg_line}{sync_line}{pre_line}{ret_line}\n\n"
         f"<b>Озвучка (<code>{html.escape(voice_card_lbl)}</code>):</b>\n"
         f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
@@ -1485,15 +1524,20 @@ def _format_script_card(
     )
 
 
-def _resolve_job_prompt_version(job_id: int, *, existing: str = "") -> str:
-    if str(existing or "").strip():
-        return str(existing).strip()[:64]
+def _resolve_job_prompt_version(job_id: int, *, existing: str = "", n_scenes: int | None = None) -> str:
     try:
         _ensure_twidgest_on_sys_path()
         from core.canvas_story_engine import resolve_script_prompt_version as _res_pver  # type: ignore[import-not-found]
-        return str(_res_pver(None, job_id=job_id))
+        return str(_res_pver(existing or None, job_id=job_id, n_scenes=n_scenes))
     except Exception:
-        base = os.environ.get("SCRIPT_PROMPT_VERSION", "").strip() or "v2_single"
+        if str(existing or "").strip():
+            ex_s = str(existing).strip()[:64]
+            if n_scenes == 6 and ex_s == "v3_director":
+                return "v3_story6_arc"
+            if n_scenes == 4 and ex_s == "v3_story6_arc":
+                return "v3_director"
+            return ex_s
+        base = os.environ.get("SCRIPT_PROMPT_VERSION", "").strip() or ("v3_story6_arc" if n_scenes == 6 else "v3_director")
         if os.environ.get("SCRIPT_AB_SPLIT", "").strip().lower() in ("1", "true", "yes", "on"):
             return f"{base}_{'b' if (int(job_id) % 2) == 1 else 'a'}"[:64]
         return base[:64]
@@ -1607,6 +1651,70 @@ class VideoFlowContext:
 
     def _allow_paid_i2v_for_user(self, user_id: int) -> bool:
         return True if self._is_superadmin(user_id) else _is_tester_paid_i2v_allowed()
+
+    async def _ensure_job_user_defaults(
+        self,
+        job: store.VideoJob,
+        *,
+        username: str = "",
+        theme: str | None = None,
+    ) -> tuple[str, int]:
+        """Подставляет липкие настройки `user_id` (`preferred_voice`, `preferred_scenes`) и стартовый дефолт `@Gi14n`."""
+        ov = job.job_overrides()
+        sc = job.script_dict() or {}
+        eff_theme = _norm_theme(theme or getattr(job, "theme", "") or sc.get("theme") or "cartoon")
+        prefs = await self.st.get_video_user_prefs(job.user_id)
+        clean_uname = str(username or "").lstrip("@").strip().lower()
+        if clean_uname and clean_uname != str(prefs.get("username") or ""):
+            prefs = await self.st.set_video_user_prefs(job.user_id, username=clean_uname)
+        eff_uname = clean_uname or str(prefs.get("username") or "").lstrip("@").strip().lower()
+
+        try:
+            ib = _get_image_backend()
+            dual_ok = bool(ib.has_dual_voices_configured())
+        except Exception:
+            ib = None
+            dual_ok = False
+
+        raw_ov_voice = str(ov.get("voice_key") or "").strip().lower()
+        pref_voice = str(prefs.get("preferred_voice") or "").strip().lower()
+        if raw_ov_voice in ("author_male", "sister_female"):
+            chosen_voice = raw_ov_voice
+        elif pref_voice in ("author_male", "sister_female"):
+            chosen_voice = pref_voice
+        elif eff_uname in _FEMALE_VOICE_DEFAULT_USERNAMES and dual_ok:
+            chosen_voice = "sister_female"
+        elif ib is not None:
+            chosen_voice = str(ib.resolve_default_voice_key_for_theme(eff_theme))
+        else:
+            chosen_voice = "author_male"
+        if ib is not None:
+            chosen_voice = str(ib.get_voice_profile(chosen_voice, theme=eff_theme)["key"])
+
+        raw_ov_sc = ov.get("target_scenes")
+        pref_sc = int(prefs.get("preferred_scenes") or 0)
+        sc_tsc = sc.get("target_scenes")
+        if str(raw_ov_sc or "").isdigit() and int(raw_ov_sc) in (4, 6):
+            chosen_scenes = int(raw_ov_sc)
+        elif pref_sc in (4, 6):
+            chosen_scenes = pref_sc
+        elif str(sc_tsc or "").isdigit() and int(sc_tsc) in (4, 6):
+            chosen_scenes = int(sc_tsc)
+        else:
+            chosen_scenes = 4
+
+        changed = False
+        if ov.get("voice_key") != chosen_voice:
+            ov["voice_key"] = chosen_voice
+            changed = True
+        if int(ov.get("target_scenes") or 0) != chosen_scenes:
+            ov["target_scenes"] = chosen_scenes
+            changed = True
+        if changed:
+            new_ov_s = json.dumps(ov, ensure_ascii=False)
+            await self.st.update_video_job(job.id, job_overrides_json=new_ov_s)
+            job.job_overrides_json = new_ov_s
+        return chosen_voice, chosen_scenes
 
     def make_work_dir(self, job_id: int) -> Path:
         wd = self.jobs_dir / f"job_{job_id}"
@@ -1780,6 +1888,7 @@ class VideoFlowContext:
         literal_text: str = "",
         force_unfurl: bool = False,
         force_osint: bool = False,
+        fresh_format_regen: bool = False,
     ) -> bool:
         pre_job_q = await self.st.get_video_job(job_id)
         if pre_job_q is not None and not self._is_superadmin(pre_job_q.user_id):
@@ -1827,6 +1936,10 @@ class VideoFlowContext:
                 return False
             job = job_check
 
+        job_lang = "en" if str(getattr(job, "lang", "ru") or "ru").strip().lower() == "en" else "ru"
+        job_theme = _norm_theme(getattr(job, "theme", "dark") or "dark")
+        step_voice_key, step_target_scenes = await self._ensure_job_user_defaults(job, theme=job_theme)
+        sc_word = "сцены" if step_target_scenes == 4 else "сцен"
         if literal_text:
             mode_lbl = "применяю дословный текст"
         elif angle_hint:
@@ -1834,20 +1947,18 @@ class VideoFlowContext:
         elif edit_instruction:
             mode_lbl = "правлю сценарий"
         elif has_url:
-            mode_lbl = "распаковываю ссылку и пишу сценарий (4 сцены)"
+            mode_lbl = f"распаковываю ссылку и пишу сценарий ({step_target_scenes} {sc_word})"
         else:
-            mode_lbl = "пишу сценарий и план 4 сцен"
-        job_lang = "en" if str(getattr(job, "lang", "ru") or "ru").strip().lower() == "en" else "ru"
-        job_theme = _norm_theme(getattr(job, "theme", "dark") or "dark")
+            mode_lbl = f"пишу сценарий и план {step_target_scenes} сцен"
         lang_tag = "🇬🇧 EN" if job_lang == "en" else "🇷🇺 RU"
         theme_tag = _theme_badge(job_theme)
         await bot.send_message(chat_id, f"✍️ Видео #{job_id} ({lang_tag} · {theme_tag}): {mode_lbl}…")
 
-        cur_sc_for_step = job.script_dict() or {}
-        step_voice_key = _resolve_job_voice_key(job, cur_sc_for_step, theme=job_theme)
+        cur_sc_for_step = {} if fresh_format_regen else (job.script_dict() or {})
         step_prompt_ver = _resolve_job_prompt_version(
             job_id,
-            existing=str(getattr(job, "prompt_version", "") or cur_sc_for_step.get("prompt_version") or ""),
+            existing="" if fresh_format_regen else str(getattr(job, "prompt_version", "") or cur_sc_for_step.get("prompt_version") or ""),
+            n_scenes=step_target_scenes,
         )
         if step_prompt_ver != str(getattr(job, "prompt_version", "") or ""):
             await self.st.update_video_job(job_id, prompt_version=step_prompt_ver)
@@ -1870,6 +1981,7 @@ class VideoFlowContext:
             "use_opus": self.use_opus and not bool(literal_text),
             "voice_key": step_voice_key,
             "prompt_version": step_prompt_ver,
+            "n_scenes": step_target_scenes,
         }
         try:
             async with GLOBAL_WORKER_SEM:
@@ -1950,6 +2062,9 @@ class VideoFlowContext:
 
             ov_sc = job.job_overrides()
             ov_sc["script_profile"] = str(script.get("script_profile") or "hook_first")
+            eff_saved_scenes = _resolve_job_target_scenes(job, script)
+            script["target_scenes"] = eff_saved_scenes
+            ov_sc["target_scenes"] = eff_saved_scenes
             raw_eff_t = str(getattr(job, "theme", "") or script.get("theme") or "").strip().lower()
             eff_sc_theme = raw_eff_t if raw_eff_t in _ACTIVE_NB_THEMES else "cartoon"
             script["theme"] = eff_sc_theme
@@ -1963,8 +2078,11 @@ class VideoFlowContext:
                 script["narrator_gender"] = vp_def["gender"]
             eff_pver_saved = str(
                 script.get("prompt_version")
-                or getattr(job, "prompt_version", "")
-                or _resolve_job_prompt_version(job_id)
+                or _resolve_job_prompt_version(
+                    job_id,
+                    existing=str(getattr(job, "prompt_version", "") or ""),
+                    n_scenes=eff_saved_scenes,
+                )
             ).strip()[:64]
             script["prompt_version"] = eff_pver_saved
             update_fields: dict[str, Any] = {
@@ -2077,25 +2195,30 @@ class VideoFlowContext:
         est_flux = 0 if is_story else (len(script.get("beats") or []) if (is_cartoon or is_cinema or is_true_crime) else (zone_cnt if self.enable_flux else 0))
         mq_cnt = len([q for q in (script.get("media_queries") or []) if str(q or "").strip()])
         pgen_voice_key = _resolve_job_voice_key(job, script, theme=job_theme)
+        n_nb_kf = max(3, min(6, est_flux or 4))
+        kf_usd_est = n_nb_kf * 0.0398
         if is_cartoon:
+            kf_lbl = "milestone-кадра" if n_nb_kf in (3, 4) else "milestone-кадров"
             await bot.send_message(
                 chat_id,
                 f"🎨 Видео #{job_id} (<b>Мульт · бумага</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'} и рисую {max(3, est_flux)} milestone-кадра через <code>Google Nano Banana</code> (~$0.16)…",
+                f"{'' if live else ' [MOCK $0]'} и рисую {n_nb_kf} {kf_lbl} через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
                 parse_mode="HTML",
             )
         elif is_cinema:
+            kf_lbl = "кино-кадра" if n_nb_kf in (3, 4) else "кино-кадров"
             await bot.send_message(
                 chat_id,
                 f"🎬 Видео #{job_id} (<b>Кино · 35mm</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'} и снимаю {max(3, est_flux)} кино-кадра 9:16 через <code>Google Nano Banana</code> (~$0.16)…",
+                f"{'' if live else ' [MOCK $0]'} и снимаю {n_nb_kf} {kf_lbl} 9:16 через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
                 parse_mode="HTML",
             )
         elif is_true_crime:
+            kf_lbl = "нуар-кадра" if n_nb_kf in (3, 4) else "нуар-кадров"
             await bot.send_message(
                 chat_id,
                 f"🕵️ Видео #{job_id} (<b>True Crime · архивный нуар</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'} и снимаю {max(3, est_flux)} нуар-кадра 9:16 через <code>Google Nano Banana</code> (~$0.16)…",
+                f"{'' if live else ' [MOCK $0]'} и снимаю {n_nb_kf} {kf_lbl} 9:16 через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
                 parse_mode="HTML",
             )
         elif is_story:
@@ -4105,6 +4228,8 @@ class VideoFlowContext:
             return
         if uid != self.admin_id and getattr(user_obj, "username", None):
             await self.st.bind_video_tester_uid(user_obj.username, uid)
+        if getattr(user_obj, "username", None):
+            await self.st.set_video_user_prefs(uid, username=user_obj.username)
 
         texts = [
             (m.text or m.caption or "").strip()
@@ -4133,6 +4258,12 @@ class VideoFlowContext:
             wd = self.make_work_dir(jid)
             saved = await self.download_photos(primary.bot, messages, wd) if has_photos else []
             await self.st.update_video_job(jid, work_dir=str(wd), media_json=json.dumps(saved, ensure_ascii=False))
+            created_v_job = await self.st.get_video_job(jid)
+            if created_v_job is not None:
+                await self._ensure_job_user_defaults(
+                    created_v_job,
+                    username=getattr(user_obj, "username", None) or "",
+                )
             if cmd_name == "v":
                 await self.start_script_step(primary.bot, primary.chat.id, jid)
             else:
@@ -4278,6 +4409,12 @@ class VideoFlowContext:
         wd = self.make_work_dir(jid)
         saved = await self.download_photos(primary.bot, messages, wd) if has_photos else []
         await self.st.update_video_job(jid, work_dir=str(wd), media_json=json.dumps(saved, ensure_ascii=False))
+        created_cf_job = await self.st.get_video_job(jid)
+        if created_cf_job is not None:
+            await self._ensure_job_user_defaults(
+                created_cf_job,
+                username=getattr(primary.from_user, "username", None) or "",
+            )
         photo_note = f" · 🖼 фото: {len(saved)}" if saved else ""
         sent = await primary.answer(
             f"📥 <b>Тема #{jid} сохранена</b> ($0.00{photo_note})\n"
@@ -4525,6 +4662,8 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             return
         if cq.from_user.id != ctx.admin_id and getattr(cq.from_user, "username", None):
             await ctx.st.bind_video_tester_uid(cq.from_user.username, cq.from_user.id)
+        if getattr(cq.from_user, "username", None):
+            await ctx.st.set_video_user_prefs(cq.from_user.id, username=cq.from_user.username)
         parts = (cq.data or "").split(":")
         if len(parts) < 3:
             await cq.answer("Некорректная кнопка", show_alert=True)
@@ -4567,9 +4706,9 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 cq.message,
                 f"🎬 <b>Видео #{job_id} — выбери язык сценария</b> ($0.00)\n"
                 f"<i>{html.escape(_safe_excerpt(job.source_text or '[фото]', 200))}</i>\n\n"
-                f"Сначала напишем сценарий (3 варианта хука), а визуальный шаблон "
+                f"Сначала напишем сценарий, а формат длины (<b>⚡ ~22с</b> / <b>📖 ~40с</b>) и визуальный шаблон "
                 f"(<b>🎬 Кино</b>, <b>🎨 Мульт</b> или <b>🕵️ True Crime</b>) "
-                f"можно выбрать после сценария и менять за <b>$0.00 TTS</b>.",
+                f"можно переключать прямо на карточке.",
                 kb=_kb_choose_lang(job_id),
             )
             return
@@ -4657,7 +4796,8 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 await cq.answer("Выбор голоса доступен на Шаге 1", show_alert=True)
                 return
             ib_v = _get_image_backend()
-            vp_sel = ib_v.get_voice_profile(parts[3].strip().lower())
+            req_vk = parts[3].strip().lower()
+            vp_sel = ib_v.get_voice_profile(req_vk)
             cur_sc_v = job.script_dict() or {}
             cur_sc_v["voice_key"] = vp_sel["key"]
             cur_sc_v["narrator_gender"] = vp_sel["gender"]
@@ -4668,6 +4808,12 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 script_json=json.dumps(cur_sc_v, ensure_ascii=False),
                 job_overrides_json=json.dumps(ov_v, ensure_ascii=False),
             )
+            if vp_sel["key"] == vp_sel.get("requested_key", vp_sel["key"]):
+                await ctx.st.set_video_user_prefs(
+                    cq.from_user.id,
+                    preferred_voice=vp_sel["key"],
+                    username=getattr(cq.from_user, "username", None) or "",
+                )
             if job.work_dir:
                 wd_v = Path(job.work_dir)
                 wd_v.mkdir(parents=True, exist_ok=True)
@@ -4678,6 +4824,47 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 _format_script_card(job_id, cur_sc_v, assets_count=len(job.media_paths())),
                 kb=_kb_script_edit(job_id, script=cur_sc_v),
             )
+            return
+
+        if action == "scenes" and len(parts) >= 4:
+            if job.state != "script_edit":
+                await cq.answer("Смена формата длины доступна на Шаге 1 (до озвучки и кадров)", show_alert=True)
+                return
+            raw_sc_pick = parts[3].strip()
+            if raw_sc_pick not in ("4", "6"):
+                await cq.answer("Неверный формат сцен", show_alert=True)
+                return
+            want_scenes = int(raw_sc_pick)
+            await ctx.st.set_video_user_prefs(
+                cq.from_user.id,
+                preferred_scenes=want_scenes,
+                username=getattr(cq.from_user, "username", None) or "",
+            )
+            cur_sc_len = job.script_dict() or {}
+            cur_beats_len = len([b for b in (cur_sc_len.get("beats") or []) if isinstance(b, dict)])
+            cur_job_scenes = _resolve_job_target_scenes(job, cur_sc_len)
+            if cur_job_scenes == want_scenes and (cur_beats_len == want_scenes or cur_beats_len == 0):
+                fmt_same = "📖 ~40с (6 сц.)" if want_scenes == 6 else "⚡ ~22с (4 сц.)"
+                await cq.answer(f"Уже выбран формат {fmt_same}")
+                return
+            ov_sc_sw = job.job_overrides()
+            ov_sc_sw["target_scenes"] = want_scenes
+            new_pver_sw = _resolve_job_prompt_version(job_id, n_scenes=want_scenes)
+            await ctx.st.update_video_job(
+                job_id,
+                prompt_version=new_pver_sw,
+                job_overrides_json=json.dumps(ov_sc_sw, ensure_ascii=False),
+            )
+            fmt_sw_lbl = "📖 История ~40с (6 сцен)" if want_scenes == 6 else "⚡ ~22с (4 сцены)"
+            await cq.answer(f"{fmt_sw_lbl} — переписываю сценарий ($0.00 медиа)…")
+            if await ctx.start_script_step(
+                cq.bot,
+                chat_id,
+                job_id,
+                allowed_from=("script_edit",),
+                fresh_format_regen=True,
+            ):
+                await _safe_edit_markup(cq.message, kb=None)
             return
 
         if action == "theme":

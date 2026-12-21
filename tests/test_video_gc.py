@@ -268,3 +268,37 @@ def test_stale_tmp_cleanup_and_corrupt_db_failsafe(tmp_path: Path) -> None:
     assert st2.jobs_skipped_active == 2
     assert (j_unk / "essayist_video_91.mp4").is_file()
     assert (j_orph / "essayist_video_92.mp4").is_file()
+
+
+def test_six_scene_story_media_cleanup_01_to_06(tmp_path: Path) -> None:
+    """Проверяет полную очистку кадров и клипов `01..06` для 6-сценного режима `📖 История ~40с`."""
+    now = 1_800_000_000.0
+    jobs_dir = tmp_path / "video_jobs"
+    db_path = tmp_path / "essayist.db"
+    jd = _make_standard_job(jobs_dir, 60, now - 10 * 86400)
+    for idx in range(1, 7):
+        _write_sized(jd / "keyframes" / f"kf_{idx:02d}.jpg", 96, now - 10 * 86400)
+        _write_sized(jd / "cinema_stills" / f"cinema_{idx:02d}.jpg", 96, now - 10 * 86400)
+        _write_sized(jd / "truecrime_stills" / f"truecrime_{idx:02d}.jpg", 96, now - 10 * 86400)
+        _write_sized(jd / "veo_clips" / f"veo_{idx:02d}.mp4", 512, now - 10 * 86400)
+        _write_sized(jd / "kenburns_clips" / f"kb_{idx:02d}.mp4", 256, now - 10 * 86400)
+        _write_sized(jd / "truecrime_cache" / f"hash_{idx:02d}.jpg", 96, now - 10 * 86400)
+    _set_tree_mtime(jd, now - 10 * 86400)
+    _init_db(db_path, [(60, "done", now - 10 * 86400, jd)])
+
+    stats = gc.run_gc(
+        gc.GCConfig(
+            video_jobs_dir=jobs_dir,
+            db_path=db_path,
+            media_ttl_days=7.0,
+            purge_days=30.0,
+            keep_recent=0,
+            clean_tmp=False,
+        ),
+        now_ts=now,
+    )
+    assert stats.ttl_media_bytes_freed > 0
+    for sub in ("keyframes", "cinema_stills", "truecrime_stills", "veo_clips", "kenburns_clips", "truecrime_cache"):
+        assert not (jd / sub).exists()
+    assert (jd / "script.json").is_file()
+    assert (jd / "contact_sheet_12.jpg").is_file()

@@ -2562,14 +2562,14 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     j1 = await st.get_video_job(1)
     assert j1 is not None and j1.theme == "true_crime"
     sc1 = j1.script_dict() or {}
-    assert sc1.get("voice_key") == "author_male"
-    assert sc1.get("narrator_gender") == "male"
+    assert sc1.get("voice_key") == "sister_female"
+    assert sc1.get("narrator_gender") == "female"
     assert "fal_nsfw_risk" in (sc1.get("pre_preview_warning_codes") or [])
     assert "corpse" not in sc1["beats"][0]["keyframe_prompt"].lower()
     kb_tc = vf._kb_script_edit(1, script=sc1)
     tc_btn_texts = [b.text for row in kb_tc.inline_keyboard for b in row]
-    assert any("✅ 🎙 Автор (М)" in t for t in tc_btn_texts)
-    assert any("🎙 Сестра (Ж)" in t for t in tc_btn_texts)
+    assert any("🎙 Автор (М)" in t for t in tc_btn_texts)
+    assert any("✅ 🎙 Сестра (Ж)" in t for t in tc_btn_texts)
     assert any("нуар-кадра" in t for t in tc_btn_texts)
 
     # Доступ по числовому `user_id` через `VIDEO_ALLOWED_USERS` также работает сразу без username
@@ -2896,6 +2896,156 @@ async def test_video_jobs_prompt_version_migration_and_ab_split(
     assert (row1.script_dict() or {}).get("prompt_version") == "v2_arm_odd"
     assert (row2.script_dict() or {}).get("prompt_version") == "v2_arm_even"
     assert [p["prompt_version"] for p in payloads_seen] == ["v2_arm_odd", "v2_arm_even"]
+
+
+@pytest.mark.asyncio
+async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path: Path, monkeypatch):
+    """Проверяет липкие настройки `user_id` (`preferred_voice`, `preferred_scenes`), дефолт `@Gi14n`,
+    переключатель `[⚡ ~22с (4 сц.) | 📖 ~40с (6 сц.)]` на Шаге 1 ($0 медиа) и правку `Сцена 6:`.
+    """
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID", "voice_male_111")
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID_SISTER", "voice_sister_222")
+    monkeypatch.delenv("SCRIPT_PROMPT_VERSION", raising=False)
+    monkeypatch.delenv("SCRIPT_AB_SPLIT", raising=False)
+
+    st = store.Store(str(tmp_path / "sticky_prefs.db"), str(tmp_path / "pub.jsonl"))
+    await st.init()
+    await st.seed_default_video_testers(["gi14n", "pavelmosk"])
+
+    GI_UID = 1754380674
+    PAVEL_UID = 1888000111
+    await st.bind_video_tester_uid("gi14n", GI_UID)
+    await st.bind_video_tester_uid("pavelmosk", PAVEL_UID)
+
+    script_payloads: list[dict] = []
+
+    def _on_launch(kw: dict):
+        step = kw["step"]
+        req = kw["request_payload"]
+        if step == "script":
+            script_payloads.append(dict(req))
+            n_sc = int(req.get("n_scenes") or 4)
+            vk = str(req.get("voice_key") or "author_male")
+            pver = str(req.get("prompt_version") or ("v3_story6_arc" if n_sc == 6 else "v3_director"))
+            return {
+                "ok": True,
+                "step": "script",
+                "script": {
+                    "lang": "ru",
+                    "theme": req.get("theme", "true_crime"),
+                    "target_scenes": n_sc,
+                    "voice_key": vk,
+                    "narrator_gender": "female" if vk == "sister_female" else "male",
+                    "prompt_version": pver,
+                    "hud_title": f"ТЕСТ // {n_sc} СЦЕН",
+                    "voiceover_ru": "Тестовый закадровый рассказ для проверки шести сцен и липких настроек.",
+                    "beats": [
+                        {"index": idx, "title": f"СЦЕНА {idx}", "visual": f"Исходный кадр {idx}"}
+                        for idx in range(1, n_sc + 1)
+                    ],
+                },
+            }
+        return {"ok": True, "step": step}
+
+    bot = FakeBot()
+    runner = FakeRunner(_on_launch)
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=runner,
+        jobs_dir=tmp_path / "jobs_sticky",
+        use_opus=False,
+    )
+    ctx.sync_testers_from_rows(await st.list_video_testers())
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    def _cq(data: str, uid: int, uname: str):
+        class _M:
+            chat = SimpleNamespace(id=uid, type="private")
+            photo = None
+            audio = None
+            video = None
+            async def edit_text(self, *a, **kw): pass
+            async def edit_reply_markup(self, *a, **kw): pass
+        return SimpleNamespace(
+            from_user=SimpleNamespace(id=uid, username=uname),
+            data=data,
+            message=_M(),
+            bot=bot,
+            answer=AsyncMock(),
+        )
+
+    # 1. Стартовый ролик `@Gi14n`: без ручных кликов дефолтом идёт `sister_female` и `4` сцены (`v3_director`)
+    m_gi_1 = make_message(bot, text="/v Дело о пропавшем письме 1888 года", uid=GI_UID, mid=701)
+    m_gi_1.from_user.username = "Gi14n"
+    await ctx.handle_grouped_input([m_gi_1])
+    await _drain_bg()
+
+    assert script_payloads[-1]["voice_key"] == "sister_female"
+    assert script_payloads[-1]["n_scenes"] == 4
+    assert script_payloads[-1]["prompt_version"] == "v3_director"
+
+    # На карточке Шага 1 есть переключатель `[✅ ⚡ ~22с (4 сц.) | 📖 ~40с (6 сц.)]`
+    j1 = await st.get_video_job(1)
+    assert j1 is not None and j1.state == "script_edit"
+    kb1 = vf._kb_script_edit(1, script=j1.script_dict())
+    btn_map1 = {b.callback_data: b.text for row in kb1.inline_keyboard for b in row}
+    assert btn_map1["vid:scenes:1:4"].startswith("✅ ")
+    assert "📖 ~40с (6 сц.)" in btn_map1["vid:scenes:1:6"]
+
+    # 2. Переключение на `📖 ~40с (6 сц.)` на Шаге 1 перегенерирует сценарий в 6 сценах на `v3_story6_arc` ($0 медиа)
+    await cb_handler(_cq("vid:scenes:1:6", GI_UID, "Gi14n"))
+    await _drain_bg()
+    assert script_payloads[-1]["n_scenes"] == 6
+    assert script_payloads[-1]["prompt_version"] == "v3_story6_arc"
+    assert script_payloads[-1]["voice_key"] == "sister_female"
+
+    j1_6 = await st.get_video_job(1)
+    assert j1_6 is not None and len((j1_6.script_dict() or {}).get("beats") or []) == 6
+    kb1_6 = vf._kb_script_edit(1, script=j1_6.script_dict())
+    btn_map1_6 = {b.callback_data: b.text for row in kb1_6.inline_keyboard for b in row}
+    assert btn_map1_6["vid:scenes:1:6"].startswith("✅ ")
+    assert "6 кадров" in " ".join(btn_map1_6.values()) or "6 нуар-кадров" in " ".join(btn_map1_6.values())
+
+    # Правка `Сцена 6: ...` на Шаге 1 обновляет 6-ю сцену за $0.00!
+    m_ed6 = make_message(bot, text="Сцена 6: Газовый фонарь гаснет над пустой набережной", uid=GI_UID, mid=702)
+    m_ed6.from_user.username = "Gi14n"
+    await ctx.handle_grouped_input([m_ed6])
+    j1_ed6 = await st.get_video_job(1)
+    assert j1_ed6 is not None
+    assert j1_ed6.script_dict()["beats"][5]["visual"] == "Газовый фонарь гаснет над пустой набережной"
+
+    # 3. Следующий ролик `@Gi14n` автоматически наследует `sister_female` + `preferred_scenes == 6`!
+    await st.update_video_job(1, state="done")
+    m_gi_2 = make_message(bot, text="/v Вторая статья канала Дзен", uid=GI_UID, mid=703)
+    m_gi_2.from_user.username = "Gi14n"
+    await ctx.handle_grouped_input([m_gi_2])
+    await _drain_bg()
+    assert script_payloads[-1]["voice_key"] == "sister_female"
+    assert script_payloads[-1]["n_scenes"] == 6
+    assert script_payloads[-1]["prompt_version"] == "v3_story6_arc"
+
+    # Если `@Gi14n` вручную переключает голос на `author_male`, её выбор запоминается в следующих роликах
+    await cb_handler(_cq("vid:voice:2:author_male", GI_UID, "Gi14n"))
+    await st.update_video_job(2, state="done")
+    m_gi_3 = make_message(bot, text="/v Третья статья после ручной смены голоса", uid=GI_UID, mid=704)
+    m_gi_3.from_user.username = "Gi14n"
+    await ctx.handle_grouped_input([m_gi_3])
+    await _drain_bg()
+    assert script_payloads[-1]["voice_key"] == "author_male"
+    assert script_payloads[-1]["n_scenes"] == 6
+
+    # 4. У другого тестера (`@pavelmosk`) стартовый дефолт остаётся `author_male` и `4` сцены
+    m_pv_1 = make_message(bot, text="/v Инженерный разбор сбоя DNS", uid=PAVEL_UID, mid=801)
+    m_pv_1.from_user.username = "pavelmosk"
+    await ctx.handle_grouped_input([m_pv_1])
+    await _drain_bg()
+    assert script_payloads[-1]["voice_key"] == "author_male"
+    assert script_payloads[-1]["n_scenes"] == 4
+    assert script_payloads[-1]["prompt_version"] == "v3_director"
 
 
 
