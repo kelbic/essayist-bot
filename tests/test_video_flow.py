@@ -3005,15 +3005,15 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     assert script_payloads[-1]["n_scenes"] == 4
     assert script_payloads[-1]["prompt_version"] == "v3_director"
 
-    # На карточке Шага 1 есть переключатель `[✅ ⚡ ~22с (4 сц.) | 📖 ~40с (6 сц.)]`
+    # На карточке Шага 1 есть переключатель `[✅ ⚡ ~20с (4 сц.) | 📖 ~33с (6 сц.)]`
     j1 = await st.get_video_job(1)
     assert j1 is not None and j1.state == "script_edit"
     kb1 = vf._kb_script_edit(1, script=j1.script_dict())
     btn_map1 = {b.callback_data: b.text for row in kb1.inline_keyboard for b in row}
-    assert btn_map1["vid:scenes:1:4"].startswith("✅ ")
-    assert "📖 ~40с (6 сц.)" in btn_map1["vid:scenes:1:6"]
+    assert btn_map1["vid:scenes:1:4"].startswith("✅ ") and "⚡ ~20с (4 сц.)" in btn_map1["vid:scenes:1:4"]
+    assert "📖 ~33с (6 сц.)" in btn_map1["vid:scenes:1:6"]
 
-    # 2. Переключение на `📖 ~40с (6 сц.)` на Шаге 1 перегенерирует сценарий в 6 сценах на `v3_story6_arc` ($0 медиа)
+    # 2. Переключение на `📖 ~33с (6 сц.)` на Шаге 1 перегенерирует сценарий в 6 сценах на `v3_story6_arc` ($0 медиа)
     await cb_handler(_cq("vid:scenes:1:6", GI_UID, "Gi14n"))
     await _drain_bg()
     assert script_payloads[-1]["n_scenes"] == 6
@@ -3073,10 +3073,25 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     assert script_payloads[-1]["voice_key"] == "author_male"
     assert script_payloads[-1]["n_scenes"] == 6
     assert script_payloads[-1]["prompt_version"] == "v3_story6_arc"
-    # И на следующей карточке выбора длины у `@pavelmosk` его выбор `6` помечен `⭐`
+    # И на следующей карточке выбора длины у `@pavelmosk` его выбор `6` помечен `⭐` (`📖 ~33с (6 сцен)`)
     kb_len_saved = vf._kb_choose_length(99, preferred_scenes=(await st.get_video_user_prefs(PAVEL_UID))["preferred_scenes"])
     len_btn_txts = [b.text for row in kb_len_saved.inline_keyboard for b in row]
-    assert any(t.startswith("⭐ ") and "6 сцен" in t for t in len_btn_txts)
+    assert any(t.startswith("⭐ ") and "📖 ~33с (6 сцен)" in t for t in len_btn_txts)
+    assert any("⚡ ~20с (4 сцены)" in t for t in len_btn_txts)
+    assert "⚡ ~20с" in vf._format_choose_lang_card(99, "Тест") and "📖 ~33с" in vf._format_choose_lang_card(99, "Тест")
+    assert "⚡ ~20с (4 сцены)" in vf._format_choose_length_card(99, lang="ru", source_text="Тест")
+    assert "📖 ~33с (6 сцен)" in vf._format_choose_length_card(99, lang="ru", source_text="Тест")
+
+    # Обратная совместимость старых `callback_data` и алиасов длины (`4`/`6`/`22s`/`40s`/`20s`/`33s`/`short`/`long`)
+    for tok4 in ("4", "22s", "20s", "22с", "short"):
+        assert vf._parse_format_scenes_token(tok4) == 4
+    for tok6 in ("6", "40s", "33s", "40с", "long", "story6"):
+        assert vf._parse_format_scenes_token(tok6) == 6
+    assert vf._parse_format_scenes_token("invalid") is None
+    # Вызов хендлера со старым токеном `vid:scenes:<id>:22s` также корректно резолвится в 4 сцены без ошибок
+    await cb_handler(_cq(f"vid:scenes:{pv_jid}:22s", PAVEL_UID, "pavelmosk"))
+    await _drain_bg()
+    assert script_payloads[-1]["n_scenes"] == 4
 
 
 @pytest.mark.asyncio
@@ -3103,7 +3118,7 @@ async def test_post_render_voice_swap_and_density_hint_card(tmp_path: Path, monk
             "beats": [{"index": i, "title": f"С{i}", "visual": f"Кадр {i}"} for i in range(1, 7)],
         },
     )
-    assert "Плотность сюжета:" in card_6_on_4 and "⚡ ~22с (4 сц.)" in card_6_on_4
+    assert "Плотность сюжета:" in card_6_on_4 and "⚡ ~20с (4 сц.)" in card_6_on_4 and "📖 История ~33с" in card_6_on_4
 
     card_6_on_6 = vf._format_script_card(
         10,

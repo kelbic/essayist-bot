@@ -698,14 +698,28 @@ def _kb_choose_lang(job_id: int) -> InlineKeyboardMarkup:
     )
 
 
+_FORMAT_SCENES_4_ALIASES = frozenset({"4", "4s", "20", "20s", "22", "22s", "short", "blitz", "fast"})
+_FORMAT_SCENES_6_ALIASES = frozenset({"6", "6s", "33", "33s", "40", "40s", "long", "story", "story6"})
+
+
+def _parse_format_scenes_token(raw: Any) -> int | None:
+    """Резолвит токен формата длины из `callback_data`/настроек (`4`/`6`, а также старые алиасы `22s`/`40s`/`short`/`long`)."""
+    tok = str(raw or "").strip().lower().rstrip("сc")
+    if tok in _FORMAT_SCENES_4_ALIASES:
+        return 4
+    if tok in _FORMAT_SCENES_6_ALIASES:
+        return 6
+    return None
+
+
 def _kb_choose_length(job_id: int, *, preferred_scenes: int = 0) -> InlineKeyboardMarkup:
     m4 = "⭐ " if int(preferred_scenes or 0) == 4 else ""
     m6 = "⭐ " if int(preferred_scenes or 0) == 6 else ""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text=f"{m4}⚡ ~22с (4 сцены)", callback_data=f"vid:len:{job_id}:4"),
-                InlineKeyboardButton(text=f"{m6}📖 ~40с (6 сцен)", callback_data=f"vid:len:{job_id}:6"),
+                InlineKeyboardButton(text=f"{m4}⚡ ~20с (4 сцены)", callback_data=f"vid:len:{job_id}:4"),
+                InlineKeyboardButton(text=f"{m6}📖 ~33с (6 сцен)", callback_data=f"vid:len:{job_id}:6"),
             ],
             [
                 InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vid:back_lang:{job_id}"),
@@ -719,7 +733,7 @@ def _format_choose_lang_card(job_id: int, source_text: str) -> str:
     return (
         f"🎬 <b>Видео #{job_id} — выбери язык сценария</b> ($0.00)\n"
         f"<i>{html.escape(_safe_excerpt(source_text or '[фото]', 200))}</i>\n\n"
-        f"Сначала выберем язык и длину ролика (<b>⚡ ~22с</b> или <b>📖 ~40с</b>), "
+        f"Сначала выберем язык и длину ролика (<b>⚡ ~20с</b> или <b>📖 ~33с</b>), "
         f"а затем напишем сценарий. Визуальный шаблон "
         f"(<b>🎬 Кино</b>, <b>🎨 Мульт</b> или <b>🕵️ True Crime</b>) "
         f"можно переключать прямо на карточке сценария."
@@ -742,8 +756,8 @@ def _format_choose_length_card(
     return (
         f"🎬 <b>Видео #{job_id} · {lang_badge} — выбери длину ролика</b> ($0.00)\n"
         f"<i>{html.escape(_safe_excerpt(source_text or '[фото]', 200))}</i>\n\n"
-        f"• <b>⚡ ~22с (4 сцены)</b> — быстрый хук + плотный факт и развязка\n"
-        f"• <b>📖 ~40с (6 сцен)</b> — 6-актная мини-история с поворотом в середине"
+        f"• <b>⚡ ~20с (4 сцены)</b> — быстрый хук + плотный факт и развязка\n"
+        f"• <b>📖 ~33с (6 сцен)</b> — 6-актная мини-история с поворотом в середине"
         f"{pref_note}"
     )
 
@@ -1109,11 +1123,11 @@ def _kb_script_edit(
     rows.append(
         [
             InlineKeyboardButton(
-                text=("✅ " if cur_scenes == 4 else "") + "⚡ ~22с (4 сц.)",
+                text=("✅ " if cur_scenes == 4 else "") + "⚡ ~20с (4 сц.)",
                 callback_data=f"vid:scenes:{job_id}:4",
             ),
             InlineKeyboardButton(
-                text=("✅ " if cur_scenes == 6 else "") + "📖 ~40с (6 сц.)",
+                text=("✅ " if cur_scenes == 6 else "") + "📖 ~33с (6 сц.)",
                 callback_data=f"vid:scenes:{job_id}:6",
             ),
         ]
@@ -1596,12 +1610,12 @@ def _format_script_card(
     except Exception:
         voice_card_lbl = f"{str(script.get('voice_key') or 'author_male')} · v2"
     cur_card_scenes = 6 if (str(script.get("target_scenes") or "") == "6" or len(beats) >= 5) else 4
-    fmt_len_badge = "📖 История ~40с" if cur_card_scenes == 6 else "⚡ ~22с"
+    fmt_len_badge = "📖 История ~33с" if cur_card_scenes == 6 else "⚡ ~20с"
     raw_rec_sc = script.get("recommended_scenes")
     rec_sc_val = int(raw_rec_sc) if str(raw_rec_sc or "").isdigit() else 0
     density_hint_line = (
         "\n💡 <b>Плотность сюжета:</b> материал компактный (одноходовая история/список) — в формате "
-        "<b>⚡ ~22с (4 сц.)</b> темп будет плотнее без растяжки (переключатель ниже — $0.00)."
+        "<b>⚡ ~20с (4 сц.)</b> темп будет плотнее без растяжки (переключатель ниже — $0.00)."
         if (cur_card_scenes == 6 and rec_sc_val == 4)
         else ""
     )
@@ -5229,15 +5243,15 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             )
             return
 
-        if action == "len" and len(parts) >= 4:
-            raw_len_pick = parts[3].strip()
-            if raw_len_pick not in ("4", "6"):
+        if action in ("len", "length") and len(parts) >= 4:
+            parsed_len = _parse_format_scenes_token(parts[3])
+            if parsed_len not in (4, 6):
                 await cq.answer("Неверный формат длины", show_alert=True)
                 return
             if job.state not in ("choose_length", "choose_lang", "choose_format", "failed"):
                 await cq.answer(f"Выбор длины недоступен ({job.state})", show_alert=True)
                 return
-            want_len_scenes = int(raw_len_pick)
+            want_len_scenes = int(parsed_len)
             await ctx.st.set_video_user_prefs(
                 cq.from_user.id,
                 preferred_scenes=want_len_scenes,
@@ -5251,7 +5265,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 prompt_version=pver_len,
                 job_overrides_json=json.dumps(ov_len, ensure_ascii=False),
             )
-            len_lbl = "📖 История ~40с (6 сцен)" if want_len_scenes == 6 else "⚡ ~22с (4 сцены)"
+            len_lbl = "📖 История ~33с (6 сцен)" if want_len_scenes == 6 else "⚡ ~20с (4 сцены)"
             await cq.answer(f"{len_lbl} — пишу сценарий…")
             if await ctx.start_script_step(
                 cq.bot,
@@ -5374,15 +5388,15 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             )
             return
 
-        if action == "scenes" and len(parts) >= 4:
+        if action in ("scenes", "format_len") and len(parts) >= 4:
             if job.state != "script_edit":
                 await cq.answer("Смена формата длины доступна на Шаге 1 (до озвучки и кадров)", show_alert=True)
                 return
-            raw_sc_pick = parts[3].strip()
-            if raw_sc_pick not in ("4", "6"):
+            parsed_sc = _parse_format_scenes_token(parts[3])
+            if parsed_sc not in (4, 6):
                 await cq.answer("Неверный формат сцен", show_alert=True)
                 return
-            want_scenes = int(raw_sc_pick)
+            want_scenes = int(parsed_sc)
             await ctx.st.set_video_user_prefs(
                 cq.from_user.id,
                 preferred_scenes=want_scenes,
@@ -5392,7 +5406,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             cur_beats_len = len([b for b in (cur_sc_len.get("beats") or []) if isinstance(b, dict)])
             cur_job_scenes = _resolve_job_target_scenes(job, cur_sc_len)
             if cur_job_scenes == want_scenes and (cur_beats_len == want_scenes or cur_beats_len == 0):
-                fmt_same = "📖 ~40с (6 сц.)" if want_scenes == 6 else "⚡ ~22с (4 сц.)"
+                fmt_same = "📖 ~33с (6 сц.)" if want_scenes == 6 else "⚡ ~20с (4 сц.)"
                 await cq.answer(f"Уже выбран формат {fmt_same}")
                 return
             ov_sc_sw = job.job_overrides()
@@ -5403,7 +5417,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 prompt_version=new_pver_sw,
                 job_overrides_json=json.dumps(ov_sc_sw, ensure_ascii=False),
             )
-            fmt_sw_lbl = "📖 История ~40с (6 сцен)" if want_scenes == 6 else "⚡ ~22с (4 сцены)"
+            fmt_sw_lbl = "📖 История ~33с (6 сцен)" if want_scenes == 6 else "⚡ ~20с (4 сцены)"
             await cq.answer(f"{fmt_sw_lbl} — переписываю сценарий ($0.00 медиа)…")
             if await ctx.start_script_step(
                 cq.bot,
