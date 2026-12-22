@@ -14,7 +14,9 @@ import json
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 
+from pathlib import Path
 import aiosqlite
+import youtube_rss
 
 REJECT_REASONS = ("факт-ошибка", "стиль", "не интересно", "другое")
 
@@ -336,27 +338,64 @@ CREATE TABLE IF NOT EXISTS video_user_prefs (
     updated_at       TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS video_publications (
-    id             INTEGER PRIMARY KEY AUTOINCREMENT,
-    job_id         INTEGER NOT NULL,
-    platform       TEXT NOT NULL,
-    url            TEXT NOT NULL DEFAULT '',
-    published_at   TEXT NOT NULL,
-    views          INTEGER NOT NULL DEFAULT 0,
-    avg_view_pct   REAL,
-    completion_pct REAL,
-    hold_3s_pct    REAL,
-    comments       INTEGER NOT NULL DEFAULT 0,
-    script_profile TEXT NOT NULL DEFAULT 'hook_first',
-    captions_mode  TEXT NOT NULL DEFAULT 'karaoke',
-    theme          TEXT NOT NULL DEFAULT '',
-    format_tag     TEXT NOT NULL DEFAULT '',
-    angle_label    TEXT NOT NULL DEFAULT '',
-    hook_text      TEXT NOT NULL DEFAULT '',
-    concept_line   TEXT NOT NULL DEFAULT '',
-    updated_at     TEXT NOT NULL,
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id             INTEGER NOT NULL,
+    platform           TEXT NOT NULL,
+    url                TEXT NOT NULL DEFAULT '',
+    published_at       TEXT NOT NULL,
+    published_at_utc   TEXT NOT NULL DEFAULT '',
+    views              INTEGER NOT NULL DEFAULT 0,
+    likes              INTEGER NOT NULL DEFAULT 0,
+    avg_view_pct       REAL,
+    completion_pct     REAL,
+    hold_3s_pct        REAL,
+    comments           INTEGER NOT NULL DEFAULT 0,
+    script_profile     TEXT NOT NULL DEFAULT 'hook_first',
+    captions_mode      TEXT NOT NULL DEFAULT 'karaoke',
+    theme              TEXT NOT NULL DEFAULT '',
+    visual_style       TEXT NOT NULL DEFAULT '',
+    prompt_version     TEXT NOT NULL DEFAULT '',
+    scenes_count       INTEGER NOT NULL DEFAULT 0,
+    voice_id           TEXT NOT NULL DEFAULT '',
+    motion_mode        TEXT NOT NULL DEFAULT '',
+    topic_claim_status TEXT NOT NULL DEFAULT '',
+    youtube_video_id   TEXT NOT NULL DEFAULT '',
+    format_tag         TEXT NOT NULL DEFAULT '',
+    angle_label        TEXT NOT NULL DEFAULT '',
+    hook_text          TEXT NOT NULL DEFAULT '',
+    concept_line       TEXT NOT NULL DEFAULT '',
+    updated_at         TEXT NOT NULL,
     UNIQUE(job_id, platform)
 );
 CREATE INDEX IF NOT EXISTS idx_video_pubs_profile ON video_publications(script_profile, captions_mode, platform);
+CREATE TABLE IF NOT EXISTS youtube_video_metrics (
+    video_id         TEXT PRIMARY KEY,
+    channel_id       TEXT NOT NULL DEFAULT '',
+    job_id           INTEGER,
+    title            TEXT NOT NULL DEFAULT '',
+    url              TEXT NOT NULL DEFAULT '',
+    published_at_utc TEXT NOT NULL DEFAULT '',
+    views            INTEGER NOT NULL DEFAULT 0,
+    likes            INTEGER NOT NULL DEFAULT 0,
+    views_6h         INTEGER,
+    likes_6h         INTEGER,
+    views_24h        INTEGER,
+    likes_24h        INTEGER,
+    views_48h        INTEGER,
+    likes_48h        INTEGER,
+    views_7d         INTEGER,
+    likes_7d         INTEGER,
+    updated_at       TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS youtube_video_checkpoints (
+    video_id        TEXT NOT NULL,
+    checkpoint      TEXT NOT NULL,
+    age_hours       REAL NOT NULL,
+    views           INTEGER NOT NULL DEFAULT 0,
+    likes           INTEGER NOT NULL DEFAULT 0,
+    captured_at_utc TEXT NOT NULL,
+    PRIMARY KEY (video_id, checkpoint)
+);
 """
 
 
@@ -449,9 +488,19 @@ class Store:
             ("angle_label", "TEXT NOT NULL DEFAULT ''"),
             ("hook_text", "TEXT NOT NULL DEFAULT ''"),
             ("concept_line", "TEXT NOT NULL DEFAULT ''"),
+            ("prompt_version", "TEXT NOT NULL DEFAULT ''"),
+            ("scenes_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("voice_id", "TEXT NOT NULL DEFAULT ''"),
+            ("motion_mode", "TEXT NOT NULL DEFAULT ''"),
+            ("visual_style", "TEXT NOT NULL DEFAULT ''"),
+            ("topic_claim_status", "TEXT NOT NULL DEFAULT ''"),
+            ("published_at_utc", "TEXT NOT NULL DEFAULT ''"),
+            ("likes", "INTEGER NOT NULL DEFAULT 0"),
+            ("youtube_video_id", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col not in pcols:
                 await db.execute(f"ALTER TABLE video_publications ADD COLUMN {col} {ctype}")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_video_pubs_yt_vid ON video_publications(youtube_video_id)")
 
     async def create_draft(self, *, channel_id, tweet_id, tweet_text, author, niche,
                            target_chat_id, title, brief, draft, violations,
@@ -1378,7 +1427,154 @@ class Store:
             "i2v_sec_used": int(i2v_sec_row[0] or 0) if i2v_sec_row else 0,
         }
 
-    # ------------------------------------------------ WP9: Ручной трекер публикаций и метрик удержания
+    # ------------------------------------------------ WP9: Атрибуция публикаций, экспорт и $0 YouTube RSS метрики
+    @staticmethod
+    def extract_job_publication_attribution(job: VideoJob | None) -> dict[str, Any]:
+        """Извлекает реальные параметры собранного ролика из `VideoJob` (сценарий, оверрайды и `story_data.json`)."""
+        if job is None:
+            return {
+                "prompt_version": "",
+                "scenes_count": 0,
+                "voice_id": "",
+                "motion_mode": "",
+                "visual_style": "",
+                "topic_claim_status": "",
+            }
+        ov = job.job_overrides()
+        sc = job.script_dict() or {}
+        visual_style = str(ov.get("visual_style") or job.theme or sc.get("theme") or "").strip().lower()
+        prompt_ver = str(job.prompt_version or sc.get("prompt_version") or ov.get("prompt_version") or "").strip()[:64]
+        voice_id = str(ov.get("voice_id") or ov.get("voice_key") or sc.get("voice_key") or "").strip()[:64]
+        claim_status = str(sc.get("topic_claim_status") or ov.get("topic_claim_status") or "").strip().lower()[:32]
+
+        raw_sc_cnt = ov.get("scenes_count") or sc.get("target_scenes") or ov.get("target_scenes") or len(sc.get("beats") or [])
+        try:
+            scenes_count = max(0, int(raw_sc_cnt or 0))
+        except (TypeError, ValueError):
+            scenes_count = 0
+
+        motion_mode = str(ov.get("motion_mode") or "").strip().lower()
+        if not motion_mode:
+            nb_themes = {"cartoon", "cinema", "true_crime"}
+            mp4_name = Path(job.mp4_path).name if job.mp4_path else ""
+            sd_mode = ""
+            sd_shots = scenes_count
+            if job.work_dir:
+                sd_p = Path(job.work_dir) / "story_data.json"
+                if sd_p.is_file():
+                    try:
+                        sd_doc = json.loads(sd_p.read_text("utf-8"))
+                        cplan = sd_doc.get("cartoon_plan") if isinstance(sd_doc, dict) else None
+                        if isinstance(cplan, dict):
+                            sd_mode = str(cplan.get("last_render_mode") or "").strip().lower()
+                            if isinstance(cplan.get("shots"), list) and cplan["shots"]:
+                                sd_shots = len(cplan["shots"])
+                                if scenes_count <= 0:
+                                    scenes_count = sd_shots
+                    except Exception:
+                        pass
+            if sd_mode in ("noveo", "no_veo", "static", "none") or mp4_name.endswith("_noveo.mp4"):
+                motion_mode = "kb_static"
+            elif sd_mode.startswith("anim:"):
+                idxs = [x for x in sd_mode.split(":", 1)[1].split(",") if x.strip().isdigit()]
+                if not idxs:
+                    motion_mode = "kb_static"
+                elif sd_shots > 0 and len(idxs) >= sd_shots:
+                    motion_mode = "i2v_full"
+                else:
+                    motion_mode = "i2v_rhythm"
+            elif sd_mode == "veo":
+                motion_mode = "i2v_full"
+            elif "_rhythm" in mp4_name or "_anim14" in mp4_name:
+                motion_mode = "i2v_rhythm"
+            elif mp4_name and visual_style in nb_themes:
+                motion_mode = "i2v_full"
+            elif mp4_name and visual_style:
+                motion_mode = "canvas"
+        return {
+            "prompt_version": prompt_ver,
+            "scenes_count": scenes_count,
+            "voice_id": voice_id,
+            "motion_mode": motion_mode[:32],
+            "visual_style": visual_style[:32],
+            "topic_claim_status": claim_status,
+        }
+
+    async def sync_job_export_attribution(
+        self,
+        job_id: int,
+        *,
+        motion_mode: str = "",
+        voice_id: str = "",
+        visual_style: str = "",
+        scenes_count: int | None = None,
+        prompt_version: str = "",
+        topic_claim_status: str = "",
+    ) -> dict[str, Any]:
+        """Фиксирует реальные параметры экспорта MP4 в `video_jobs` и обновляет уже привязанные строки `video_publications`."""
+        job = await self.get_video_job(job_id)
+        if job is None:
+            return {}
+        base = self.extract_job_publication_attribution(job)
+        eff_motion = str(motion_mode or base["motion_mode"] or "").strip()[:32]
+        eff_voice = str(voice_id or base["voice_id"] or "").strip()[:64]
+        eff_style = str(visual_style or base["visual_style"] or "").strip()[:32]
+        eff_scenes = int(scenes_count if scenes_count is not None else (base["scenes_count"] or 0))
+        eff_pver = str(prompt_version or base["prompt_version"] or "").strip()[:64]
+        eff_claim = str(topic_claim_status or base["topic_claim_status"] or "").strip()[:32]
+
+        ov = job.job_overrides()
+        if eff_motion:
+            ov["motion_mode"] = eff_motion
+        if eff_voice:
+            ov["voice_id"] = eff_voice
+        if eff_style:
+            ov["visual_style"] = eff_style
+        if eff_scenes > 0:
+            ov["scenes_count"] = str(eff_scenes)
+        if eff_pver:
+            ov["prompt_version"] = eff_pver
+        if eff_claim:
+            ov["topic_claim_status"] = eff_claim
+        ov["exported_at_utc"] = youtube_rss.normalize_utc_iso(datetime.now(timezone.utc))
+
+        now = _now()
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute(
+                "UPDATE video_jobs SET job_overrides_json=?, updated_at=? WHERE id=?",
+                (json.dumps(ov, ensure_ascii=False), now, int(job_id)),
+            )
+            await db.execute(
+                "UPDATE video_publications SET "
+                "prompt_version=CASE WHEN ? != '' THEN ? ELSE prompt_version END, "
+                "scenes_count=CASE WHEN ? > 0 THEN ? ELSE scenes_count END, "
+                "voice_id=CASE WHEN ? != '' THEN ? ELSE voice_id END, "
+                "motion_mode=CASE WHEN ? != '' THEN ? ELSE motion_mode END, "
+                "visual_style=CASE WHEN ? != '' THEN ? ELSE visual_style END, "
+                "topic_claim_status=CASE WHEN ? != '' THEN ? ELSE topic_claim_status END, "
+                "updated_at=? "
+                "WHERE job_id=?",
+                (
+                    eff_pver, eff_pver,
+                    eff_scenes, eff_scenes,
+                    eff_voice, eff_voice,
+                    eff_motion, eff_motion,
+                    eff_style, eff_style,
+                    eff_claim, eff_claim,
+                    now, int(job_id),
+                ),
+            )
+            await db.commit()
+        return {
+            "prompt_version": eff_pver,
+            "scenes_count": eff_scenes,
+            "voice_id": eff_voice,
+            "motion_mode": eff_motion,
+            "visual_style": eff_style,
+            "topic_claim_status": eff_claim,
+        }
+
     async def upsert_video_publication(
         self,
         job_id: int,
@@ -1386,6 +1582,7 @@ class Store:
         *,
         url: str = "",
         views: int | None = None,
+        likes: int | None = None,
         avg_view_pct: float | None = None,
         completion_pct: float | None = None,
         hold_3s_pct: float | None = None,
@@ -1393,6 +1590,13 @@ class Store:
         script_profile: str | None = None,
         captions_mode: str | None = None,
         theme: str | None = None,
+        visual_style: str | None = None,
+        prompt_version: str | None = None,
+        scenes_count: int | None = None,
+        voice_id: str | None = None,
+        motion_mode: str | None = None,
+        topic_claim_status: str | None = None,
+        published_at_utc: str | None = None,
         format_tag: str | None = None,
         angle_label: str | None = None,
         hook_text: str | None = None,
@@ -1402,27 +1606,67 @@ class Store:
         if not plat:
             raise ValueError("platform is required")
         now = _now()
+        now_utc_iso = youtube_rss.normalize_utc_iso(now)
         job = await self.get_video_job(job_id)
         ov = job.job_overrides() if job else {}
         sc = job.script_dict() if job else None
         cp = _extract_concept_passport_dict(sc)
+        attr = self.extract_job_publication_attribution(job)
+
+        clean_url = str(url or "").strip()
+        yt_vid = youtube_rss.extract_youtube_video_id(clean_url)
         eff_profile = str(script_profile or ov.get("script_profile") or ov.get("__script_profile") or "hook_first").strip()
         eff_caps = str(captions_mode or ov.get("captions_mode") or ov.get("__captions_mode") or "karaoke").strip()
-        eff_theme = str(theme or (job.theme if job else "") or "").strip()
+        eff_theme = str(theme or (job.theme if job else "") or attr["visual_style"] or "").strip()
+        eff_style = str(visual_style if visual_style is not None else (attr["visual_style"] or eff_theme)).strip()[:32]
+        eff_pver = str(prompt_version if prompt_version is not None else attr["prompt_version"]).strip()[:64]
+        eff_scenes = max(0, int(scenes_count if scenes_count is not None else attr["scenes_count"]))
+        eff_voice = str(voice_id if voice_id is not None else attr["voice_id"]).strip()[:64]
+        eff_motion = str(motion_mode if motion_mode is not None else attr["motion_mode"]).strip()[:32]
+        eff_claim = str(topic_claim_status if topic_claim_status is not None else attr["topic_claim_status"]).strip()[:32]
+        explicit_pub_utc = youtube_rss.normalize_utc_iso(published_at_utc) if published_at_utc else ""
+        eff_pub_utc = explicit_pub_utc or now_utc_iso
         eff_fmt = str(format_tag if format_tag is not None else cp["format_tag"]).strip()[:32]
         eff_ang = str(angle_label if angle_label is not None else cp["angle_label"]).strip()[:36]
         eff_hook = str(hook_text if hook_text is not None else cp["hook_text"]).strip()[:120]
         eff_line = str(concept_line if concept_line is not None else cp["concept_line"]).strip()[:200]
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            # Если YouTube RSS уже опросил этот `video_id`, подтянем его `published_at_utc`/`views`/`likes`
+            if yt_vid:
+                yt_row = await (await db.execute(
+                    "SELECT published_at_utc, views, likes FROM youtube_video_metrics WHERE video_id=?",
+                    (yt_vid,),
+                )).fetchone()
+                if yt_row:
+                    if not explicit_pub_utc and yt_row["published_at_utc"]:
+                        eff_pub_utc = str(yt_row["published_at_utc"])
+                        explicit_pub_utc = eff_pub_utc
+                    if views is None and int(yt_row["views"] or 0) > 0:
+                        views = int(yt_row["views"])
+                    if likes is None and int(yt_row["likes"] or 0) > 0:
+                        likes = int(yt_row["likes"])
+                    await db.execute(
+                        "UPDATE youtube_video_metrics SET job_id=? WHERE video_id=?",
+                        (int(job_id), yt_vid),
+                    )
             await db.execute(
                 "INSERT INTO video_publications("
-                "job_id, platform, url, published_at, views, avg_view_pct, completion_pct, hold_3s_pct, comments, "
-                "script_profile, captions_mode, theme, format_tag, angle_label, hook_text, concept_line, updated_at"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "job_id, platform, url, published_at, published_at_utc, views, likes, "
+                "avg_view_pct, completion_pct, hold_3s_pct, comments, "
+                "script_profile, captions_mode, theme, visual_style, prompt_version, scenes_count, "
+                "voice_id, motion_mode, topic_claim_status, youtube_video_id, "
+                "format_tag, angle_label, hook_text, concept_line, updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(job_id, platform) DO UPDATE SET "
                 "url=CASE WHEN excluded.url != '' THEN excluded.url ELSE video_publications.url END, "
+                "published_at_utc=CASE "
+                "  WHEN ? != '' THEN ? "
+                "  WHEN video_publications.published_at_utc = '' THEN excluded.published_at_utc "
+                "  ELSE video_publications.published_at_utc END, "
                 "views=COALESCE(?, video_publications.views), "
+                "likes=COALESCE(?, video_publications.likes), "
                 "avg_view_pct=COALESCE(?, video_publications.avg_view_pct), "
                 "completion_pct=COALESCE(?, video_publications.completion_pct), "
                 "hold_3s_pct=COALESCE(?, video_publications.hold_3s_pct), "
@@ -1430,20 +1674,30 @@ class Store:
                 "script_profile=excluded.script_profile, "
                 "captions_mode=excluded.captions_mode, "
                 "theme=CASE WHEN excluded.theme != '' THEN excluded.theme ELSE video_publications.theme END, "
+                "visual_style=CASE WHEN excluded.visual_style != '' THEN excluded.visual_style ELSE video_publications.visual_style END, "
+                "prompt_version=CASE WHEN excluded.prompt_version != '' THEN excluded.prompt_version ELSE video_publications.prompt_version END, "
+                "scenes_count=CASE WHEN excluded.scenes_count > 0 THEN excluded.scenes_count ELSE video_publications.scenes_count END, "
+                "voice_id=CASE WHEN excluded.voice_id != '' THEN excluded.voice_id ELSE video_publications.voice_id END, "
+                "motion_mode=CASE WHEN excluded.motion_mode != '' THEN excluded.motion_mode ELSE video_publications.motion_mode END, "
+                "topic_claim_status=CASE WHEN excluded.topic_claim_status != '' THEN excluded.topic_claim_status ELSE video_publications.topic_claim_status END, "
+                "youtube_video_id=CASE WHEN excluded.youtube_video_id != '' THEN excluded.youtube_video_id ELSE video_publications.youtube_video_id END, "
                 "format_tag=CASE WHEN excluded.format_tag != '' THEN excluded.format_tag ELSE video_publications.format_tag END, "
                 "angle_label=CASE WHEN excluded.angle_label != '' THEN excluded.angle_label ELSE video_publications.angle_label END, "
                 "hook_text=CASE WHEN excluded.hook_text != '' THEN excluded.hook_text ELSE video_publications.hook_text END, "
                 "concept_line=CASE WHEN excluded.concept_line != '' THEN excluded.concept_line ELSE video_publications.concept_line END, "
                 "updated_at=excluded.updated_at",
                 (
-                    int(job_id), plat, str(url or "").strip(), now,
-                    int(views or 0), avg_view_pct, completion_pct, hold_3s_pct, int(comments or 0),
-                    eff_profile, eff_caps, eff_theme, eff_fmt, eff_ang, eff_hook, eff_line, now,
-                    views, avg_view_pct, completion_pct, hold_3s_pct, comments,
+                    int(job_id), plat, clean_url, now, eff_pub_utc,
+                    int(views or 0), int(likes or 0),
+                    avg_view_pct, completion_pct, hold_3s_pct, int(comments or 0),
+                    eff_profile, eff_caps, eff_theme, eff_style, eff_pver, eff_scenes,
+                    eff_voice, eff_motion, eff_claim, yt_vid,
+                    eff_fmt, eff_ang, eff_hook, eff_line, now,
+                    explicit_pub_utc, explicit_pub_utc,
+                    views, likes, avg_view_pct, completion_pct, hold_3s_pct, comments,
                 ),
             )
             await db.commit()
-            db.row_factory = aiosqlite.Row
             row = await (await db.execute(
                 "SELECT * FROM video_publications WHERE job_id=? AND platform=?", (int(job_id), plat)
             )).fetchone()
@@ -1503,16 +1757,163 @@ class Store:
         return [dict(r) for r in rows]
 
     async def summarize_video_publications_by_profile(self) -> list[dict]:
+        """Группирует сводку `/vpub` по реальным параметрам ролика (`visual_style`, `prompt_version`, `scenes_count`, `motion_mode`, `voice_id`, `topic_claim_status`)."""
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")
             db.row_factory = aiosqlite.Row
             rows = await (await db.execute(
-                "SELECT script_profile, captions_mode, COUNT(*) AS n, "
+                "SELECT "
+                "COALESCE(NULLIF(visual_style, ''), NULLIF(theme, ''), 'unknown') AS visual_style, "
+                "COALESCE(prompt_version, '') AS prompt_version, "
+                "COALESCE(scenes_count, 0) AS scenes_count, "
+                "COALESCE(motion_mode, '') AS motion_mode, "
+                "COALESCE(voice_id, '') AS voice_id, "
+                "COALESCE(topic_claim_status, '') AS topic_claim_status, "
+                "script_profile, captions_mode, COUNT(*) AS n, "
                 "SUM(views) AS total_views, AVG(views) AS avg_views, "
+                "SUM(COALESCE(likes, 0)) AS total_likes, "
                 "AVG(hold_3s_pct) AS avg_hold_3s, AVG(avg_view_pct) AS avg_view_pct, "
                 "AVG(completion_pct) AS avg_completion "
                 "FROM video_publications "
-                "GROUP BY script_profile, captions_mode "
-                "ORDER BY n DESC, script_profile ASC"
+                "GROUP BY "
+                "COALESCE(NULLIF(visual_style, ''), NULLIF(theme, ''), 'unknown'), "
+                "COALESCE(prompt_version, ''), "
+                "COALESCE(scenes_count, 0), "
+                "COALESCE(motion_mode, ''), "
+                "COALESCE(voice_id, ''), "
+                "COALESCE(topic_claim_status, ''), "
+                "script_profile, captions_mode "
+                "ORDER BY n DESC, total_views DESC, visual_style ASC"
+            )).fetchall()
+        return [dict(r) for r in rows]
+
+    async def record_youtube_rss_snapshot(
+        self,
+        entries: list[dict],
+        *,
+        channel_id: str = "",
+        now_utc: datetime | str | None = None,
+    ) -> dict[str, Any]:
+        """Сохраняет снимок YouTube RSS и фиксирует точки динамики `6h / 24h / 48h / 7d` по `video_id`."""
+        now_dt = youtube_rss.parse_utc_datetime(now_utc) or datetime.now(timezone.utc)
+        now_iso = youtube_rss.normalize_utc_iso(now_dt)
+        upserted = 0
+        checkpoints_saved: list[dict[str, Any]] = []
+        linked_pubs = 0
+
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            pub_rows = await (await db.execute(
+                "SELECT id, job_id, url, youtube_video_id FROM video_publications"
+            )).fetchall()
+            vid_to_pub: dict[str, tuple[int, int]] = {}
+            for pr in pub_rows:
+                p_vid = str(pr["youtube_video_id"] or "").strip() or youtube_rss.extract_youtube_video_id(pr["url"])
+                if p_vid:
+                    vid_to_pub[p_vid] = (int(pr["id"]), int(pr["job_id"]))
+
+            for ent in entries or []:
+                vid = youtube_rss.extract_youtube_video_id(ent.get("video_id") or ent.get("url"))
+                if not vid:
+                    continue
+                eff_ch = str(ent.get("channel_id") or channel_id or "").strip()
+                title = str(ent.get("title") or "").strip()[:200]
+                url = str(ent.get("url") or f"https://www.youtube.com/shorts/{vid}").strip()[:400]
+                pub_utc = youtube_rss.normalize_utc_iso(ent.get("published_at_utc"))
+                views = max(0, int(ent.get("views") or 0))
+                likes = max(0, int(ent.get("likes") or 0))
+                matched_pub = vid_to_pub.get(vid)
+                matched_job_id = matched_pub[1] if matched_pub else None
+
+                await db.execute(
+                    "INSERT INTO youtube_video_metrics("
+                    "video_id, channel_id, job_id, title, url, published_at_utc, views, likes, updated_at"
+                    ") VALUES(?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(video_id) DO UPDATE SET "
+                    "channel_id=CASE WHEN excluded.channel_id != '' THEN excluded.channel_id ELSE youtube_video_metrics.channel_id END, "
+                    "job_id=COALESCE(excluded.job_id, youtube_video_metrics.job_id), "
+                    "title=CASE WHEN excluded.title != '' THEN excluded.title ELSE youtube_video_metrics.title END, "
+                    "url=CASE WHEN excluded.url != '' THEN excluded.url ELSE youtube_video_metrics.url END, "
+                    "published_at_utc=CASE WHEN excluded.published_at_utc != '' THEN excluded.published_at_utc ELSE youtube_video_metrics.published_at_utc END, "
+                    "views=excluded.views, "
+                    "likes=excluded.likes, "
+                    "updated_at=excluded.updated_at",
+                    (vid, eff_ch, matched_job_id, title, url, pub_utc, views, likes, now_iso),
+                )
+                upserted += 1
+
+                if not pub_utc:
+                    saved_row = await (await db.execute(
+                        "SELECT published_at_utc FROM youtube_video_metrics WHERE video_id=?", (vid,)
+                    )).fetchone()
+                    if saved_row and saved_row["published_at_utc"]:
+                        pub_utc = str(saved_row["published_at_utc"])
+
+                pub_dt = youtube_rss.parse_utc_datetime(pub_utc)
+                if pub_dt is not None:
+                    age_h = round((now_dt - pub_dt).total_seconds() / 3600.0, 2)
+                    cp_rows = await (await db.execute(
+                        "SELECT checkpoint FROM youtube_video_checkpoints WHERE video_id=?", (vid,)
+                    )).fetchall()
+                    existing_cps = {str(r["checkpoint"]) for r in cp_rows}
+                    due_cp = youtube_rss.select_due_checkpoint(age_h, existing_cps)
+                    if due_cp in ("6h", "24h", "48h", "7d"):
+                        await db.execute(
+                            "INSERT OR IGNORE INTO youtube_video_checkpoints("
+                            "video_id, checkpoint, age_hours, views, likes, captured_at_utc"
+                            ") VALUES(?,?,?,?,?,?)",
+                            (vid, due_cp, age_h, views, likes, now_iso),
+                        )
+                        await db.execute(
+                            f"UPDATE youtube_video_metrics SET "
+                            f"views_{due_cp}=COALESCE(views_{due_cp}, ?), "
+                            f"likes_{due_cp}=COALESCE(likes_{due_cp}, ?) "
+                            f"WHERE video_id=?",
+                            (views, likes, vid),
+                        )
+                        checkpoints_saved.append(
+                            {"video_id": vid, "checkpoint": due_cp, "age_hours": age_h, "views": views, "likes": likes}
+                        )
+
+                if matched_pub is not None:
+                    await db.execute(
+                        "UPDATE video_publications SET "
+                        "youtube_video_id=?, "
+                        "views=?, "
+                        "likes=?, "
+                        "published_at_utc=CASE WHEN ? != '' THEN ? ELSE published_at_utc END, "
+                        "updated_at=? "
+                        "WHERE id=?",
+                        (vid, views, likes, pub_utc, pub_utc, now_iso, matched_pub[0]),
+                    )
+                    linked_pubs += 1
+            await db.commit()
+        return {
+            "polled_at_utc": now_iso,
+            "videos_upserted": upserted,
+            "checkpoints_saved": checkpoints_saved,
+            "linked_publications_updated": linked_pubs,
+        }
+
+    async def list_youtube_video_metrics(self, limit: int = 15) -> list[dict]:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                "SELECT * FROM youtube_video_metrics "
+                "ORDER BY CASE WHEN published_at_utc != '' THEN published_at_utc ELSE updated_at END DESC "
+                "LIMIT ?",
+                (int(limit),),
+            )).fetchall()
+        return [dict(r) for r in rows]
+
+    async def get_youtube_video_checkpoints(self, video_id: str) -> list[dict]:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                "SELECT * FROM youtube_video_checkpoints WHERE video_id=? ORDER BY age_hours ASC",
+                (str(video_id or "").strip(),),
             )).fetchall()
         return [dict(r) for r in rows]

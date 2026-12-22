@@ -2854,10 +2854,15 @@ async def test_video_jobs_prompt_version_migration_and_ab_split(
         cols = {r[1] for r in c1.execute("PRAGMA table_info(video_jobs)").fetchall()}
     assert "prompt_version" in cols
 
-    monkeypatch.setenv("SCRIPT_PROMPT_VERSION", "v2_single")
+    monkeypatch.setenv("SCRIPT_PROMPT_VERSION", "v3_director")
     monkeypatch.setenv("SCRIPT_AB_SPLIT", "1")
-    monkeypatch.setenv("SCRIPT_PROMPT_VERSION_A", "v2_arm_even")
-    monkeypatch.setenv("SCRIPT_PROMPT_VERSION_B", "v2_arm_odd")
+    monkeypatch.setenv("SCRIPT_PROMPT_VERSION_A", "v3_director")
+    monkeypatch.setenv("SCRIPT_PROMPT_VERSION_B", "v3_director")
+    with pytest.raises(ValueError, match="identical prompts by SHA-256"):
+        vf._resolve_job_prompt_version(1, n_scenes=4)
+
+    monkeypatch.setenv("SCRIPT_PROMPT_VERSION_A", "v3_director")
+    monkeypatch.setenv("SCRIPT_PROMPT_VERSION_B", "v4_director_intrigue")
 
     payloads_seen: list[dict] = []
 
@@ -2908,11 +2913,11 @@ async def test_video_jobs_prompt_version_migration_and_ab_split(
 
     row1 = await st.get_video_job(j1)
     row2 = await st.get_video_job(j2)
-    assert row1 is not None and row1.prompt_version == "v2_arm_odd"
-    assert row2 is not None and row2.prompt_version == "v2_arm_even"
-    assert (row1.script_dict() or {}).get("prompt_version") == "v2_arm_odd"
-    assert (row2.script_dict() or {}).get("prompt_version") == "v2_arm_even"
-    assert [p["prompt_version"] for p in payloads_seen] == ["v2_arm_odd", "v2_arm_even"]
+    assert row1 is not None and row1.prompt_version == "v4_director_intrigue"
+    assert row2 is not None and row2.prompt_version == "v3_director"
+    assert (row1.script_dict() or {}).get("prompt_version") == "v4_director_intrigue"
+    assert (row2.script_dict() or {}).get("prompt_version") == "v3_director"
+    assert [p["prompt_version"] for p in payloads_seen] == ["v4_director_intrigue", "v3_director"]
 
 
 @pytest.mark.asyncio

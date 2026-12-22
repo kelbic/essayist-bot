@@ -42,6 +42,7 @@ import crosslinks
 import essayist as _essayist_mod
 import store
 import video_flow
+import youtube_rss
 from essayist import generate_essay
 
 load_dotenv()
@@ -894,7 +895,7 @@ async def cmd_vusers(message: Message, command: CommandObject) -> None:
 
 @dp.message(Command("vpub"))
 async def cmd_vpub(message: Message, command: CommandObject) -> None:
-    """WP9: Ручной трекер публикаций и сводка метрик удержания по профилям (`hook_first` / `karaoke`)."""
+    """WP9: Трекер публикаций и сводка метрик удержания по реальным параметрам ролика."""
     if not _is_admin(message.from_user.id):
         return
     raw_args = (command.args or "").strip()
@@ -906,18 +907,33 @@ async def cmd_vpub(message: Message, command: CommandObject) -> None:
             await message.answer(
                 "📊 Публикаций пока нет.\n"
                 "Записать метрики:\n"
-                "<code>/vpub &lt;job_id&gt; &lt;shorts|reels|x&gt; &lt;url&gt; views=500 hold3s=68 avg=84 comp=42 comments=5</code>",
+                "<code>/vpub &lt;job_id&gt; &lt;shorts|reels|x&gt; &lt;url&gt; views=500 likes=25 hold3s=68 avg=84 comp=42 comments=5</code>",
                 parse_mode="HTML",
             )
             return
-        lines = ["📊 <b>Сводка публикаций по профилям:</b>"]
+        lines = ["📊 <b>Сводка публикаций по реальным параметрам роликов:</b>"]
         for s in summary:
             h3 = f"{s['avg_hold_3s']:.1f}%" if s.get("avg_hold_3s") is not None else "—"
             av = f"{s['avg_view_pct']:.1f}%" if s.get("avg_view_pct") is not None else "—"
             cp = f"{s['avg_completion']:.1f}%" if s.get("avg_completion") is not None else "—"
+            param_parts = [str(s.get("visual_style") or "unknown")]
+            if s.get("prompt_version"):
+                param_parts.append(str(s["prompt_version"]))
+            if int(s.get("scenes_count") or 0) > 0:
+                param_parts.append(f"{int(s['scenes_count'])}sc")
+            if s.get("motion_mode"):
+                param_parts.append(str(s["motion_mode"]))
+            if s.get("voice_id"):
+                param_parts.append(str(s["voice_id"]))
+            if s.get("topic_claim_status"):
+                param_parts.append(f"claim:{s['topic_claim_status']}")
+            param_parts.append(f"{s['script_profile']}/{s['captions_mode']}")
+            param_lbl = " · ".join(html.escape(p) for p in param_parts)
+            likes_tot = int(s.get("total_likes") or 0)
+            likes_part = f" · 👍{likes_tot}" if likes_tot > 0 else ""
             lines.append(
-                f"• <code>{html.escape(str(s['script_profile']))}</code> / <code>{html.escape(str(s['captions_mode']))}</code>: "
-                f"n={s['n']} · views={int(s['total_views'] or 0)} · 3s={h3} · avg={av} · comp={cp}"
+                f"• <code>{param_lbl}</code>: "
+                f"n={s['n']} · views={int(s['total_views'] or 0)}{likes_part} · 3s={h3} · avg={av} · comp={cp}"
             )
         meds = outlier_rep.get("medians") or {}
         if meds:
@@ -932,14 +948,26 @@ async def cmd_vpub(message: Message, command: CommandObject) -> None:
                     f"• <code>{html.escape(str(pf['format_tag']))}</code> — {badge}: "
                     f"10×={pf['hits_10x']}, 3×={pf['hits_3x']} из n={pf['n']} (пик {pf['max_mult']:.1f}×)"
                 )
-        lines.append("\n<b>Последние (с формулой хука и × к медиане):</b>")
+        lines.append("\n<b>Последние (с атрибуцией, формулой хука и × к медиане):</b>")
         for r in recent[:6]:
             mult_v = float(r.get("outlier_mult") or 0.0)
             m_tag = f" · 🔥<b>{mult_v:.1f}×</b>" if r.get("is_10x") else (f" · ⚡{mult_v:.1f}×" if r.get("is_3x") else (f" · {mult_v:.1f}×" if mult_v > 0 else ""))
             cline = str(r.get("concept_line") or "").strip()
             c_part = f"\n   📋 <i>{html.escape(cline[:120])}</i>" if cline else ""
+            attr_chips = [
+                str(x) for x in (
+                    r.get("visual_style") or r.get("theme"),
+                    r.get("prompt_version"),
+                    f"{int(r['scenes_count'])}sc" if int(r.get("scenes_count") or 0) > 0 else "",
+                    r.get("motion_mode"),
+                    r.get("voice_id"),
+                    r.get("topic_claim_status"),
+                ) if str(x or "").strip()
+            ]
+            attr_str = f" [<code>{html.escape(' · '.join(attr_chips))}</code>]" if attr_chips else ""
+            lk_s = f" 👍{int(r.get('likes') or 0)}" if int(r.get("likes") or 0) > 0 else ""
             lines.append(
-                f"• #{r['job_id']} [{html.escape(str(r['platform']))}] views={r['views']}{m_tag} "
+                f"• #{r['job_id']} [{html.escape(str(r['platform']))}]{attr_str} views={r['views']}{lk_s}{m_tag} "
                 f"3s={r['hold_3s_pct'] if r['hold_3s_pct'] is not None else '—'}% "
                 f"avg={r['avg_view_pct'] if r['avg_view_pct'] is not None else '—'}%{c_part}"
             )
@@ -949,7 +977,7 @@ async def cmd_vpub(message: Message, command: CommandObject) -> None:
     toks = raw_args.split()
     if len(toks) < 2 or not toks[0].isdigit():
         await message.answer(
-            "Формат: <code>/vpub &lt;job_id&gt; &lt;shorts|reels|x&gt; [url] [views=N] [hold3s=P] [avg=P] [comp=P] [comments=N]</code>",
+            "Формат: <code>/vpub &lt;job_id&gt; &lt;shorts|reels|x&gt; [url] [views=N] [likes=N] [hold3s=P] [avg=P] [comp=P] [comments=N]</code>",
             parse_mode="HTML",
         )
         return
@@ -957,13 +985,19 @@ async def cmd_vpub(message: Message, command: CommandObject) -> None:
     plat = toks[1].strip().lower()
     url = ""
     kv: dict[str, float] = {}
+    str_kv: dict[str, str] = {}
     for tok in toks[2:]:
         if "=" in tok:
             k, v = tok.split("=", 1)
+            k_low = k.strip().lower()
+            v_str = v.strip()
+            if k_low in ("published_at_utc", "pub_utc", "motion_mode", "voice_id", "visual_style", "prompt_version", "claim", "topic_claim_status"):
+                str_kv[k_low] = v_str
+                continue
             try:
-                fval = float(v.strip().rstrip("%"))
+                fval = float(v_str.rstrip("%"))
                 if math.isfinite(fval) and -1e9 <= fval <= 1e12:
-                    kv[k.strip().lower()] = fval
+                    kv[k_low] = fval
             except ValueError:
                 pass
         elif tok.startswith("http"):
@@ -973,19 +1007,141 @@ async def cmd_vpub(message: Message, command: CommandObject) -> None:
         plat,
         url=url,
         views=int(kv["views"]) if "views" in kv else None,
+        likes=int(kv["likes"]) if "likes" in kv else None,
         hold_3s_pct=kv.get("hold3s") if "hold3s" in kv else kv.get("hold_3s"),
         avg_view_pct=kv.get("avg") if "avg" in kv else kv.get("avg_view"),
         completion_pct=kv.get("comp") if "comp" in kv else kv.get("completion"),
         comments=int(kv["comments"]) if "comments" in kv else None,
+        published_at_utc=str_kv.get("published_at_utc") or str_kv.get("pub_utc"),
+        motion_mode=str_kv.get("motion_mode"),
+        voice_id=str_kv.get("voice_id"),
+        visual_style=str_kv.get("visual_style"),
+        prompt_version=str_kv.get("prompt_version"),
+        topic_claim_status=str_kv.get("topic_claim_status") or str_kv.get("claim"),
     )
     cline_saved = str(rec.get("concept_line") or "").strip()
     cline_note = f"\n📋 Формула: <i>{html.escape(cline_saved[:140])}</i>" if cline_saved else ""
+    attr_saved = " · ".join(
+        str(x) for x in (
+            rec.get("visual_style"),
+            rec.get("prompt_version"),
+            f"{int(rec['scenes_count'])}sc" if int(rec.get("scenes_count") or 0) > 0 else "",
+            rec.get("motion_mode"),
+            rec.get("voice_id"),
+            rec.get("topic_claim_status"),
+        ) if str(x or "").strip()
+    )
+    attr_tail = f" · <code>{html.escape(attr_saved)}</code>" if attr_saved else ""
     await message.answer(
         f"✅ Записаны метрики публикации #{rec['job_id']} ({html.escape(str(rec['platform']))}): "
-        f"views={rec['views']}, 3s={rec.get('hold_3s_pct')}, avg={rec.get('avg_view_pct')}, "
-        f"comp={rec.get('completion_pct')} (<code>{html.escape(str(rec['script_profile']))}/{html.escape(str(rec['captions_mode']))}</code>).{cline_note}",
+        f"views={rec['views']}, likes={rec.get('likes', 0)}, 3s={rec.get('hold_3s_pct')}, avg={rec.get('avg_view_pct')}, "
+        f"comp={rec.get('completion_pct')} (<code>{html.escape(str(rec['script_profile']))}/{html.escape(str(rec['captions_mode']))}</code>{attr_tail}).{cline_note}",
         parse_mode="HTML",
     )
+
+
+YOUTUBE_STATS_POLL_SECONDS = 3600
+
+
+async def poll_youtube_channel_stats_once(
+    st_obj: store.Store,
+    *,
+    channel_id: str = "",
+    http_get=None,
+    now_utc: datetime | None = None,
+) -> dict:
+    """Опрашивает публичный YouTube RSS фид канала ($0.00) и фиксирует точки `6h / 24h / 48h / 7d`."""
+    saved_cid = await st_obj.get_setting("youtube_channel_id", "")
+    cid = youtube_rss.resolve_configured_youtube_channel_id(channel_id, saved_cid)
+    if not cid:
+        return {"ok": False, "reason": "no_channel_id", "channel_id": ""}
+    feed = await asyncio.to_thread(youtube_rss.fetch_youtube_channel_feed, cid, http_get=http_get)
+    snap = await st_obj.record_youtube_rss_snapshot(
+        feed.get("entries") or [],
+        channel_id=str(feed.get("channel_id") or cid),
+        now_utc=now_utc,
+    )
+    return {
+        "ok": True,
+        "channel_id": str(feed.get("channel_id") or cid),
+        "channel_title": str(feed.get("channel_title") or ""),
+        **snap,
+    }
+
+
+async def youtube_stats_loop() -> None:
+    """Часовой фоновый `$0`-сборщик метрик YouTube RSS (6ч / 24ч / 48ч / 7д)."""
+    await asyncio.sleep(15)
+    while True:
+        try:
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                res = await poll_youtube_channel_stats_once(st)
+                if res.get("ok"):
+                    log.info(
+                        "youtube_rss: channel=%s videos=%d checkpoints_new=%d pubs_synced=%d",
+                        res.get("channel_id"),
+                        res.get("videos_upserted", 0),
+                        len(res.get("checkpoints_saved") or []),
+                        res.get("linked_publications_updated", 0),
+                    )
+        except Exception as exc:
+            log.warning("youtube_stats_loop tick error: %s", exc)
+        await asyncio.sleep(YOUTUBE_STATS_POLL_SECONDS)
+
+
+@dp.message(Command("vstats"))
+async def cmd_vstats(message: Message, command: CommandObject) -> None:
+    """$0-коллектор и отчёт публичных метрик YouTube-канала через стандартный RSS фид (6ч / 24ч / 48ч / 7д)."""
+    uid = message.from_user.id
+    if not (_is_admin(uid) or (_video_ctx is not None and _video_ctx.is_video_user(message.from_user))):
+        return
+    raw_arg = (command.args or "").strip()
+    explicit_cid = youtube_rss.extract_youtube_channel_id(raw_arg)
+    if explicit_cid and _is_admin(uid):
+        await st.set_setting("youtube_channel_id", explicit_cid)
+
+    saved_cid = await st.get_setting("youtube_channel_id", "")
+    cid = youtube_rss.resolve_configured_youtube_channel_id(explicit_cid, saved_cid)
+    poll_note = ""
+    if cid:
+        try:
+            res = await poll_youtube_channel_stats_once(st, channel_id=cid)
+            if res.get("ok"):
+                ch_lbl = html.escape(str(res.get("channel_title") or cid))
+                new_cps = len(res.get("checkpoints_saved") or [])
+                poll_note = f"📡 Канал: <b>{ch_lbl}</b> (<code>{html.escape(cid)}</code>) · обновлено: {res.get('videos_upserted', 0)}, новых точек: {new_cps}\n"
+        except Exception as exc:
+            poll_note = f"⚠️ Опрос RSS пропущен ({html.escape(str(exc)[:140])}) — показан локальный кэш.\n"
+
+    rows = await st.list_youtube_video_metrics(limit=12)
+    if not rows:
+        hint = (
+            "Укажи ID YouTube-канала (начинается с <code>UC...</code>):\n"
+            "<code>/vstats UCxxxxxxxxxxxxxxxxxxxxxx</code>\n"
+            "или задай <code>YOUTUBE_CHANNEL_ID</code> в <code>.env</code> — бот будет опрашивать RSS раз в час за $0.00."
+            if not cid
+            else f"{poll_note}В RSS фиде <code>{html.escape(cid)}</code> пока нет опубликованных видео."
+        )
+        await message.answer(f"📈 <b>YouTube RSS метрики ($0.00):</b>\n{hint}", parse_mode="HTML")
+        return
+
+    lines = [f"📈 <b>YouTube RSS динамика просмотров и лайков ($0.00):</b>\n{poll_note}".rstrip()]
+    for r in rows[:10]:
+        vid = html.escape(str(r.get("video_id") or ""))
+        title = html.escape(str(r.get("title") or vid)[:56])
+        job_tag = f" · <b>#{r['job_id']}</b>" if r.get("job_id") else ""
+        cp_parts = []
+        for cp_k, lbl_k in (("6h", "6ч"), ("24h", "24ч"), ("48h", "48ч"), ("7d", "7д")):
+            v_cp = r.get(f"views_{cp_k}")
+            l_cp = r.get(f"likes_{cp_k}")
+            if v_cp is not None:
+                cp_parts.append(f"{lbl_k}:{int(v_cp)}👁/{int(l_cp or 0)}👍")
+        cp_line = f"\n   ⏱ {' → '.join(cp_parts)}" if cp_parts else ""
+        lines.append(
+            f"• <a href=\"https://www.youtube.com/shorts/{vid}\">{title}</a>{job_tag} — "
+            f"<b>{int(r.get('views') or 0)}</b>👁 · <b>{int(r.get('likes') or 0)}</b>👍{cp_line}"
+        )
+    await message.answer("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
 
 
 def _find_outliers_sync(twidgest_db: str, min_mult: float = 10.0, limit: int = 8) -> list[dict]:
@@ -1050,6 +1206,52 @@ async def cmd_outliers(message: Message, command: CommandObject) -> None:
     await message.answer("\n".join(rows), parse_mode="HTML", disable_web_page_preview=True)
 
 
+def _run_free_radar_sync(twidgest_db: str, channel_id: int = 11) -> dict:
+    import sys as _sys
+
+    tw_root = str(video_flow.TWIDGEST_ROOT)
+    if tw_root not in _sys.path:
+        _sys.path.insert(0, tw_root)
+    from core import free_radar_ingest as fri  # type: ignore[import-not-found]
+
+    return fri.ingest_free_radar_to_sqlite(twidgest_db, channel_id=channel_id)
+
+
+@dp.message(Command("radar"))
+async def cmd_radar(message: Message, command: CommandObject) -> None:
+    """$0-радар техно-новостей и ИИ-аномалий (RSS + Hacker News AI/LLM + публичные TG-каналы + fxtwitter MP4)."""
+    uid = message.from_user.id
+    if not (_is_admin(uid) or (_video_ctx is not None and _video_ctx.is_video_user(message.from_user))):
+        return
+    raw_arg = (command.args or "").strip()
+    ch_id = int(raw_arg) if raw_arg.isdigit() else int(os.environ.get("FREE_RADAR_CHANNEL_ID", "11") or 11)
+    status_msg = await message.answer("📡 Обновляю $0-радар тем (RSS + Hacker News AI/LLM + TG + fxtwitter)…")
+    try:
+        res = await asyncio.to_thread(_run_free_radar_sync, TWIDGEST_DB, ch_id)
+    except Exception as exc:
+        await status_msg.edit_text(f"⚠️ Сбой $0-радара: {str(exc)[:200]}")
+        return
+    items = list(res.get("items") or [])
+    items.sort(key=lambda x: (1 if getattr(x, "best_mp4_url", "") else 0, int(getattr(x, "likes", 0))), reverse=True)
+    if not items:
+        await status_msg.edit_text("📡 Свежих AI/техно-аномалий за последние 48ч не найдено.")
+        return
+    lines = [
+        f"📡 <b>$0-Радар техно-новостей и аномалий</b> "
+        f"(свежих: {res['fresh_count']}, новых в БД #{ch_id}: {res['enqueued']}, X-обогащено: {res['x_enriched']}, MP4: {res['mp4_found']}):\n"
+    ]
+    for i, it in enumerate(items[:8], 1):
+        mp4_badge = " · 🎬MP4" if getattr(it, "best_mp4_url", "") else ""
+        pts = f" · ❤️{it.likes}" if getattr(it, "likes", 0) > 0 else ""
+        stream_lbl = html.escape(str(getattr(it, "source_stream", "")))
+        title_s = html.escape(str(getattr(it, "title", "") or getattr(it, "text", ""))[:140])
+        u_s = str(getattr(it, "url", "") or "").strip()
+        link_s = f' <a href="{html.escape(u_s)}">источник</a>' if u_s.startswith("https://") else ""
+        lines.append(f"{i}. [<code>{stream_lbl}</code>{pts}{mp4_badge}] {title_s}{link_s}")
+    lines.append("\n<i>Отправь любую ссылку или текст сюда в ЛС → «🎬 Видеоролик».</i>")
+    await status_msg.edit_text("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
+
+
 @dp.message(Command("help"))
 async def cmd_help(message: Message, command: CommandObject) -> None:
     uid = message.from_user.id
@@ -1074,8 +1276,10 @@ async def cmd_help(message: Message, command: CommandObject) -> None:
             "• /vgrant <@username|user_id> [заметка] — открыть доступ к генерации видео\n"
             "• /vrevoke <@username|user_id> — отозвать доступ к видео\n"
             "• /vusers — список тестировщиков видео\n"
-            "• /vpub [job_id platform url views=N hold3s=P avg=P] — трекер метрик, 10×-выбросов и формул хуков\n"
+            "• /vpub [job_id platform url views=N likes=N hold3s=P avg=P] — атрибуция публикаций и 10×-выбросы\n"
+            "• /vstats [UC...] — $0-трекер YouTube RSS (просмотры и лайки на 6ч / 24ч / 48ч / 7д)\n"
             "• /outliers [10] — радар тем с ≥10× к медиане нишевых аккаунтов (из Twidgest)\n"
+            "• /radar [channel_id] — $0-инжест свежих AI-новостей и аномалий (RSS + HN + TG + fxtwitter)\n"
             "• /costs [дни] — расходы (эссе + видео TTS)\n"
             "• /v <текст> — сразу в ветку 🎬 Видеоролик (⚡ ~20с / 📖 ~33с)\n"
             "• /e <текст> — сразу в ветку 📝 Разбор-эссе\n"
@@ -1839,12 +2043,14 @@ async def _enrich_short_video_source(raw_text: str) -> tuple[str, float, int, in
         timeout=35,
     )
     sys_prompt = (
-        "Ты фактчекер для 22-секундного видеоролика. Найди 4–6 проверяемых сухих фактов по новости: "
-        "точное имя/должность ПРЯМЫХ участников события, даты, конкретные цифры/суммы/доли, контекст (что случилось раньше и что именно произошло). "
-        "СТРОГО ЗАПРЕЩЕНО упоминать второстепенных журналистов, блогеров, авторов обзорных статей, колумнистов или случайных экспертов-комментаторов, "
-        "которых нет в исходнике и которые не являются прямыми участниками события. "
-        "Пиши короткими буллитами на русском без воды, без метафор и БЕЗ домыслов. "
-        "Если факта нет в найденных страницах — НЕ пиши его."
+        "Ты фактчекер для короткого видеоролика. Проверь ключевое утверждение исходника веб-поиском.\n"
+        "ПЕРВОЙ СТРОКОЙ выведи ровно один статус подтверждённости:\n"
+        "- CLAIM_STATUS: confirmed — если ключевой факт подтверждён независимыми источниками;\n"
+        "- CLAIM_STATUS: author_only — если факт/опыт опирается только на сам вирусный пост одного автора или сайт самого героя без независимой верификации (аналог TOPIC_PARTIAL);\n"
+        "- CLAIM_STATUS: disputed — если в источниках есть опровержение, конфликт цифр или критика достоверности демо.\n"
+        "Ниже дай 4–6 проверяемых сухих фактов буллитами: точное имя/должность ПРЯМЫХ участников события, даты, цифры, контекст и что именно не нашло независимого подтверждения. "
+        "СТРОГО ЗАПРЕЩЕНО упоминать второстепенных журналистов, блогеров, авторов обзорных статей или случайных комментаторов, которых не было в исходнике. "
+        "Пиши короткими буллитами на русском без воды и БЕЗ домыслов."
     )
     user_prompt = f"Короткий исходник:\n{raw_text[:1000]}\n\nВыдай только проверенные факты буллитами (до 900 символов)."
     try:
@@ -1918,6 +2124,7 @@ async def main() -> None:
         if rec:
             log.info("video_flow recovery: %s", rec)
     asyncio.create_task(timer_loop(bot))
+    asyncio.create_task(youtube_stats_loop())
     await bot.set_my_commands([
         BotCommand(command="start", description="Начать / зарегистрироваться у бота"),
         BotCommand(command="essay", description="Разбор: выбрать тему канала — /essay <id> [all]"),

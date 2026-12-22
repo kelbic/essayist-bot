@@ -1529,6 +1529,36 @@ async def _critique(critic: _OpenRouter, tweet: str, brief: str, draft: str) -> 
     return _parse_json(await critic.call(CRITIC_SYSTEM, user, 1400, 0.0, cached_context=ctx))
 
 
+def classify_brief_claim_status(brief: str | None) -> tuple[str, str]:
+    """Определяет эпистемический статус брифа (`confirmed` | `author_only` | `disputed`) и возвращает `(status, clean_brief)`."""
+    raw = (brief or "").strip()
+    if not raw:
+        return "confirmed", ""
+    lines = raw.splitlines()
+    first = lines[0].strip()
+    first_up = first.upper()
+    body = raw
+    explicit = ""
+    if first_up.startswith("CLAIM_STATUS:"):
+        cand = first.split(":", 1)[1].strip().lower()
+        if cand in ("confirmed", "author_only", "disputed"):
+            explicit = cand
+        body = "\n".join(lines[1:]).strip()
+    elif first_up in ("TOPIC_PARTIAL", "TOPIC_UNVERIFIED"):
+        explicit = "author_only"
+        body = "\n".join(lines[1:]).strip()
+
+    low = body.lower()
+    if explicit == "disputed" or "(конфликт)" in low or re.search(r"\b(?:опроверг\w*|опровержени\w*|debunk\w*|disputed)\b", low):
+        return "disputed", body
+    if explicit == "author_only":
+        return "author_only", body
+    fact_lines = [ln.strip() for ln in body.splitlines() if ln.strip().startswith(("-", "•"))]
+    if fact_lines and all("(один источник)" in ln.lower() for ln in fact_lines):
+        return "author_only", body
+    return "confirmed", body
+
+
 def _partial_rule(partial: bool) -> str:
     """Эпистемическое ограничение для тем с неподтверждённым ключевым утверждением.
     Используется И в _draft, И в _revise — иначе ревизия сбрасывает осторожность

@@ -1547,6 +1547,11 @@ def _format_script_card(
         if (media_queries and theme_norm not in _ACTIVE_NB_THEMES) else ""
     )
     unf_line = f"\n🔗 Источник: <i>{html.escape(unfurl_summary[:140])}</i>" if unfurl_summary else ""
+    claim_st_card = str(script.get("topic_claim_status") or "").strip().lower()
+    if claim_st_card == "disputed":
+        unf_line += "\n🚨 <b>Достоверность:</b> <code>disputed</code> (тезис оспаривается / есть опровержения — подача через угол проверки)"
+    elif claim_st_card == "author_only":
+        unf_line += "\n⚠️ <b>Достоверность:</b> <code>author_only</code> (один автор без независимой верификации — подача с оговоркой)"
     cliches = [str(c) for c in (script.get("cliche_warnings") or []) if c]
     cliche_line = (
         f"\n⚠️ <i>Замечены штампы ({html.escape(', '.join(cliches[:2])[:100])}) — можно нажать «🔄 Другой угол» или поправить ответом.</i>"
@@ -1640,6 +1645,8 @@ def _resolve_job_prompt_version(job_id: int, *, existing: str = "", n_scenes: in
         _ensure_twidgest_on_sys_path()
         from core.canvas_story_engine import resolve_script_prompt_version as _res_pver  # type: ignore[import-not-found]
         return str(_res_pver(existing or None, job_id=job_id, n_scenes=n_scenes))
+    except ValueError:
+        raise
     except Exception:
         if str(existing or "").strip():
             ex_s = str(existing).strip()[:64]
@@ -2202,6 +2209,9 @@ class VideoFlowContext:
                 )
             ).strip()[:64]
             script["prompt_version"] = eff_pver_saved
+            eff_claim_saved = str(script.get("topic_claim_status") or ov_sc.get("topic_claim_status") or "confirmed").strip().lower()
+            script["topic_claim_status"] = eff_claim_saved
+            ov_sc["topic_claim_status"] = eff_claim_saved
             update_fields: dict[str, Any] = {
                 "state": "script_edit",
                 "theme": eff_sc_theme,
@@ -4349,6 +4359,25 @@ class VideoFlowContext:
             await self.st.update_video_job_if_state(
                 job_id, ("rendering",), state="done", mp4_path=mp4_path, unit_name="", error_text=""
             )
+            if cur_done_theme in _ACTIVE_NB_THEMES:
+                if is_no_veo_done:
+                    done_motion_mode = "kb_static"
+                elif anim_idxs_done and len(anim_idxs_done) < n_shots_done:
+                    done_motion_mode = "i2v_rhythm"
+                else:
+                    done_motion_mode = "i2v_full"
+            else:
+                done_motion_mode = "canvas"
+            try:
+                await self.st.sync_job_export_attribution(
+                    job_id,
+                    motion_mode=done_motion_mode,
+                    voice_id=_resolve_job_voice_key(job),
+                    visual_style=cur_done_theme,
+                    scenes_count=n_shots_done,
+                )
+            except Exception as attr_exc:
+                log.warning("sync_job_export_attribution skipped for #%d: %s", job_id, attr_exc)
         except Exception as exc:
             log.exception("_await_render failed for job #%d", job_id)
             await self.st.update_video_job_if_state(
