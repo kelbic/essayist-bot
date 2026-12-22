@@ -1639,7 +1639,7 @@ def _resolve_job_prompt_version(job_id: int, *, existing: str = "", n_scenes: in
                 return "v3_director"
             return ex_s
         base = os.environ.get("SCRIPT_PROMPT_VERSION", "").strip() or (
-            "v4_story6_intrigue" if n_scenes == 6 else "v4_director_intrigue"
+            "v3_story6_arc" if n_scenes == 6 else "v3_director"
         )
         if os.environ.get("SCRIPT_AB_SPLIT", "").strip().lower() in ("1", "true", "yes", "on"):
             return f"{base}_{'b' if (int(job_id) % 2) == 1 else 'a'}"[:64]

@@ -2943,7 +2943,7 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
             script_payloads.append(dict(req))
             n_sc = int(req.get("n_scenes") or 4)
             vk = str(req.get("voice_key") or "author_male")
-            pver = str(req.get("prompt_version") or ("v4_story6_intrigue" if n_sc == 6 else "v4_director_intrigue"))
+            pver = str(req.get("prompt_version") or ("v3_story6_arc" if n_sc == 6 else "v3_director"))
             return {
                 "ok": True,
                 "step": "script",
@@ -3003,7 +3003,7 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
 
     assert script_payloads[-1]["voice_key"] == "sister_female"
     assert script_payloads[-1]["n_scenes"] == 4
-    assert script_payloads[-1]["prompt_version"] == "v4_director_intrigue"
+    assert script_payloads[-1]["prompt_version"] == "v3_director"
 
     # На карточке Шага 1 есть переключатель `[✅ ⚡ ~22с (4 сц.) | 📖 ~40с (6 сц.)]`
     j1 = await st.get_video_job(1)
@@ -3017,7 +3017,7 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     await cb_handler(_cq("vid:scenes:1:6", GI_UID, "Gi14n"))
     await _drain_bg()
     assert script_payloads[-1]["n_scenes"] == 6
-    assert script_payloads[-1]["prompt_version"] == "v4_story6_intrigue"
+    assert script_payloads[-1]["prompt_version"] == "v3_story6_arc"
     assert script_payloads[-1]["voice_key"] == "sister_female"
 
     j1_6 = await st.get_video_job(1)
@@ -3043,7 +3043,7 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     await _drain_bg()
     assert script_payloads[-1]["voice_key"] == "sister_female"
     assert script_payloads[-1]["n_scenes"] == 6
-    assert script_payloads[-1]["prompt_version"] == "v4_story6_intrigue"
+    assert script_payloads[-1]["prompt_version"] == "v3_story6_arc"
 
     # Если `@Gi14n` вручную переключает голос на `author_male`, её выбор запоминается в следующих роликах
     await cb_handler(_cq("vid:voice:2:author_male", GI_UID, "Gi14n"))
@@ -3072,7 +3072,7 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     assert len(script_payloads) == launches_pre_pv + 1
     assert script_payloads[-1]["voice_key"] == "author_male"
     assert script_payloads[-1]["n_scenes"] == 6
-    assert script_payloads[-1]["prompt_version"] == "v4_story6_intrigue"
+    assert script_payloads[-1]["prompt_version"] == "v3_story6_arc"
     # И на следующей карточке выбора длины у `@pavelmosk` его выбор `6` помечен `⭐`
     kb_len_saved = vf._kb_choose_length(99, preferred_scenes=(await st.get_video_user_prefs(PAVEL_UID))["preferred_scenes"])
     len_btn_txts = [b.text for row in kb_len_saved.inline_keyboard for b in row]
