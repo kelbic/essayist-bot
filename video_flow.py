@@ -2013,6 +2013,7 @@ class VideoFlowContext:
         force_unfurl: bool = False,
         force_osint: bool = False,
         fresh_format_regen: bool = False,
+        on_claimed: Callable[[], Awaitable[Any]] | None = None,
     ) -> bool:
         pre_job_q = await self.st.get_video_job(job_id)
         if pre_job_q is not None and not self._is_superadmin(pre_job_q.user_id):
@@ -2038,6 +2039,12 @@ class VideoFlowContext:
         )
         if not ok:
             return False
+
+        if on_claimed is not None:
+            try:
+                await on_claimed()
+            except Exception:
+                pass
 
         job = await self.st.get_video_job(job_id)
         assert job is not None
@@ -5220,6 +5227,10 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             return
 
         if action == "go":
+            if job.state == "scripting":
+                await _safe_edit_markup(cq.message, kb=None)
+                await cq.answer("⏳ Сценарий уже пишется…")
+                return
             ok, _, reason = await ctx.st.claim_video_job_transition(
                 job_id,
                 ("choose_format", "choose_lang", "choose_length", "failed"),
@@ -5228,6 +5239,10 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 bump_attempt=False,
             )
             if not ok:
+                if reason == "scripting":
+                    await _safe_edit_markup(cq.message, kb=None)
+                    await cq.answer("⏳ Сценарий уже пишется…")
+                    return
                 await cq.answer(f"Уже обработано ({reason})", show_alert=True)
                 return
             await cq.answer("Выбери язык сценария")
@@ -5245,6 +5260,10 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if lang_pick not in ("ru", "en"):
                 await cq.answer("Неверный язык", show_alert=True)
                 return
+            if job.state == "scripting":
+                await _safe_edit_markup(cq.message, kb=None)
+                await cq.answer("⏳ Сценарий уже пишется…")
+                return
             ok, _, reason = await ctx.st.claim_video_job_transition(
                 job_id,
                 ("choose_lang", "choose_length", "choose_format", "failed"),
@@ -5253,6 +5272,10 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 bump_attempt=False,
             )
             if not ok:
+                if reason == "scripting":
+                    await _safe_edit_markup(cq.message, kb=None)
+                    await cq.answer("⏳ Сценарий уже пишется…")
+                    return
                 await cq.answer(f"Выбор языка недоступен ({reason})", show_alert=True)
                 return
             await ctx.st.update_video_job(job_id, lang=lang_pick, theme=theme_pick)
@@ -5277,6 +5300,14 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if parsed_len not in (4, 6):
                 await cq.answer("Неверный формат длины", show_alert=True)
                 return
+            if job.state == "scripting":
+                await _safe_edit_markup(cq.message, kb=None)
+                cur_sc_inflight = _resolve_job_target_scenes(job)
+                if int(parsed_len) == cur_sc_inflight:
+                    await cq.answer("⏳ Сценарий выбранной длины уже пишется…")
+                else:
+                    await cq.answer("⏳ Сценарий уже пишется — сменить длину можно будет на карточке Шага 1")
+                return
             if job.state not in ("choose_length", "choose_lang", "choose_format", "failed"):
                 await cq.answer(f"Выбор длины недоступен ({job.state})", show_alert=True)
                 return
@@ -5296,13 +5327,13 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             )
             len_lbl = "📖 История ~33с (6 сцен)" if want_len_scenes == 6 else "⚡ ~20с (4 сцены)"
             await cq.answer(f"{len_lbl} — пишу сценарий…")
-            if await ctx.start_script_step(
+            await ctx.start_script_step(
                 cq.bot,
                 chat_id,
                 job_id,
                 allowed_from=("choose_length", "choose_lang", "choose_format", "failed"),
-            ):
-                await _safe_edit_markup(cq.message, kb=None)
+                on_claimed=lambda: _safe_edit_markup(cq.message, kb=None),
+            )
             return
 
         if action == "back_lang":
@@ -5418,6 +5449,10 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             return
 
         if action in ("scenes", "format_len") and len(parts) >= 4:
+            if job.state == "scripting":
+                await _safe_edit_markup(cq.message, kb=None)
+                await cq.answer("⏳ Сценарий уже переписывается…")
+                return
             if job.state != "script_edit":
                 await cq.answer("Смена формата длины доступна на Шаге 1 (до озвучки и кадров)", show_alert=True)
                 return
@@ -5448,14 +5483,14 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             )
             fmt_sw_lbl = "📖 История ~33с (6 сцен)" if want_scenes == 6 else "⚡ ~20с (4 сцены)"
             await cq.answer(f"{fmt_sw_lbl} — переписываю сценарий ($0.00 медиа)…")
-            if await ctx.start_script_step(
+            await ctx.start_script_step(
                 cq.bot,
                 chat_id,
                 job_id,
                 allowed_from=("script_edit",),
                 fresh_format_regen=True,
-            ):
-                await _safe_edit_markup(cq.message, kb=None)
+                on_claimed=lambda: _safe_edit_markup(cq.message, kb=None),
+            )
             return
 
         if action == "theme":
@@ -5636,24 +5671,24 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         if action == "osint":
             await cq.answer("Добираю проверенную фактуру (OSINT)…")
-            if await ctx.start_script_step(
+            await ctx.start_script_step(
                 cq.bot,
                 chat_id,
                 job_id,
                 allowed_from=("script_edit", "preview_ready", "failed"),
                 force_osint=True,
-            ):
-                await _safe_edit_markup(cq.message, kb=None)
+                on_claimed=lambda: _safe_edit_markup(cq.message, kb=None),
+            )
             return
 
         if action == "angle":
             await cq.answer("Меняю угол…")
-            if await ctx.start_script_step(
+            await ctx.start_script_step(
                 cq.bot, chat_id, job_id,
                 allowed_from=("script_edit", "preview_ready"),
                 angle_hint="Предложи свежий, более острый и неожиданный угол подачи с другой первой фразой и новым финальным панчлайном.",
-            ):
-                await _safe_edit_markup(cq.message, kb=None)
+                on_claimed=lambda: _safe_edit_markup(cq.message, kb=None),
+            )
             return
 
         if action == "prev":
@@ -5820,14 +5855,14 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             step_name = parts[3]
             if step_name == "script":
                 await cq.answer("Повторяю шаг сценария…")
-                if await ctx.start_script_step(
+                await ctx.start_script_step(
                     cq.bot,
                     chat_id,
                     job_id,
                     allowed_from=("choose_format", "choose_lang", "choose_length", "needs_source_text", "script_edit", "failed"),
                     force_unfurl=True,
-                ):
-                    await _safe_edit_markup(cq.message, kb=None)
+                    on_claimed=lambda: _safe_edit_markup(cq.message, kb=None),
+                )
                 return
             if step_name == "preview":
                 await cq.answer("Повторяю шаг превью…")

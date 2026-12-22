@@ -300,3 +300,109 @@ def test_essayist_brief_claim_status_helper() -> None:
         "CLAIM_STATUS: confirmed\n- Доклад опубликован в Nature — [nature.com]\n- Данные воспроизведены MIT — [mit.edu]"
     )
     assert st_c == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_length_button_clears_markup_before_slow_osint_and_handles_double_tap(tmp_path: Path) -> None:
+    """Регрессия job_114: кнопки выбора длины убираются ДО 10-секундного OSINT, а повторный тап не кидает show_alert."""
+    import asyncio
+    import video_flow as vf
+
+    st = store.Store(str(tmp_path / "test_len_race.db"))
+    await st.init()
+    wd_root = tmp_path / "video_jobs"
+    wd_root.mkdir(parents=True, exist_ok=True)
+    jid = await st.create_video_job(
+        user_id=265715923,
+        source_msg_id=101,
+        channel_id=0,
+        source_text="https://x.com/SHAyesbullshi/status/2135034869822689352",
+        media_paths=[],
+        work_dir=str(wd_root / "job_1"),
+        state="choose_length",
+    )
+
+    osint_entered = asyncio.Event()
+    release_osint = asyncio.Event()
+
+    async def _slow_enrich(_txt: str):
+        osint_entered.set()
+        await release_osint.wait()
+        return ("CLAIM_STATUS: author_only\n- Пост автора без внешней верификации.", 0.0, 0, 0)
+
+    class _FakeRunner:
+        async def launch(self, **_kw):
+            return None
+
+        async def wait_result(self, *_a, **_kw):
+            await asyncio.sleep(3600)
+            return {"ok": True}
+
+        async def stop(self, *_a, **_kw):
+            return None
+
+    class _FakeBot:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def send_message(self, _cid: int, text: str, **_kw):
+            self.sent.append(text)
+            return SimpleNamespace(message_id=999)
+
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=265715923,
+        list_channels_cb=lambda _u: asyncio.sleep(0, result=[]),
+        run_essay_cb=lambda *_a: asyncio.sleep(0),
+        runner=_FakeRunner(),  # type: ignore[arg-type]
+        jobs_dir=wd_root,
+        enrich_short_cb=_slow_enrich,
+        unfurl_text_cb=lambda _u: asyncio.sleep(0, result="Author claims AI passed exam in 12 seconds"),
+    )
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    markup_edits: list[Any] = []
+    fake_bot = _FakeBot()
+    fake_card_msg = SimpleNamespace(
+        chat=SimpleNamespace(id=265715923, type="private"),
+        photo=None,
+        audio=None,
+        video=None,
+        edit_reply_markup=lambda reply_markup=None: (markup_edits.append(reply_markup), asyncio.sleep(0))[1],
+    )
+
+    answers_1: list[tuple[str, bool]] = []
+    cq1 = SimpleNamespace(
+        data=f"vid:len:{jid}:6",
+        from_user=SimpleNamespace(id=265715923, username="kelbic"),
+        message=fake_card_msg,
+        bot=fake_bot,
+        answer=lambda text="", show_alert=False: (answers_1.append((text, show_alert)), asyncio.sleep(0))[1],
+    )
+
+    t1 = asyncio.create_task(cb_handler(cq1))
+    await asyncio.wait_for(osint_entered.wait(), timeout=2.0)
+
+    # Клавиатура ОБЯЗАНА исчезнуть сразу при захвате `scripting`, ещё пока идёт 10-секундный OSINT!
+    assert markup_edits == [None]
+
+    # Повторный клик в полёте (double-tap) не выбрасывает модальный алерт "Выбор длины недоступен (scripting)"!
+    answers_2: list[tuple[str, bool]] = []
+    cq2 = SimpleNamespace(
+        data=f"vid:len:{jid}:6",
+        from_user=SimpleNamespace(id=265715923, username="kelbic"),
+        message=fake_card_msg,
+        bot=fake_bot,
+        answer=lambda text="", show_alert=False: (answers_2.append((text, show_alert)), asyncio.sleep(0))[1],
+    )
+    await cb_handler(cq2)
+    assert len(answers_2) == 1
+    assert answers_2[0][1] is False
+    assert "Выбор длины недоступен" not in answers_2[0][0]
+    assert "уже пишется" in answers_2[0][0]
+
+    release_osint.set()
+    await asyncio.wait_for(t1, timeout=2.0)
+    await st.update_video_job(jid, state="cancelled")
+
