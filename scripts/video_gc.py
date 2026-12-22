@@ -62,8 +62,11 @@ HEAVY_MEDIA_DIRS = (
     "keyframes",
     "cinema_stills",
     "truecrime_stills",
+    "source_cards",
     "frames",
 )
+# Скачанное видео источника: при необходимости воркер загрузит его заново по ссылке
+HEAVY_MEDIA_FILES = ("assets/evidence_video.mp4",)
 
 
 @dataclass
@@ -343,6 +346,8 @@ def _clean_heavy_media_in_job(job_dir: Path, root: Path, cfg: GCConfig, stats: G
             continue
         for dname in HEAVY_MEDIA_DIRS:
             freed += _remove_dir(sub / dname, root, cfg, stats, tag)
+        for fname in HEAVY_MEDIA_FILES:
+            freed += _remove_file(sub / fname, root, cfg, stats, tag)
         for child in list(sub.iterdir()):
             if child.is_dir() and any(child.name.startswith(pref) for pref in SCRATCH_DIR_PREFIXES):
                 freed += _remove_dir(child, root, cfg, stats, tag)

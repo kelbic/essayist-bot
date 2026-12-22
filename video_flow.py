@@ -57,6 +57,11 @@ log = logging.getLogger("essayist-video-flow")
 TWIDGEST_ROOT = Path(os.environ.get("TWIDGEST_ROOT", "/root/twidgest-bot"))
 WORKER_PYTHON = Path(os.environ.get("VIDEO_WORKER_PYTHON", "/root/twidgest-bot/venv/bin/python"))
 WORKER_SCRIPT = Path(os.environ.get("VIDEO_WORKER_SCRIPT", str(TWIDGEST_ROOT / "scripts" / "essayist_video_worker.py")))
+# Мягкий запасной подклад, когда в `twidgest-bot/data/music/` нет треков (дБ относительно голоса)
+PAD_REL_DB = -20.0
+# Микро-пауза речи на границе сцен и перед финальной развязкой (как `ct.SCENE_BREATH_S` / `FINAL_SCENE_BREATH_S`)
+SCENE_BREATH_S = 0.20
+FINAL_SCENE_BREATH_S = 0.265
 VIDEO_ENV_FILE = Path(os.environ.get("VIDEO_ENV_FILE", "/etc/essayist-video.env"))
 VIDEO_JOBS_DIR = Path(os.environ.get("ESSBOT_VIDEO_JOBS_DIR", "/root/essayist-bot/video_jobs"))
 
@@ -386,6 +391,70 @@ def _apply_scene_beat_edits(script: dict[str, Any], edits: list[tuple[int, str]]
     _ensure_twidgest_on_sys_path()
     from core.canvas_story_engine import apply_scene_beat_edits  # type: ignore[import-not-found]
     return apply_scene_beat_edits(script, edits)
+
+
+def _parse_scene_media_commands(raw_text: str) -> list[tuple[int, str]]:
+    """Распознаёт `Медиа N` (карточка реального медиа источника) и `ИИ N` (вернуть кадр Nano Banana)."""
+    _ensure_twidgest_on_sys_path()
+    from core.canvas_story_engine import parse_scene_media_commands  # type: ignore[import-not-found]
+    return parse_scene_media_commands(raw_text)
+
+
+def _apply_scene_media_modes(script: dict[str, Any], commands: list[tuple[int, str]]) -> tuple[dict[str, Any], list[int]]:
+    """Переключает режим сцен в `script_json` за `$0.00`, не меняя текст озвучки и описания кадров."""
+    _ensure_twidgest_on_sys_path()
+    from core.canvas_story_engine import apply_scene_media_modes  # type: ignore[import-not-found]
+    return apply_scene_media_modes(script, commands)
+
+
+def _media_scene_numbers(script: dict[str, Any] | None) -> list[int]:
+    beats = (script or {}).get("beats") or []
+    return [i for i, b in enumerate(beats, 1) if isinstance(b, dict) and b.get("media_mode") == "source"]
+
+
+def _load_evidence_media(job: store.VideoJob | None) -> dict[str, Any] | None:
+    """Лучшее реальное медиа источника задачи (`evidence_media`) или `None`."""
+    if job is None or not job.work_dir:
+        return None
+    try:
+        _ensure_twidgest_on_sys_path()
+        from core.canvas_story_engine import load_job_evidence_media  # type: ignore[import-not-found]
+        return load_job_evidence_media(job.work_dir, user_images=job.media_paths())
+    except Exception as exc:
+        log.warning("evidence_media недоступно для #%s: %s", getattr(job, "id", "?"), exc)
+        return None
+
+
+def _format_evidence_label(evidence: dict[str, Any]) -> str:
+    kind = "видео" if evidence.get("type") == "video" else "фото/скриншот"
+    src = str(evidence.get("source_label") or "").strip()
+    return f"{kind} {html.escape(src)}".strip()
+
+
+def _ai_frame_ready(job: store.VideoJob, theme: str, scene_num: int) -> bool:
+    _ensure_twidgest_on_sys_path()
+    from core.cartoon_video_engine import ai_frame_ready  # type: ignore[import-not-found]
+    return bool(job.work_dir) and bool(ai_frame_ready(job.work_dir, theme, scene_num))
+
+
+def _job_cover_path(job: store.VideoJob | None) -> Path | None:
+    """`cover.jpg`, который воркер кладёт рядом с готовым MP4."""
+    if job is None or not job.work_dir:
+        return None
+    cover = Path(job.work_dir) / "cover.jpg"
+    return cover if cover.is_file() else None
+
+
+def _write_job_script(job: store.VideoJob, script: dict[str, Any]) -> None:
+    wd = Path(job.work_dir) if job.work_dir else None
+    if wd is None or not wd.is_dir():
+        return
+    try:
+        tmp = wd / "script.json.tmp"
+        tmp.write_text(json.dumps(script, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, wd / "script.json")
+    except OSError as exc:
+        log.warning("script.json задачи #%s не обновлён: %s", job.id, exc)
 
 
 def _parse_stress_fix(reply_text: str, voiceover_ru: str) -> tuple[str, str, str] | None:
@@ -911,6 +980,10 @@ def _load_job_motion_plan_summary(
     n_shots = len(shots) if shots else max(1, n_default)
     full_idxs = _compute_preset_indices_local(n_shots, "full")
     rhythm_idxs = _compute_preset_indices_local(n_shots, "rhythm")
+    # Карточки реального медиа не оживляются через I2V и не входят ни в один платный пресет
+    card_idxs = {int(x.get("index") or 0) for x in shots if x.get("media_mode") == "source"}
+    full_idxs = [x for x in full_idxs if x not in card_idxs]
+    rhythm_idxs = [x for x in rhythm_idxs if x not in card_idxs]
     done_set = {int(x) for x in (already_animated or ()) if int(x) > 0}
     if not done_set and cp:
         last_rm = str(cp.get("last_render_mode") or "").strip()
@@ -935,6 +1008,7 @@ def _load_job_motion_plan_summary(
             )
             return {
                 "n_shots": n_shots,
+                "n_cards": len(card_idxs),
                 "full_indices": full_idxs,
                 "rhythm_indices": rhythm_idxs,
                 "full_cost_usd": float(est_full["total_preset_cost_usd"]),
@@ -958,6 +1032,7 @@ def _load_job_motion_plan_summary(
     rate = _default_i2v_rate_usd_per_sec()
     return {
         "n_shots": n_shots,
+        "n_cards": len(card_idxs),
         "full_indices": full_idxs,
         "rhythm_indices": rhythm_idxs,
         "full_cost_usd": full_def,
@@ -1264,11 +1339,13 @@ def _kb_preview_ready(
     rev: int = 0,
     allow_paid_i2v: bool = True,
     voice_key: str = "author_male",
+    n_cards: int = 0,
 ) -> InlineKeyboardMarkup:
     cur_theme = _norm_theme(theme)
     rev_suf = f":{int(rev)}" if int(rev) > 0 else ""
     is_nb_theme = cur_theme in _ACTIVE_NB_THEMES
     eff_n = max(1, int(n_shots or 4))
+    n_live = max(0, eff_n - int(n_cards or 0))  # сцены с ИИ-кадрами; карточки медиа не оживляются и не перерисовываются
     eff_rhy_idxs = _compute_preset_indices_local(eff_n, "rhythm")
     eff_k = int(rhythm_count) if int(rhythm_count or 0) > 0 else len(eff_rhy_idxs)
     try:
@@ -1297,7 +1374,7 @@ def _kb_preview_ready(
                 fail_rows.append(
                     [
                         InlineKeyboardButton(
-                            text=f"🔥 Живое видео: ВСЕ сцены ({eff_n}/{eff_n} · +${eff_full:.2f})",
+                            text=f"🔥 Живое видео: ВСЕ сцены ({n_live}/{eff_n} · +${eff_full:.2f})",
                             callback_data=f"vid:force_render_full:{job_id}{rev_suf}",
                         )
                     ]
@@ -1314,7 +1391,7 @@ def _kb_preview_ready(
             fail_rows.extend(
                 [
                     [InlineKeyboardButton(text="⚠️ Черновик: статика ($0.00) несмотря на FAIL", callback_data=f"vid:force_render_noveo:{job_id}{rev_suf}")],
-                    [InlineKeyboardButton(text=f"🔄 Кадры (${eff_n * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
+                    [InlineKeyboardButton(text=f"🔄 Кадры (${n_live * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
                     [
                         InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:prev"),
                         InlineKeyboardButton(text="📝 Текст", callback_data=f"vid:edit:{job_id}"),
@@ -1340,7 +1417,7 @@ def _kb_preview_ready(
             nb_rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"🔥 Живое видео: ВСЕ сцены ({eff_n}/{eff_n} · +${eff_full:.2f})",
+                        text=f"🔥 Живое видео: ВСЕ сцены ({n_live}/{eff_n} · +${eff_full:.2f})",
                         callback_data=f"vid:render_full:{job_id}{rev_suf}",
                     )
                 ]
@@ -1359,7 +1436,7 @@ def _kb_preview_ready(
                 [InlineKeyboardButton(text="🖼 Черновик: статика ($0.00)", callback_data=f"vid:render_noveo:{job_id}{rev_suf}")],
                 [
                     InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:prev"),
-                    InlineKeyboardButton(text=f"🔄 Кадры (${eff_n * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}"),
+                    InlineKeyboardButton(text=f"🔄 Кадры (${n_live * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}"),
                 ],
                 [
                     InlineKeyboardButton(text="🎲 Дубль ($0.03)", callback_data=f"vid:reroll:{job_id}{rev_suf}"),
@@ -1407,6 +1484,8 @@ def _kb_done(
     rev: int = 0,
     allow_paid_i2v: bool = True,
     voice_key: str = "author_male",
+    n_cards: int = 0,
+    has_cover: bool = False,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     rev_suf = f":{int(rev)}" if int(rev) > 0 else ""
@@ -1419,7 +1498,7 @@ def _kb_done(
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"🔥 Живое видео: ВСЕ сцены ({eff_n}/{eff_n} · +${fc:.2f})",
+                    text=f"🔥 Живое видео: ВСЕ сцены ({max(0, eff_n - int(n_cards or 0))}/{eff_n} · +${fc:.2f})",
                     callback_data=f"vid:render_full:{job_id}{rev_suf}",
                 )
             ]
@@ -1463,6 +1542,8 @@ def _kb_done(
     if str(lang or "ru").strip().lower() != "en":
         label = "🇬🇧 Отправить EN-дубль ($0.00 кэш)" if has_en else "🇬🇧 EN-дубль (~$0.04 TTS, $0.00 кадры)"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"vid:duben:{job_id}")])
+    if has_cover:
+        rows.append([InlineKeyboardButton(text="🖼 Обложка", callback_data=f"vid:cover:{job_id}")])
     rows.append([InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:done")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -1605,7 +1686,8 @@ def _build_scene_voiceover_breakdown(
             dur_lbl = f"{dur_i:.1f}{sec_unit}"
             hi = s1_hi if pos == 0 else bd_hi
             warn_lbl = f" ⚠️ &gt;{hi}" if wc_i > hi else ""
-            mode_lbl = (("🎬 " if idx in anim_set else "🖼 ") if show_mode_icons else "")
+            is_card = item.get("media_mode") == "source"
+            mode_lbl = (("📎 " if is_card else "🎬 " if idx in anim_set else "🖼 ") if show_mode_icons else "")
             badge_em = _SCENE_KEYCAP_BADGES[idx - 1] if 1 <= idx <= len(_SCENE_KEYCAP_BADGES) else f"{idx}."
             lines_out.append(
                 f"{badge_em} {mode_lbl}<code>[{wc_i} {w_unit} · {dur_lbl}{warn_lbl}]</code> {html.escape(seg_txt)}"
@@ -1698,7 +1780,7 @@ def _format_script_card(
         idx = b.get("index", len(beat_lines) + 1)
         bt = html.escape(str(b.get("title") or "")[:38])
         bv = html.escape(str(b.get("visual") or "")[:185])
-        ed_mark = " ✏️" if b.get("user_edited") else ""
+        ed_mark = " 📎 медиа источника" if b.get("media_mode") == "source" else " ✏️" if b.get("user_edited") else ""
         wc_tag = f" <i>({int(beat_wcs[bi_c])} сл.)</i>" if bi_c < len(beat_wcs) and int(beat_wcs[bi_c] or 0) > 0 else ""
         beat_lines.append(f"{idx}. <b>{bt}</b>{wc_tag}{ed_mark} — {bv}")
     assets_note = f" · 🖼 фото: {assets_count}" if assets_count else ""
@@ -2568,7 +2650,7 @@ class VideoFlowContext:
             "tts_model": job.tts_model or DEFAULT_TTS_MODEL,
             "voice_profile": "clone_clean",
             "voice_key": pgen_voice_key,
-            "pad_rel_db": -18.5,
+            "pad_rel_db": PAD_REL_DB,
             "job_overrides": job.job_overrides(),
             "use_opus": self.use_opus,
             "scene_model": _active_scene_model(job_theme),
@@ -2619,8 +2701,13 @@ class VideoFlowContext:
         target_indices: list[int] | None = None,
         reroll_all: bool = False,
         theme_switch: bool = False,
+        media_toggle: bool = False,
     ) -> bool:
-        """Пересобирает визуал (все кадры или поцелево 1 сцену) поверх закэшированной озвучки за `$0.00` TTS."""
+        """Пересобирает визуал (все кадры или поцелево 1 сцену) поверх закэшированной озвучки за `$0.00` TTS.
+
+        `media_toggle` — переключение `Медиа N` / `ИИ N`: готовые кадры берутся с диска, а `target_indices`
+        перечисляет только возвращённые ИИ-сцены, которых на диске нет (обычно пусто, `$0.00`).
+        """
         async def _notify(txt: str) -> None:
             await bot.send_message(chat_id, txt)
 
@@ -2643,10 +2730,11 @@ class VideoFlowContext:
             if nb_cap_rb > 0:
                 beats_rb = [b for b in ((pre_job.script_dict() or {}).get("beats") or []) if isinstance(b, dict)]
                 full_cnt_rb = max(3, min(5 if pre_t_rb == "cinema" else 6, len(beats_rb) or 4))
-                need_nb_rb = len(pre_tgt) if pre_tgt else full_cnt_rb
+                n_cards_rb = len(_media_scene_numbers(pre_job.script_dict()))
+                need_nb_rb = len(pre_tgt) if (pre_tgt or media_toggle) else max(0, full_cnt_rb - n_cards_rb)
                 usage_rb = await self.st.get_tester_daily_usage(pre_job.user_id)
                 used_nb_rb = int(usage_rb["scenes_used"])
-                if used_nb_rb + need_nb_rb > nb_cap_rb:
+                if need_nb_rb > 0 and used_nb_rb + need_nb_rb > nb_cap_rb:
                     rem_nb_rb = max(0, nb_cap_rb - used_nb_rb)
                     hint_rb = (
                         " На готовых кадрах по-прежнему доступна сборка MP4 за $0.00 (Ken Burns)."
@@ -2678,7 +2766,18 @@ class VideoFlowContext:
         theme_tag = _theme_badge(job_theme)
         is_nb_rb = job_theme in _ACTIVE_NB_THEMES
         tgt_list = [int(x) for x in (target_indices or []) if int(x) > 0]
-        if is_nb_rb:
+        if is_nb_rb and media_toggle:
+            pay_lbl = (
+                f"готового ИИ-кадра сцены {', '.join('#' + str(x) for x in tgt_list)} нет, рисую заново: ~${len(tgt_list) * 0.04:.2f}"
+                if tgt_list
+                else "<b>$0.00</b>, остальные кадры и озвучка не меняются"
+            )
+            await bot.send_message(
+                chat_id,
+                f"📎 Видео #{job_id} ({theme_tag}): переключаю сцены ({pay_lbl})…",
+                parse_mode="HTML",
+            )
+        elif is_nb_rb:
             est_rb_usd = (len(tgt_list) if tgt_list else 4) * 0.04
             scope_lbl = (
                 f"только сцену {', '.join('#' + str(x) for x in tgt_list)} (~${est_rb_usd:.2f}"
@@ -2719,7 +2818,7 @@ class VideoFlowContext:
         payload = {
             "theme": job_theme,
             "media_paths": job.media_paths(),
-            "pad_rel_db": -18.5,
+            "pad_rel_db": PAD_REL_DB,
             "use_opus": self.use_opus,
             "scene_model": _active_scene_model(job_theme),
             "captions_mode": _active_captions_mode(),
@@ -2731,6 +2830,10 @@ class VideoFlowContext:
         }
         if tgt_list:
             payload["target_indices"] = tgt_list
+        may_draw = bool(tgt_list) or not media_toggle
+        if media_toggle:
+            payload["media_toggle"] = True
+            payload["live_flux"] = may_draw and _is_live_cartoon_fal_enabled()
         try:
             rb_kwargs: dict[str, Any] = dict(
                 unit_name=unit_name,
@@ -2743,7 +2846,7 @@ class VideoFlowContext:
                 memory_max="768M",
                 runtime_max_sec=rb_runtime,
             )
-            if is_nb_rb and _is_live_cartoon_fal_enabled():
+            if is_nb_rb and may_draw and _is_live_cartoon_fal_enabled():
                 rb_kwargs["live_flux"] = True
             async with GLOBAL_WORKER_SEM:
                 await self.runner.launch(**rb_kwargs)
@@ -2850,6 +2953,22 @@ class VideoFlowContext:
             )
             await self.st.update_video_job_if_state(job_id, ("scene_failed",), card_msg_id=sent.message_id)
 
+    async def _sync_media_fallback(self, job: store.VideoJob, gen_res: dict[str, Any]) -> None:
+        """Если медиа источника не загрузилось, воркер оставил ИИ-кадр: снимаем режим `Медиа` и в сценарии задачи."""
+        failed = [int(x) for x in (gen_res.get("media_fallback_scenes") or [])]
+        script = job.script_dict() or {}
+        if not failed or not isinstance(script.get("beats"), list):
+            return
+        try:
+            fixed, _changed = _apply_scene_media_modes(script, [(n, "ai") for n in failed])
+        except (IndexError, ValueError) as exc:
+            log.warning("Не смог снять режим медиа у #%d: %s", job.id, exc)
+            return
+        if await self.st.update_video_job_if_state(
+            job.id, ("previewing",), script_json=json.dumps(fixed, ensure_ascii=False)
+        ):
+            _write_job_script(job, fixed)
+
     async def _await_preview_pipeline(
         self,
         bot: Bot,
@@ -2948,6 +3067,7 @@ class VideoFlowContext:
                     return
 
                 meta = gen_res
+                await self._sync_media_fallback(job, gen_res)
                 unit_name = f"essvid-{job_id}-sheet-{att}"
                 res_path = wd / f"res_sheet_{att}.json"
                 if not await self.st.update_video_job_if_state(
@@ -3483,6 +3603,12 @@ class VideoFlowContext:
                 if adv_s
                 else "⚠️ <b>VLM-заметка</b>: проверь кадры или поправь сцену («Сцена N: …»)"
             )
+        if meta.get("media_fallback_scenes"):
+            fb_nums = ", ".join(f"#{x}" for x in meta["media_fallback_scenes"])
+            notes.append(
+                f"⚠️ Сцена {fb_nums}: оставлен ИИ-кадр, медиа источника недоступно "
+                f"({html.escape(str(meta.get('media_error') or 'нет файла')[:110])})"
+            )
         if pf.get("warnings"):
             notes.append("ℹ️ " + html.escape(", ".join(str(w) for w in pf["warnings"][:3])))
         note_blk = ("\n" + "\n".join(notes)) if notes else ""
@@ -3504,6 +3630,7 @@ class VideoFlowContext:
             or pf.get("rhythm_est_cost_usd")
             or _default_rhythm_est_cost_usd(c_shots)
         )
+        n_cards_cur = int(plan_sum_cur.get("n_cards") or 0)
         rhythm_k = len(plan_sum_cur.get("rhythm_indices") or _compute_preset_indices_local(c_shots, "rhythm"))
         anim14_est = float(meta.get("anim14_est_cost_usd") or pf.get("anim14_est_cost_usd") or rhythm_est)
         anim14_partial = bool(meta.get("anim14_partial_kb_indices"))
@@ -3524,17 +3651,26 @@ class VideoFlowContext:
         prev_edit_hint = (
             "<i>Текст ($0 кадры): <code>Сцена 1: ...</code> · Кадр (~$0.04): <code>Кадр 2: ...</code> · Ударение: <code>винЯт</code></i>"
         )
+        evidence_cur = _load_evidence_media(job) if is_nb_cur else None
+        evidence_line = ""
+        if evidence_cur:
+            card_nums = _media_scene_numbers(job.script_dict())
+            in_use = f" · стоит в сцене {', '.join('#' + str(x) for x in card_nums)}" if card_nums else ""
+            evidence_line = f"\n📎 Есть медиа источника: {_format_evidence_label(evidence_cur)}{in_use}"
+            prev_edit_hint += (
+                "\n<i>📎 В сцену 2 ($0.00): <code>Медиа 2</code> · вернуть ИИ-кадр: <code>ИИ 2</code></i>"
+            )
         if is_nb_cur:
             head_em = "🕵️" if job_theme_cur == "true_crime" else ("🎬" if job_theme_cur == "cinema" else "🎨")
             i2v_cap_line = (
-                f"\n• I2V: все {c_shots}/{c_shots} (<b>+${veo_est:.2f}</b>) · ритм {rhythm_k}/{c_shots} (<b>+${rhythm_est:.2f}</b>)"
+                f"\n• I2V: все {c_shots - n_cards_cur}/{c_shots} (<b>+${veo_est:.2f}</b>) · ритм {rhythm_k}/{c_shots} (<b>+${rhythm_est:.2f}</b>)"
                 if allow_i2v_cur
                 else ""
             )
             header_prev_html = (
                 f"{head_em} <b>Раскадровка #{job_id} · {theme_lbl_cur} · Шаг 2/3 — Превью готово</b>\n"
                 f"• Кадров: <b>{c_shots}</b> ({dur_s:.1f}с) · Расход: <b>{cost_s}</b> · Статика: <b>$0.00</b>"
-                f"{i2v_cap_line}{note_blk}"
+                f"{i2v_cap_line}{evidence_line}{note_blk}"
             )
         else:
             header_prev_html = (
@@ -3553,7 +3689,10 @@ class VideoFlowContext:
                 f"{header_prev_html}\n\n"
                 f"<i>📋 Полная посценовая раскладка (1..{len(prev_scene_lines)}) — в сообщении ниже 👇</i>\n"
                 f"{prev_edit_hint}"
-            )[:1020]
+            )
+            if not _fits_telegram_html_caption(caption):
+                # Подсказка по командам есть и в сообщении с раскладкой: обрезать HTML посередине нельзя
+                caption = f"{header_prev_html}\n\n<i>📋 Раскладка и команды правки — в сообщении ниже 👇</i>"
         else:
             caption = full_prev_caption
 
@@ -3570,6 +3709,7 @@ class VideoFlowContext:
             rev=cur_rev,
             allow_paid_i2v=allow_i2v_cur,
             voice_key=active_vk_prev,
+            n_cards=n_cards_cur,
         )
         if sheet_p.is_file():
             sent = await bot.send_photo(
@@ -3638,7 +3778,7 @@ class VideoFlowContext:
             "tts_model": job.tts_model or DEFAULT_TTS_MODEL,
             "voice_key": _resolve_job_voice_key(job),
             "voice_profile": "clone_clean",
-            "pad_rel_db": -18.5,
+            "pad_rel_db": PAD_REL_DB,
             "job_overrides": job.job_overrides(),
             "overrides_path": str(self.overrides_path) if self.overrides_path else None,
         }
@@ -3715,7 +3855,7 @@ class VideoFlowContext:
             "tts_model": job.tts_model or DEFAULT_TTS_MODEL,
             "voice_key": _resolve_job_voice_key(job),
             "voice_profile": "clone_clean",
-            "pad_rel_db": -18.5,
+            "pad_rel_db": PAD_REL_DB,
             "job_overrides": job.job_overrides(),
             "overrides_path": str(self.overrides_path) if self.overrides_path else None,
         }
@@ -3782,9 +3922,11 @@ class VideoFlowContext:
             rhy_est_rb = 0.0
             n_shots_rb = 4
             rhy_k_rb = 3
+            n_cards_rb = 0
             if allow_i2v_rb and cur_th_rb in _ACTIVE_NB_THEMES and job.work_dir:
                 sum_rb = _load_job_motion_plan_summary(job, already_animated=already_rb)
                 n_shots_rb = int(sum_rb.get("n_shots") or 4)
+                n_cards_rb = int(sum_rb.get("n_cards") or 0)
                 rhy_k_rb = len(sum_rb.get("rhythm_indices") or [])
                 if sum_rb.get("full_missing_indices"):
                     can_full_rb = True
@@ -3804,6 +3946,8 @@ class VideoFlowContext:
                 rhythm_count=rhy_k_rb,
                 rev=rev_rb,
                 voice_key=cur_vk,
+                n_cards=n_cards_rb,
+                has_cover=_job_cover_path(job) is not None,
             )
         rv_sum_rb = _load_job_motion_plan_summary(job)
         return _kb_preview_ready(
@@ -3919,7 +4063,7 @@ class VideoFlowContext:
             "tts_model": job.tts_model or DEFAULT_TTS_MODEL,
             "voice_key": new_vk,
             "voice_profile": "clone_clean",
-            "pad_rel_db": -18.5,
+            "pad_rel_db": PAD_REL_DB,
             "job_overrides": worker_ov,
             "overrides_path": str(self.overrides_path) if self.overrides_path else None,
         }
@@ -4542,6 +4686,9 @@ class VideoFlowContext:
             }
             sd_done_doc = _try_read_json(Path(job.work_dir) / "story_data.json") if job.work_dir else None
             cplan_done = (sd_done_doc or {}).get("cartoon_plan") if isinstance((sd_done_doc or {}).get("cartoon_plan"), dict) else {}
+            n_cards_done = sum(
+                1 for x in (cplan_done.get("shots") or []) if isinstance(x, dict) and x.get("media_mode") == "source"
+            )
             total_shots_done = len(cplan_done.get("shots") or []) or len((job.script_dict() or {}).get("beats") or []) or 4
             if cur_done_theme in _ACTIVE_NB_THEMES and not is_no_veo_done:
                 raw_anim_done = (
@@ -4606,6 +4753,8 @@ class VideoFlowContext:
                     rev=_get_card_rev(job),
                     allow_paid_i2v=allow_i2v_done,
                     voice_key=_resolve_job_voice_key(job),
+                    n_cards=n_cards_done,
+                    has_cover=_job_cover_path(job) is not None,
                 ),
             )
             await self.st.update_video_job_if_state(
@@ -4635,7 +4784,7 @@ class VideoFlowContext:
             if cur_done_theme in _ACTIVE_NB_THEMES:
                 if is_no_veo_done:
                     done_motion_mode = "kb_static"
-                elif anim_idxs_done and len(anim_idxs_done) < n_shots_done:
+                elif anim_idxs_done and len(anim_idxs_done) < n_shots_done - n_cards_done:
                     done_motion_mode = "i2v_rhythm"
                 else:
                     done_motion_mode = "i2v_full"
@@ -4740,7 +4889,7 @@ class VideoFlowContext:
             "tts_model": job.tts_model or DEFAULT_TTS_MODEL,
             "voice_key": _resolve_job_voice_key(job),
             "voice_profile": "clone_clean",
-            "pad_rel_db": -18.5,
+            "pad_rel_db": PAD_REL_DB,
             "use_opus": self.use_opus,
             "timeout_s": 120,
         }
@@ -4765,7 +4914,7 @@ class VideoFlowContext:
                 chat_id,
                 f"⚠️ EN-дубль #{job_id}: не удалось запустить шаг <code>dub-en</code> ({html.escape(str(exc)[:200])}).",
                 parse_mode="HTML",
-                reply_markup=_kb_done(job_id, has_en=False),
+                reply_markup=_kb_done(job_id, has_en=False, has_cover=_job_cover_path(job) is not None),
             )
             return False
 
@@ -4820,7 +4969,9 @@ class VideoFlowContext:
                         chat_id,
                         f"⚠️ EN-дубль #{job_id}: {html.escape(err)}",
                         parse_mode="HTML",
-                        reply_markup=_kb_done(job_id, has_en=(wd / "final_en.mp4").is_file()),
+                        reply_markup=_kb_done(
+                            job_id, has_en=(wd / "final_en.mp4").is_file(), has_cover=_job_cover_path(job) is not None
+                        ),
                     )
                     return
                 meta = dict(res)
@@ -4858,7 +5009,7 @@ class VideoFlowContext:
                         chat_id,
                         f"⚠️ EN-дубль #{job_id}: preflight не прошёл (озвучка EN сохранена в кэше, повтор $0.00): <code>{html.escape(errs)}</code>",
                         parse_mode="HTML",
-                        reply_markup=_kb_done(job_id, has_en=False),
+                        reply_markup=_kb_done(job_id, has_en=False, has_cover=_job_cover_path(job) is not None),
                     )
                     return
                 # Шаг 3 (офлайн Chromium, PrivateNetwork=yes, ReadWritePaths=wd/en): render en/final_en.mp4
@@ -4895,7 +5046,7 @@ class VideoFlowContext:
                         chat_id,
                         f"⚠️ EN-дубль #{job_id}: сбой рендера (TTS в кэше, повтор $0.00): {html.escape(err)}",
                         parse_mode="HTML",
-                        reply_markup=_kb_done(job_id, has_en=False),
+                        reply_markup=_kb_done(job_id, has_en=False, has_cover=_job_cover_path(job) is not None),
                     )
                     return
                 src_mp4 = Path(str(r_res.get("mp4_path") or (en_dir / "final_en.mp4")))
@@ -4943,7 +5094,7 @@ class VideoFlowContext:
                     chat_id,
                     f"⚠️ EN-дубль #{job_id}: ошибка ({html.escape(str(exc)[:200])}). Можно повторить (TTS кэшируется).",
                     parse_mode="HTML",
-                    reply_markup=_kb_done(job_id, has_en=has_en_f),
+                    reply_markup=_kb_done(job_id, has_en=has_en_f, has_cover=_job_cover_path(job) is not None),
                 )
             except Exception:
                 pass
@@ -5188,11 +5339,96 @@ class VideoFlowContext:
         )
         await self.st.update_video_job(jid, card_msg_id=sent.message_id)
 
+    async def _apply_scene_media_commands(
+        self, message: Message, job: store.VideoJob, script: dict[str, Any], commands: list[tuple[int, str]]
+    ) -> None:
+        """`Медиа N` ставит в сцену карточку реального медиа источника, `ИИ N` возвращает кадр Nano Banana."""
+        theme = _norm_theme(getattr(job, "theme", "") or script.get("theme") or "cartoon")
+        if theme not in _ACTIVE_NB_THEMES:
+            await message.answer("ℹ️ Команды «Медиа N» и «ИИ N» работают в шаблонах Кино, Мульт и True Crime.")
+            return
+        if any(mode == "source" for _, mode in commands) and _load_evidence_media(job) is None:
+            await message.answer(
+                f"⚠️ У задачи <b>#{job.id}</b> нет подходящего фото, скриншота или видео источника — ставить в сцену нечего.",
+                parse_mode="HTML",
+            )
+            return
+        try:
+            new_script, changed = _apply_scene_media_modes(script, commands)
+        except IndexError as exc:
+            await message.answer(
+                f"⚠️ {html.escape(str(exc))}. Напиши, например: <code>Медиа 2</code>", parse_mode="HTML"
+            )
+            return
+        if not changed:
+            nums = ", ".join(f"#{n}" for n in sorted({n for n, _ in commands}))
+            await message.answer(f"ℹ️ Сцена {nums} уже в этом режиме — менять нечего.")
+            return
+
+        on_cards = set(_media_scene_numbers(new_script))
+        rebuild_now = job.state in ("preview_ready", "scene_failed", "done") and bool(
+            job.work_dir and (Path(job.work_dir) / "voice_clean_48k.wav").is_file()
+        )
+        to_draw: list[int] = []
+        if rebuild_now:
+            missing = [
+                n
+                for n in range(1, len(new_script["beats"]) + 1)
+                if n not in on_cards and not _ai_frame_ready(job, theme, n)
+            ]
+            to_draw = [n for n in missing if n in changed]
+            lost = [n for n in missing if n not in changed]
+            if lost:
+                await message.answer(
+                    f"⚠️ Кадры сцен {', '.join('#' + str(n) for n in lost)} уже удалены с диска. "
+                    f"Сначала нажми «🔄 Кадры» на карточке #{job.id}, потом переключи медиа. Ничего не списано."
+                )
+                return
+            if job.state != "scene_failed":
+                # Правленные ранее кадры уже нарисованы: метка не должна сузить следующую полную перерисовку
+                new_script.pop("last_edited_beats", None)
+
+        _rev, ov_json = _bump_card_rev_overrides(job)
+        edit_states = ("script_edit", "preview_ready", "scene_failed", "done")
+        if not await self.st.update_video_job_if_state(
+            job.id, edit_states, script_json=json.dumps(new_script, ensure_ascii=False), job_overrides_json=ov_json
+        ):
+            await message.answer(f"⚠️ Задача #{job.id} сейчас занята — попробуй чуть позже.")
+            return
+        _write_job_script(job, new_script)
+        if rebuild_now:
+            if await self.start_rebuild_scene_step(
+                message.bot, message.chat.id, job.id, target_indices=to_draw, media_toggle=True
+            ):
+                # EN-дубль собран на прежних кадрах; озвучка для него останется в кэше
+                for stale_en in Path(job.work_dir).glob("final_en*.mp4"):
+                    stale_en.unlink(missing_ok=True)
+            elif await self.st.update_video_job_if_state(
+                job.id, edit_states, script_json=json.dumps(script, ensure_ascii=False)
+            ):
+                # Пересборка не началась: сценарий должен соответствовать кадрам на диске
+                _write_job_script(job, script)
+            return
+        modes = [f"#{n} — {'медиа источника' if n in on_cards else 'ИИ-кадр'}" for n in changed]
+        sent = await message.answer(
+            f"✅ Сцена {', '.join(modes)} (<b>$0.00</b>, применится при сборке кадров).\n\n"
+            + _format_script_card(job.id, new_script, assets_count=len(job.media_paths())),
+            parse_mode="HTML",
+            reply_markup=_kb_script_edit(job.id, script=new_script),
+        )
+        await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
+
     async def _apply_text_edit_to_job(self, message: Message, job: store.VideoJob, raw_text: str) -> None:
         if not raw_text:
             return
         script = job.script_dict() or {}
         job_lang = "en" if str(getattr(job, "lang", "") or script.get("lang") or "ru").strip().lower() == "en" else "ru"
+
+        # 1. Переключение сцены между реальным медиа источника и ИИ-кадром (`Медиа 2` / `ИИ 2`, $0.00)
+        media_cmds = _parse_scene_media_commands(raw_text)
+        if media_cmds and isinstance(script.get("beats"), list) and script["beats"]:
+            await self._apply_scene_media_commands(message, job, script, media_cmds)
+            return
 
         # 1a. Явная правка КАРТИНКИ конкретных сцен (`Кадр 2: ...` / `Визуал 2: ...`, перерисовка только этих PNG за ~$0.04, $0.00 TTS!)
         visual_edits = _parse_visual_frame_edits(raw_text)
@@ -5279,7 +5515,13 @@ class VideoFlowContext:
                         if old_s and clip_p.is_file():
                             veo_s = float(old_s.get("veo_seconds") or 4.0)
                             est_new_s = max(1.2, (float(new_wcs[ed_idx - 1]) / wps_est)) if (ed_idx - 1) < len(new_wcs) else veo_s
-                            if est_new_s > veo_s * 1.15 or est_new_s < veo_s * 0.65:
+                            # Микро-пауза перед следующей сценой удлиняет слот, но оживлять её клипом не нужно
+                            pause_s = (
+                                0.0
+                                if ed_idx >= len(new_wcs)
+                                else FINAL_SCENE_BREATH_S if ed_idx == len(new_wcs) - 1 else SCENE_BREATH_S
+                            )
+                            if est_new_s > veo_s * 1.15 + pause_s or est_new_s + pause_s < veo_s * 0.65:
                                 try:
                                     clip_p.unlink()
                                     invalidated_i2v.append(ed_idx)
@@ -5518,6 +5760,7 @@ class VideoFlowContext:
                         rev=_get_card_rev(job),
                         allow_paid_i2v=self._allow_paid_i2v_for_user(job.user_id),
                         voice_key=_resolve_job_voice_key(job),
+                        has_cover=_job_cover_path(job) is not None,
                     )
                 else:
                     kb = None
@@ -5774,6 +6017,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     rev=cur_rev_b,
                     allow_paid_i2v=allow_i2v_b,
                     voice_key=_resolve_job_voice_key(job),
+                    has_cover=_job_cover_path(job) is not None,
                 )
             elif job.state == "scene_failed" or origin == "fail":
                 kb_back = _kb_scene_failed(job_id)
@@ -6195,10 +6439,10 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             sum_act = _load_job_motion_plan_summary(job)
             n_beats_a = max(1, int(sum_act.get("n_shots") or 4))
             if action in ("render_full", "force_render_full"):
-                anim_targets_cb = _compute_preset_indices_local(n_beats_a, "full")
-                ans_lbl = f"Оживляю все {n_beats_a}/{n_beats_a} сцен + собираю MP4…"
+                anim_targets_cb = list(sum_act["full_indices"])
+                ans_lbl = f"Оживляю все {len(anim_targets_cb)}/{n_beats_a} сцен + собираю MP4…"
             elif action in ("render_rhythm", "force_render_rhythm"):
-                anim_targets_cb = _compute_preset_indices_local(n_beats_a, "rhythm")
+                anim_targets_cb = list(sum_act["rhythm_indices"])
                 ans_lbl = f"Оживляю ритм ({len(anim_targets_cb)}/{n_beats_a} сцен) + собираю MP4…"
             else:
                 n_leg = len(sum_act.get("shots") or []) or max(2, len((job.script_dict() or {}).get("beats") or []) or 4)
@@ -6226,6 +6470,20 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             await cq.answer("Запускаю финальный рендер MP4…")
             if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True):
                 await _safe_edit_markup(cq.message, kb=None)
+            return
+
+        if action == "cover":
+            cover_p = _job_cover_path(job)
+            if cover_p is None:
+                await cq.answer("Обложки на диске нет — пересобери MP4 ($0.00 на статике)", show_alert=True)
+                return
+            await cq.answer("Отправляю обложку…")
+            # Документом: Telegram не пережимает файл, в YouTube Studio уходит исходный 1080×1920
+            await cq.bot.send_document(
+                chat_id,
+                document=FSInputFile(str(cover_p), filename=f"cover_{job_id}.jpg"),
+                caption=f"🖼 Обложка видео #{job_id} · 1080×1920 · для YouTube Studio",
+            )
             return
 
         if action == "duben":

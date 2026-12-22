@@ -29,6 +29,8 @@ for _k in (
 os.environ.setdefault("OPENROUTER_API_KEY", "test-openrouter-key")
 os.environ.setdefault("ADMIN_USER_ID", "1")
 os.environ.setdefault("TWIDGEST_BOT_USERNAME", "TwidgestBot")
+# Музыка с диска сервера не должна влиять на тесты: по умолчанию библиотека пуста
+os.environ["KELBIC_MUSIC_DIR"] = tempfile.mkdtemp(prefix="kelbic-music-empty-")
 
 
 @pytest.fixture(autouse=True)
