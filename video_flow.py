@@ -353,8 +353,29 @@ def _apply_script_variant(script: dict[str, Any], variant_index: int) -> dict[st
     return apply_script_variant(script, variant_index)
 
 
+def _parse_visual_frame_edits(raw_text: str) -> list[tuple[int, str]]:
+    """Распознаёт явные правки КАРТИНКИ сцены (`Кадр 2: ...`, `Визуал 1: ...`, `Frame 3: ...`), требующие перерисовки Nano Banana."""
+    _ensure_twidgest_on_sys_path()
+    from core.canvas_story_engine import parse_visual_frame_edits  # type: ignore[import-not-found]
+    return parse_visual_frame_edits(raw_text)
+
+
+def _parse_scene_voiceover_edits(raw_text: str) -> list[tuple[int, str]]:
+    """Распознаёт точечные и пакетные правки ТЕКСТА озвучки сцен (`Сцена 1: ...\\nСцена 2: ...`, `S1: ...`, `1: ...`)."""
+    _ensure_twidgest_on_sys_path()
+    from core.canvas_story_engine import parse_scene_voiceover_edits  # type: ignore[import-not-found]
+    return parse_scene_voiceover_edits(raw_text)
+
+
+def _apply_scene_voiceover_edits(script: dict[str, Any], edits: list[tuple[int, str]]) -> tuple[dict[str, Any], list[int]]:
+    """Обновляет ТОЛЬКО текст озвучки указанных сцен (`$0.00` картинок, сохраняет кэш PNG/JPG Nano Banana) и пересчитывает `SPOKEN_WORD_BUDGETS`."""
+    _ensure_twidgest_on_sys_path()
+    from core.canvas_story_engine import apply_scene_voiceover_edits  # type: ignore[import-not-found]
+    return apply_scene_voiceover_edits(script, edits)
+
+
 def _parse_scene_beat_edits(raw_text: str) -> list[tuple[int, str]]:
-    """Распознаёт прямые правки сцен (`Сцена 5: Вояджер летит и упирается в куб`, `Scene 2: ...`)."""
+    """Распознаёт прямые правки визуала сцен (legacy-обёртка `core.canvas_story_engine.parse_scene_beat_edits`)."""
     _ensure_twidgest_on_sys_path()
     from core.canvas_story_engine import parse_scene_beat_edits  # type: ignore[import-not-found]
     return parse_scene_beat_edits(raw_text)
@@ -1293,10 +1314,10 @@ def _kb_preview_ready(
             fail_rows.extend(
                 [
                     [InlineKeyboardButton(text="⚠️ Черновик: статика ($0.00) несмотря на FAIL", callback_data=f"vid:force_render_noveo:{job_id}{rev_suf}")],
-                    [InlineKeyboardButton(text=f"🔄 Перерисовать кадры (~${eff_n * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
+                    [InlineKeyboardButton(text=f"🔄 Кадры (${eff_n * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
                     [
-                        InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
-                        InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
+                        InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:prev"),
+                        InlineKeyboardButton(text="📝 Текст", callback_data=f"vid:edit:{job_id}"),
                     ],
                     [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
                 ]
@@ -1307,8 +1328,8 @@ def _kb_preview_ready(
                 [InlineKeyboardButton(text="🔄 Пересобрать сцену ($0 TTS)", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
                 [InlineKeyboardButton(text="⚠️ Собрать несмотря на FAIL", callback_data=f"vid:force_render:{job_id}{rev_suf}")],
                 [
-                    InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
-                    InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
+                    InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:prev"),
+                    InlineKeyboardButton(text="📝 Текст", callback_data=f"vid:edit:{job_id}"),
                 ],
                 [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
             ]
@@ -1337,12 +1358,12 @@ def _kb_preview_ready(
             [
                 [InlineKeyboardButton(text="🖼 Черновик: статика ($0.00)", callback_data=f"vid:render_noveo:{job_id}{rev_suf}")],
                 [
-                    InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
-                    InlineKeyboardButton(text=f"🔄 Перерисовать кадры (~${eff_n * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}"),
+                    InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:prev"),
+                    InlineKeyboardButton(text=f"🔄 Кадры (${eff_n * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}"),
                 ],
                 [
-                    InlineKeyboardButton(text="🎲 Дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}{rev_suf}"),
-                    InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
+                    InlineKeyboardButton(text="🎲 Дубль ($0.03)", callback_data=f"vid:reroll:{job_id}{rev_suf}"),
+                    InlineKeyboardButton(text="📝 Текст", callback_data=f"vid:edit:{job_id}"),
                 ],
                 *(
                     [[InlineKeyboardButton(text=swap_lbl_pr, callback_data=f"vid:swapvoice:{job_id}:{other_vk_pr}{rev_suf}")]]
@@ -1357,11 +1378,11 @@ def _kb_preview_ready(
         inline_keyboard=[
             [InlineKeyboardButton(text="🚀 Собрать MP4 ($0.00, ~90с)", callback_data=f"vid:render:{job_id}{rev_suf}")],
             [
-                InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:prev"),
-                InlineKeyboardButton(text="🎲 Дубль голоса (~$0.03)", callback_data=f"vid:reroll:{job_id}{rev_suf}"),
+                InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:prev"),
+                InlineKeyboardButton(text="🎲 Дубль ($0.03)", callback_data=f"vid:reroll:{job_id}{rev_suf}"),
             ],
             [
-                InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
+                InlineKeyboardButton(text="📝 Текст", callback_data=f"vid:edit:{job_id}"),
                 InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
             ],
         ]
@@ -1450,11 +1471,11 @@ def _kb_scene_failed(job_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🔄 Пересобрать сцену ($0 TTS)", callback_data=f"vid:rebuild_scene:{job_id}"),
-                InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:fail"),
+                InlineKeyboardButton(text="🔄 Сцена ($0 TTS)", callback_data=f"vid:rebuild_scene:{job_id}"),
+                InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:fail"),
             ],
             [
-                InlineKeyboardButton(text="📝 Править текст", callback_data=f"vid:edit:{job_id}"),
+                InlineKeyboardButton(text="📝 Текст", callback_data=f"vid:edit:{job_id}"),
                 InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
             ],
         ]
@@ -1502,6 +1523,150 @@ def _extract_script_voiceover(script: dict[str, Any] | None) -> str:
     return "" if s.lower() in {"none", "null", "n/a", "undefined"} else s
 
 
+TELEGRAM_CAPTION_MAX_CHARS: int = 1024
+_SCENE_KEYCAP_BADGES: tuple[str, ...] = ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟")
+
+
+def _telegram_visible_utf16_len(html_text: str) -> int:
+    """Точная видимая длина сообщения в UTF-16 code units после снятия HTML-тегов (лимит Telegram `caption` = 1024)."""
+    plain = html.unescape(re.sub(r"<[^>]+>", "", str(html_text or "")))
+    return len(plain.encode("utf-16-le")) // 2
+
+
+def _fits_telegram_html_caption(html_text: str, limit: int = TELEGRAM_CAPTION_MAX_CHARS) -> bool:
+    """Проверяет, помещается ли полная HTML-карточка в `caption` (`sendPhoto` / `sendVideo`) без обрезки сцен."""
+    s = str(html_text or "")
+    return _telegram_visible_utf16_len(s) <= max(64, int(limit) - 12) and len(s) <= 3900
+
+
+def _build_scene_voiceover_breakdown(
+    script: dict[str, Any] | None,
+    *,
+    story_data: dict[str, Any] | None = None,
+    animated_indices: set[int] | list[int] | None = None,
+    show_mode_icons: bool = False,
+    actual_timings: bool = False,
+) -> list[str]:
+    """Строит посценовую раскладку текста `1️⃣..N️⃣` без склейки и обрезки с флагом `⚠️ >max` по `SPOKEN_WORD_BUDGETS`."""
+    sc = script if isinstance(script, dict) else {}
+    legacy_v = _legacy_active_variant_dict(sc)
+    lang_norm = "en" if str(sc.get("lang") or "ru").strip().lower() == "en" else "ru"
+    theme_norm = _norm_theme(sc.get("theme") or "cartoon")
+    vo = _extract_script_voiceover(sc)
+    beats = [b for b in (sc.get("beats") or legacy_v.get("beats") or []) if isinstance(b, dict)]
+    wps_card = 2.60 if lang_norm == "en" else (2.05 if theme_norm == "true_crime" else 2.20)
+    w_unit = "w" if lang_norm == "en" else "сл"
+    sec_unit = "s" if lang_norm == "en" else "с"
+
+    sd = story_data if isinstance(story_data, dict) else {}
+    cplan = sd.get("cartoon_plan") if isinstance(sd.get("cartoon_plan"), dict) else {}
+    sd_shots = [s for s in (cplan.get("shots") or []) if isinstance(s, dict)]
+    sd_beats = [b for b in (sd.get("beats") or []) if isinstance(b, dict)]
+    n_total = len(sd_shots) if (actual_timings and sd_shots) else (len(beats) or 4)
+    bud_key = 6 if (str(sc.get("target_scenes") or "") == "6" or n_total >= 5) else 4
+
+    try:
+        _ensure_twidgest_on_sys_path()
+        from core.canvas_story_engine import (  # type: ignore[import-not-found]
+            estimate_spoken_word_count as _est_swc_b,
+            evaluate_scene_spoken_budgets as _eval_sb,
+            get_spoken_word_budget as _get_sw_bud,
+        )
+
+        bud_cfg = _get_sw_bud(lang_norm, bud_key)
+        s1_hi = int(bud_cfg["scene1_hard"][1])
+        bd_hi = int(bud_cfg["body_hard"][1])
+        eval_rows = _eval_sb(vo, beats, lang=lang_norm, n_scenes=bud_key) if beats else []
+    except Exception:
+        _est_swc_b = lambda txt, lang="ru": len(str(txt or "").split())  # noqa: E731
+        s1_hi = 11 if lang_norm == "en" else 9
+        bd_hi = 18 if (lang_norm == "en" or bud_key == 4) else 16
+        eval_rows = []
+
+    anim_set = {int(x) for x in (animated_indices or ()) if int(x) > 0}
+    lines_out: list[str] = []
+
+    if actual_timings and (sd_shots or sd_beats):
+        timed_items = sd_shots if sd_shots else sd_beats
+        for pos, item in enumerate(timed_items):
+            idx = int(item.get("index") or (pos + 1))
+            fallback_seg = str(eval_rows[pos]["text"]) if pos < len(eval_rows) else ""
+            seg_txt = re.sub(
+                r"\s+",
+                " ",
+                str(item.get("spoken_text") or item.get("narration") or fallback_seg or "").strip(),
+            )
+            wc_i = int(_est_swc_b(seg_txt, lang=lang_norm)) if seg_txt else 0
+            t0 = float(item.get("t0") or 0.0)
+            t1 = float(item.get("t1") or t0)
+            dur_i = float(item.get("beat_dur_s") or max(0.0, t1 - t0))
+            if dur_i <= 0.05 and wc_i > 0:
+                dur_i = max(0.8, wc_i / wps_card)
+            dur_lbl = f"{dur_i:.1f}{sec_unit}"
+            hi = s1_hi if pos == 0 else bd_hi
+            warn_lbl = f" ⚠️ &gt;{hi}" if wc_i > hi else ""
+            mode_lbl = (("🎬 " if idx in anim_set else "🖼 ") if show_mode_icons else "")
+            badge_em = _SCENE_KEYCAP_BADGES[idx - 1] if 1 <= idx <= len(_SCENE_KEYCAP_BADGES) else f"{idx}."
+            lines_out.append(
+                f"{badge_em} {mode_lbl}<code>[{wc_i} {w_unit} · {dur_lbl}{warn_lbl}]</code> {html.escape(seg_txt)}"
+            )
+        return lines_out
+
+    if eval_rows:
+        for pos, row in enumerate(eval_rows):
+            idx = int(row.get("index") or (pos + 1))
+            seg_txt = re.sub(r"\s+", " ", str(row.get("text") or "").strip())
+            wc_i = int(row.get("spoken_words") or 0)
+            est_i = max(0.8, wc_i / wps_card) if wc_i > 0 else 0.0
+            dur_lbl = f"~{est_i:.1f}{sec_unit}"
+            hi = int(row.get("hard_max") or (s1_hi if pos == 0 else bd_hi))
+            warn_lbl = f" ⚠️ &gt;{hi}" if wc_i > hi else ""
+            mode_lbl = (("🎬 " if idx in anim_set else "🖼 ") if show_mode_icons else "")
+            badge_em = _SCENE_KEYCAP_BADGES[idx - 1] if 1 <= idx <= len(_SCENE_KEYCAP_BADGES) else f"{idx}."
+            lines_out.append(
+                f"{badge_em} {mode_lbl}<code>[{wc_i} {w_unit} · {dur_lbl}{warn_lbl}]</code> {html.escape(seg_txt)}"
+            )
+        return lines_out
+
+    if vo:
+        wc_all = int(_est_swc_b(vo, lang=lang_norm))
+        est_all = max(0.8, wc_all / wps_card)
+        lines_out.append(f"1️⃣ <code>[{wc_all} {w_unit} · ~{est_all:.1f}{sec_unit}]</code> {html.escape(vo)}")
+    return lines_out
+
+
+async def _upsert_overflow_breakdown_message(
+    bot: Bot,
+    st: store.Store,
+    job: store.VideoJob,
+    chat_id: int,
+    overflow_html: str,
+    *,
+    override_key: str = "__preview_breakdown_msg_id",
+    force_new_below_media: bool = False,
+) -> int:
+    """Отправляет или обновляет через `editMessageText` полное сообщение с посценовой раскладкой (до 4096 симв.), когда `caption > 1024`."""
+    ov = job.job_overrides()
+    prev_mid_raw = str(ov.get(override_key) or "").strip()
+    prev_mid = int(prev_mid_raw) if prev_mid_raw.isdigit() else 0
+    safe_html = overflow_html[:4080]
+    if prev_mid > 0 and not force_new_below_media:
+        try:
+            await bot.edit_message_text(
+                text=safe_html,
+                chat_id=chat_id,
+                message_id=prev_mid,
+                parse_mode="HTML",
+            )
+            return prev_mid
+        except Exception:
+            pass
+    sent = await bot.send_message(chat_id, safe_html, parse_mode="HTML")
+    ov[override_key] = str(sent.message_id)
+    await st.update_video_job(job.id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
+    return int(sent.message_id)
+
+
 def _format_script_card(
     job_id: int,
     script: dict[str, Any],
@@ -1515,7 +1680,7 @@ def _format_script_card(
     theme_norm = _norm_theme(script.get("theme") or "dark")
     theme_badge = _theme_badge(theme_norm)
     legacy_v = _legacy_active_variant_dict(script)
-    vo = _extract_script_voiceover(script)[:1400]
+    vo = _extract_script_voiceover(script)[:1800]
     wc_written = len(vo.split())
     try:
         _ensure_twidgest_on_sys_path()
@@ -1525,6 +1690,7 @@ def _format_script_card(
         wc = wc_written
     hud = str(script.get("hud_title") or legacy_v.get("hud_title") or "CANVAS V2").strip()[:60]
     beats = list(script.get("beats") or legacy_v.get("beats") or [])
+    scene_vo_lines = _build_scene_voiceover_breakdown(script, show_mode_icons=False, actual_timings=False)
     beat_wcs = list(script.get("beat_word_counts") or [])
     beat_lines = []
     max_show_beats = 10 if theme_norm == "story" else 6
@@ -1552,6 +1718,8 @@ def _format_script_card(
         unf_line += "\n🚨 <b>Достоверность:</b> <code>disputed</code> (тезис оспаривается / есть опровержения — подача через угол проверки)"
     elif claim_st_card == "author_only":
         unf_line += "\n⚠️ <b>Достоверность:</b> <code>author_only</code> (один автор без независимой верификации — подача с оговоркой)"
+    if bool(script.get("preserve_cached_keyframes")):
+        unf_line += "\n🖼 <b>Кэш кадров:</b> готовые иллюстрации Nano Banana сохранены (<b>$0.00</b> на картинки при пересинтезе озвучки)"
     cliches = [str(c) for c in (script.get("cliche_warnings") or []) if c]
     cliche_line = (
         f"\n⚠️ <i>Замечены штампы ({html.escape(', '.join(cliches[:2])[:100])}) — можно нажать «🔄 Другой угол» или поправить ответом.</i>"
@@ -1575,7 +1743,10 @@ def _format_script_card(
             "\n\n⚠️ <b>Мало конкретной фактуры для видео</b> (`low_video_substance`: в источнике нет предметных эпизодов, "
             "шагов механизма или цифр) — лучше добрать фактуру или увести в <b>📝 Эссе</b>."
         )
-    pre_warns = [str(w).strip() for w in (script.get("pre_preview_warnings") or []) if str(w).strip()]
+    raw_val_warns = list(script.get("pre_preview_warnings") or []) + [
+        w for w in (script.get("validation_warnings") or []) if w not in (script.get("pre_preview_warnings") or [])
+    ]
+    pre_warns = [str(w).strip() for w in raw_val_warns if str(w).strip()]
     pre_line = (
         "\n⚠️ <b>Валидатор сценария:</b> "
         + html.escape(" · ".join(pre_warns[:3])[:260])
@@ -1624,19 +1795,19 @@ def _format_script_card(
         if (cur_card_scenes == 6 and rec_sc_val == 4)
         else ""
     )
-    # Все поля обрезаны ДО html.escape, поэтому суммарная длина всегда << 4096 без разрезания тегов
+    vo_block_html = "\n".join(scene_vo_lines) if scene_vo_lines else f"<blockquote>{html.escape(vo)}</blockquote>"
     return (
         f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · {fmt_len_badge} · Шаг 1/3 — Сценарий</b>\n"
         f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{outlier_line}{vfit_warn}{density_hint_line}{fg_line}{sync_line}{pre_line}{ret_line}\n\n"
-        f"<b>Озвучка (<code>{html.escape(voice_card_lbl)}</code>):</b>\n"
-        f"<blockquote>{html.escape(vo)}</blockquote>\n\n"
-        f"<b>План сцен ({len(beat_lines)}):</b>\n"
+        f"<b>Посценовая озвучка (<code>{html.escape(voice_card_lbl)}</code>):</b>\n"
+        f"{vo_block_html}\n\n"
+        f"<b>План кадров ({len(beat_lines)}):</b>\n"
         + "\n".join(beat_lines)
         + cliche_line
         + "\n\n<i>Как поправить прямо в чате:\n"
-          "• Правка одной сцены ($0.00 на Шаге 1 / ~$0.04 после превью): <code>Сцена 2: Крупный план сургучной печати</code>\n"
-          "• Дословная озвучка: <code>Текст: ...</code> (или <code>Text: ...</code>)\n"
-          "• Общая правка сценария: просто напиши текстом.</i>"
+          "• Текст сцен ($0 кадры): <code>Сцена 1: ...\\nСцена 2: ...</code> (или <code>S1: ...</code>)\n"
+          "• Перерисовать картинку (~$0.04, $0 TTS): <code>Кадр 2: Крупный план сургучной печати</code>\n"
+          "• Дословная озвучка: <code>Текст: ...</code> · Общая правка: просто напиши текстом.</i>"
     )
 
 
@@ -2273,10 +2444,22 @@ class VideoFlowContext:
                 nb_cap = _get_tester_daily_nanobanana_cap()
                 if nb_cap > 0:
                     beats_p = [b for b in (pre_sc_p.get("beats") or []) if isinstance(b, dict)]
-                    need_nb = max(3, min(5 if pre_t_p == "cinema" else 6, len(beats_p) or 4))
+                    total_nb_frames = max(3, min(5 if pre_t_p == "cinema" else 6, len(beats_p) or 4))
+                    need_nb = total_nb_frames
+                    if bool(pre_sc_p.get("preserve_cached_keyframes")) and pre_job_p.work_dir:
+                        kf_dir_p = Path(pre_job_p.work_dir) / "keyframes"
+                        if kf_dir_p.is_dir():
+                            pfx_p = "cinema" if pre_t_p in ("cinema", "true_crime") else "kf"
+                            cached_on_disk = sum(
+                                1
+                                for idx_k in range(1, total_nb_frames + 1)
+                                if (kf_dir_p / f"{pfx_p}_{idx_k:02d}.jpg").is_file()
+                                or (kf_dir_p / f"kf_{idx_k:02d}.jpg").is_file()
+                            )
+                            need_nb = max(0, total_nb_frames - cached_on_disk)
                     usage_p = await self.st.get_tester_daily_usage(pre_job_p.user_id)
                     used_nb = int(usage_p["scenes_used"])
-                    if used_nb + need_nb > nb_cap:
+                    if need_nb > 0 and used_nb + need_nb > nb_cap:
                         rem_nb = max(0, nb_cap - used_nb)
                         await bot.send_message(
                             chat_id,
@@ -3327,29 +3510,52 @@ class VideoFlowContext:
 
         cur_rev = _get_card_rev(job)
         theme_lbl_cur = _theme_badge(job_theme_cur)
+        sd_prev_doc = _try_read_json(Path(job.work_dir) / "story_data.json") if job.work_dir else None
+        prev_rhy_idxs = list(plan_sum_cur.get("rhythm_indices") or _compute_preset_indices_local(c_shots, "rhythm"))
+        prev_anim_icons = set(prev_rhy_idxs) if (is_nb_cur and allow_i2v_cur) else set()
+        prev_scene_lines = _build_scene_voiceover_breakdown(
+            job.script_dict() or {},
+            story_data=sd_prev_doc,
+            animated_indices=prev_anim_icons,
+            show_mode_icons=is_nb_cur,
+            actual_timings=True,
+        )
+        prev_breakdown_block = "\n".join(prev_scene_lines)
+        prev_edit_hint = (
+            "<i>Текст ($0 кадры): <code>Сцена 1: ...</code> · Кадр (~$0.04): <code>Кадр 2: ...</code> · Ударение: <code>винЯт</code></i>"
+        )
         if is_nb_cur:
             head_em = "🕵️" if job_theme_cur == "true_crime" else ("🎬" if job_theme_cur == "cinema" else "🎨")
             i2v_cap_line = (
-                f"\n• Живое видео (<code>fal.ai I2V</code>): все {c_shots}/{c_shots} (<b>+${veo_est:.2f}</b>) · ритм {rhythm_k}/{c_shots} (<b>+${rhythm_est:.2f}</b>)"
+                f"\n• I2V: все {c_shots}/{c_shots} (<b>+${veo_est:.2f}</b>) · ритм {rhythm_k}/{c_shots} (<b>+${rhythm_est:.2f}</b>)"
                 if allow_i2v_cur
                 else ""
             )
-            caption = (
+            header_prev_html = (
                 f"{head_em} <b>Раскадровка #{job_id} · {theme_lbl_cur} · Шаг 2/3 — Превью готово</b>\n"
-                f"• Кадров Nano Banana: <b>{c_shots}</b> ({dur_s:.1f}с) · Расход сейчас: <b>{cost_s}</b>\n"
-                f"• Черновик на статике (Ken Burns): <b>$0.00</b>"
-                f"{i2v_cap_line}{note_blk}\n\n"
-                f"<i>Правка одной сцены (~$0.04, $0 TTS): <code>Сцена 2: ...</code> · Ударение: <code>винЯт</code>.</i>"
+                f"• Кадров: <b>{c_shots}</b> ({dur_s:.1f}с) · Расход: <b>{cost_s}</b> · Статика: <b>$0.00</b>"
+                f"{i2v_cap_line}{note_blk}"
+            )
+        else:
+            header_prev_html = (
+                f"🖼 <b>Видео #{job_id} · {theme_lbl_cur} · Шаг 2/3 — Превью готово</b>\n"
+                f"Сцена: <code>{html.escape(src_lbl)}</code> · maxSubs={pf.get('max_subs', 1)} · {mad_s}{cam_s}{plates_s}{vlm_s}\n"
+                f"Расход: <b>{cost_s}</b>{note_blk}"
+            )
+        full_prev_caption = (
+            f"{header_prev_html}\n\n{prev_breakdown_block}\n\n{prev_edit_hint}"
+            if prev_breakdown_block
+            else f"{header_prev_html}\n\n{prev_edit_hint}"
+        )
+        need_prev_overflow = bool(prev_breakdown_block) and not _fits_telegram_html_caption(full_prev_caption)
+        if need_prev_overflow:
+            caption = (
+                f"{header_prev_html}\n\n"
+                f"<i>📋 Полная посценовая раскладка (1..{len(prev_scene_lines)}) — в сообщении ниже 👇</i>\n"
+                f"{prev_edit_hint}"
             )[:1020]
         else:
-            caption = (
-                f"🖼 <b>Видео #{job_id} · {theme_lbl_cur} · Шаг 2/3 — Превью готово</b>\n"
-                f"Сцена: <code>{html.escape(src_lbl)}</code> · 0 JS-ошибок · 0 чёрных · "
-                f"maxSubs={pf.get('max_subs', 1)} · {mad_s}{cam_s}{plates_s}{vlm_s}\n"
-                f"Расход: <b>{cost_s}</b>{note_blk}\n\n"
-                f"<i>• Сменить шаблон за <b>$0.00 TTS</b>: кнопка «🎨 Другой шаблон»\n"
-                f"• Правка сцены: <code>Сцена 2: ...</code> · Ударение: <code>винЯт</code>.</i>"
-            )[:1020]
+            caption = full_prev_caption
 
         kb_prev_out = _kb_preview_ready(
             job_id,
@@ -3376,11 +3582,27 @@ class VideoFlowContext:
         else:
             sent = await bot.send_message(
                 chat_id,
-                caption,
+                caption if not need_prev_overflow else full_prev_caption[:4080],
                 parse_mode="HTML",
                 reply_markup=kb_prev_out,
             )
+            need_prev_overflow = False
         await self.st.update_video_job(job_id, card_msg_id=sent.message_id)
+        if need_prev_overflow:
+            fresh_j_ov = await self.st.get_video_job(job_id) or job
+            overflow_prev_html = (
+                f"📋 <b>Посценовая раскладка #{job_id} ({theme_lbl_cur} · {dur_s:.1f}с):</b>\n\n"
+                f"{prev_breakdown_block}\n\n{prev_edit_hint}"
+            )
+            await _upsert_overflow_breakdown_message(
+                bot,
+                self.st,
+                fresh_j_ov,
+                chat_id,
+                overflow_prev_html,
+                override_key="__preview_breakdown_msg_id",
+                force_new_below_media=True,
+            )
 
     async def start_revoice_step(
         self,
@@ -4296,22 +4518,12 @@ class VideoFlowContext:
             else:
                 veo_line = ""
             done_theme_lbl = _theme_badge(getattr(job, "theme", "dark"))
-            cp_done = store.extract_concept_passport_dict(job.script_dict())
-            done_formula_line = (
-                f"• Формула: <code>{html.escape(cp_done['format_tag'])}</code> · "
-                f"{html.escape(cp_done['angle_label'])} · <i>«{html.escape(cp_done['hook_text'][:74])}»</i>\n"
-                if cp_done.get("hook_text") else ""
-            )
-            cap = (
-                f"🎬 <b>Видео #{job_id} готово ({done_theme_lbl}{' · без Veo' if is_no_veo_done else ''})</b>\n"
+            header_done_html = (
+                f"🎬 <b>Видео #{job_id} готово ({done_theme_lbl}{' · статика' if is_no_veo_done else ''})</b>\n"
                 f"• {float(info.get('duration_s') or 0):.2f}с · {float(info.get('size_mb') or 0):.2f} МБ · "
                 f"1080×1920 @ {info.get('fps', 30)}fps\n"
                 f"{veo_line}"
-                f"{done_formula_line}"
-                f"• Рендер: {float(info.get('elapsed_s') or 0):.1f}с ({float(info.get('render_fps') or 0):.2f} fps) · "
-                f"cgroup peak: {info.get('cgroup_peak_mb', '?')} МБ\n"
-                f"• Звук: {loud.get('integrated_lufs', '-14.0')} LUFS / LRA {loud.get('lra_lu', '?')} / "
-                f"TP {loud.get('true_peak_dbfs', '-1.5')} dBFS · Итого: <b>${job.cost_usd:.4f}</b>"
+                f"• Звук: {loud.get('integrated_lufs', '-14.0')} LUFS · Итого: <b>${job.cost_usd:.4f}</b>"
             )
             # Сохраняем mp4_path заранее, но переводим в `done` ТОЛЬКО ПОСЛЕ успешной доставки!
             await self.st.update_video_job_if_state(job_id, ("rendering",), mp4_path=mp4_path)
@@ -4323,15 +4535,26 @@ class VideoFlowContext:
             n_shots_done = 4
             rhy_k_done = 3
             allow_i2v_done = self._allow_paid_i2v_for_user(job.user_id)
+            failed_idx_set = {
+                int(x.get("index"))
+                for x in failed_i2v_done
+                if isinstance(x, dict) and str(x.get("index") or "").isdigit()
+            }
+            sd_done_doc = _try_read_json(Path(job.work_dir) / "story_data.json") if job.work_dir else None
+            cplan_done = (sd_done_doc or {}).get("cartoon_plan") if isinstance((sd_done_doc or {}).get("cartoon_plan"), dict) else {}
+            total_shots_done = len(cplan_done.get("shots") or []) or len((job.script_dict() or {}).get("beats") or []) or 4
+            if cur_done_theme in _ACTIVE_NB_THEMES and not is_no_veo_done:
+                raw_anim_done = (
+                    {int(x) for x in anim_idxs_done if str(x).isdigit()}
+                    if anim_idxs_done
+                    else set(range(1, total_shots_done + 1))
+                )
+                rendered_anim_set = raw_anim_done - failed_idx_set
+            else:
+                rendered_anim_set = set()
             if allow_i2v_done and cur_done_theme in _ACTIVE_NB_THEMES and job.work_dir:
-                failed_idx_set = {
-                    int(x.get("index"))
-                    for x in failed_i2v_done
-                    if isinstance(x, dict) and str(x.get("index") or "").isdigit()
-                }
-                already_anim_set = {int(x) for x in anim_idxs_done if str(x).isdigit()} - failed_idx_set
-                sum_done = _load_job_motion_plan_summary(job, already_animated=already_anim_set)
-                n_shots_done = int(sum_done.get("n_shots") or 4)
+                sum_done = _load_job_motion_plan_summary(job, already_animated=rendered_anim_set)
+                n_shots_done = int(sum_done.get("n_shots") or total_shots_done)
                 rhy_k_done = len(sum_done.get("rhythm_indices") or [])
                 if sum_done.get("full_missing_indices"):
                     can_up_full = True
@@ -4339,7 +4562,29 @@ class VideoFlowContext:
                 if sum_done.get("rhythm_missing_indices"):
                     can_up_rhythm = True
                     rhy_up_est = float(sum_done.get("rhythm_uncached_cost_usd") or 0.0)
-            await bot.send_video(
+            else:
+                n_shots_done = total_shots_done
+
+            done_scene_lines = _build_scene_voiceover_breakdown(
+                job.script_dict() or {},
+                story_data=sd_done_doc,
+                animated_indices=rendered_anim_set,
+                show_mode_icons=(cur_done_theme in _ACTIVE_NB_THEMES),
+                actual_timings=True,
+            )
+            done_breakdown_block = "\n".join(done_scene_lines)
+            full_done_cap = (
+                f"{header_done_html}\n\n{done_breakdown_block}"
+                if done_breakdown_block
+                else header_done_html
+            )
+            need_done_overflow = bool(done_breakdown_block) and not _fits_telegram_html_caption(full_done_cap)
+            cap = (
+                f"{header_done_html}\n\n<i>📋 Полная посценовая раскладка (1..{len(done_scene_lines)}) — в сообщении ниже 👇</i>"[:1020]
+                if need_done_overflow
+                else full_done_cap
+            )
+            sent_vid = await bot.send_video(
                 chat_id,
                 video=FSInputFile(str(mp4_p)),
                 width=1080,
@@ -4364,8 +4609,29 @@ class VideoFlowContext:
                 ),
             )
             await self.st.update_video_job_if_state(
-                job_id, ("rendering",), state="done", mp4_path=mp4_path, unit_name="", error_text=""
+                job_id,
+                ("rendering",),
+                state="done",
+                mp4_path=mp4_path,
+                card_msg_id=sent_vid.message_id,
+                unit_name="",
+                error_text="",
             )
+            if need_done_overflow:
+                fresh_done_j = await self.st.get_video_job(job_id) or job
+                overflow_done_html = (
+                    f"📋 <b>Посценовая раскладка видео #{job_id} ({done_theme_lbl}):</b>\n\n"
+                    f"{done_breakdown_block}"
+                )
+                await _upsert_overflow_breakdown_message(
+                    bot,
+                    self.st,
+                    fresh_done_j,
+                    chat_id,
+                    overflow_done_html,
+                    override_key="__done_breakdown_msg_id",
+                    force_new_below_media=True,
+                )
             if cur_done_theme in _ACTIVE_NB_THEMES:
                 if is_no_veo_done:
                     done_motion_mode = "kb_static"
@@ -4797,7 +5063,7 @@ class VideoFlowContext:
                     parse_mode="HTML",
                 )
                 return
-            if replied_job is not None and replied_job.state in ("script_edit", "preview_ready", "scene_failed"):
+            if replied_job is not None and replied_job.state in ("script_edit", "preview_ready", "scene_failed", "done"):
                 if _ACK_NOISE_RE.match(raw_text):
                     await primary.answer(
                         f"👍 Задача <b>#{replied_job.id}</b> ждёт кнопку или содержательную правку.",
@@ -4928,21 +5194,21 @@ class VideoFlowContext:
         script = job.script_dict() or {}
         job_lang = "en" if str(getattr(job, "lang", "") or script.get("lang") or "ru").strip().lower() == "en" else "ru"
 
-        # 1. Прямая правка конкретных сцен (`Сцена 5: Вояджер летит и упирается в куб`, `$0.00` TTS!)
-        scene_edits = _parse_scene_beat_edits(raw_text)
-        if scene_edits and isinstance(script.get("beats"), list) and script["beats"]:
+        # 1a. Явная правка КАРТИНКИ конкретных сцен (`Кадр 2: ...` / `Визуал 2: ...`, перерисовка только этих PNG за ~$0.04, $0.00 TTS!)
+        visual_edits = _parse_visual_frame_edits(raw_text)
+        if visual_edits and isinstance(script.get("beats"), list) and script["beats"]:
             try:
-                new_script, edited_nums = _apply_scene_beat_edits(script, scene_edits)
+                new_script, edited_nums = _apply_scene_beat_edits(script, visual_edits)
             except IndexError as exc:
                 await message.answer(
-                    f"⚠️ {html.escape(str(exc))}. Напиши, например: <code>Сцена 1: ...</code>",
+                    f"⚠️ {html.escape(str(exc))}. Напиши, например: <code>Кадр 1: ...</code>",
                     parse_mode="HTML",
                 )
                 return
             _new_rev, new_ov_json = _bump_card_rev_overrides(job)
             saved = await self.st.update_video_job_if_state(
                 job.id,
-                ("script_edit", "preview_ready", "scene_failed"),
+                ("script_edit", "preview_ready", "scene_failed", "done"),
                 script_json=json.dumps(new_script, ensure_ascii=False),
                 job_overrides_json=new_ov_json,
             )
@@ -4960,9 +5226,9 @@ class VideoFlowContext:
                         pass
             nums_s = ", ".join(f"#{n}" for n in edited_nums)
             has_cached_voice = bool(job.work_dir and (Path(job.work_dir) / "voice_clean_48k.wav").is_file())
-            if job.state in ("preview_ready", "scene_failed") and has_cached_voice:
+            if job.state in ("preview_ready", "scene_failed", "done") and has_cached_voice:
                 await message.answer(
-                    f"✏️ Обновил сцену {nums_s} задачи <b>#{job.id}</b> — перерисовываю только изменённые кадры "
+                    f"🎨 Обновил визуал кадра {nums_s} задачи <b>#{job.id}</b> — перерисовываю только изменённые кадры "
                     f"(<b>$0.00 TTS</b>, остальные кадры сохранены)…",
                     parse_mode="HTML",
                 )
@@ -4971,7 +5237,123 @@ class VideoFlowContext:
                 )
                 return
             sent = await message.answer(
-                f"✅ Обновил сцену {nums_s} (<b>$0.00</b>, озвучка не изменена).\n\n"
+                f"✅ Обновил описание кадра {nums_s} (<b>$0.00</b>, озвучка не изменена).\n\n"
+                + _format_script_card(job.id, new_script, assets_count=len(job.media_paths())),
+                parse_mode="HTML",
+                reply_markup=_kb_script_edit(job.id, script=new_script),
+            )
+            await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
+            return
+
+        # 1b. Точечная и пакетная правка ТЕКСТА озвучки сцен (`Сцена 1: ...\nСцена 2: ...`, `S1: ...`, `1: ...`)
+        #     СОХРАНЯЕТ все готовые PNG/JPG кадры Nano Banana ($0.00 на картинки!), инвалидируя только устаревший TTS/тайминги!
+        vo_scene_edits = _parse_scene_voiceover_edits(raw_text)
+        if vo_scene_edits and isinstance(script.get("beats"), list) and script["beats"]:
+            try:
+                new_script, edited_nums = _apply_scene_voiceover_edits(script, vo_scene_edits)
+            except IndexError as exc:
+                await message.answer(
+                    f"⚠️ {html.escape(str(exc))}. Напиши, например: <code>Сцена 1: ...</code>",
+                    parse_mode="HTML",
+                )
+                return
+
+            had_cached_keyframes = False
+            invalidated_i2v: list[int] = []
+            if job.work_dir:
+                wd_p = Path(job.work_dir)
+                if wd_p.is_dir():
+                    kf_dir_v = wd_p / "keyframes"
+                    had_cached_keyframes = bool(kf_dir_v.is_dir() and any(kf_dir_v.glob("*.jpg")))
+                    if not had_cached_keyframes:
+                        new_script.pop("preserve_cached_keyframes", None)
+                    # Если были готовые I2V-клипы в `veo_clips`, проверяем: вышла ли оценка длительности изменённой сцены за допуск растяжки `[0.75, 1.15]`
+                    old_sd = _try_read_json(wd_p / "story_data.json") or {}
+                    old_shots = ((old_sd.get("cartoon_plan") or {}).get("shots") or []) if isinstance(old_sd.get("cartoon_plan"), dict) else []
+                    old_shot_by_idx = {int(s.get("index") or (i + 1)): s for i, s in enumerate(old_shots) if isinstance(s, dict)}
+                    wps_est = 2.60 if job_lang == "en" else (2.05 if _norm_theme(new_script.get("theme") or "cartoon") == "true_crime" else 2.20)
+                    new_wcs = list(new_script.get("beat_word_counts") or [])
+                    for ed_idx in edited_nums:
+                        old_s = old_shot_by_idx.get(ed_idx)
+                        clip_p = wd_p / "veo_clips" / f"clip_{ed_idx:02d}.mp4"
+                        if old_s and clip_p.is_file():
+                            veo_s = float(old_s.get("veo_seconds") or 4.0)
+                            est_new_s = max(1.2, (float(new_wcs[ed_idx - 1]) / wps_est)) if (ed_idx - 1) < len(new_wcs) else veo_s
+                            if est_new_s > veo_s * 1.15 or est_new_s < veo_s * 0.65:
+                                try:
+                                    clip_p.unlink()
+                                    invalidated_i2v.append(ed_idx)
+                                except OSError:
+                                    pass
+                    # Инвалидируем ТОЛЬКО устаревшие аудиофайлы/тайминги (НЕ трогаем `keyframes/` и `cartoon_cache/`!)
+                    for stale_fn in (
+                        "voice_clean_48k.wav",
+                        "preview_audio.mp3",
+                        "master_48k.wav",
+                        "tts_raw.mp3",
+                        "tts_align.json",
+                        "words_shifted.json",
+                        "base_words.json",
+                    ):
+                        sp_f = wd_p / stale_fn
+                        if sp_f.is_file():
+                            try:
+                                sp_f.unlink()
+                            except OSError:
+                                pass
+                    try:
+                        tmp_sp = wd_p / "script.json.tmp"
+                        tmp_sp.write_text(json.dumps(new_script, ensure_ascii=False, indent=2), encoding="utf-8")
+                        os.replace(tmp_sp, wd_p / "script.json")
+                    except OSError:
+                        pass
+
+            _new_rev_v, new_ov_json_v = _bump_card_rev_overrides(job)
+            was_post_preview = job.state in ("preview_ready", "scene_failed", "done")
+            saved_v = await self.st.update_video_job_if_state(
+                job.id,
+                ("script_edit", "preview_ready", "scene_failed", "done"),
+                state="script_edit",
+                script_json=json.dumps(new_script, ensure_ascii=False),
+                job_overrides_json=new_ov_json_v,
+                tts_path="",
+                align_path="",
+                preview_mp3_path="",
+            )
+            if not saved_v:
+                await message.answer(f"⚠️ Задача #{job.id} сейчас занята — попробуй чуть позже.")
+                return
+
+            # Если на Шаге 2 висело отдельное overflow-сообщение с раскладкой — обновляем его через editMessageText!
+            ov_cur_v = job.job_overrides()
+            if str(ov_cur_v.get("__preview_breakdown_msg_id") or "").isdigit():
+                refreshed_lines = _build_scene_voiceover_breakdown(new_script, show_mode_icons=False, actual_timings=False)
+                if refreshed_lines:
+                    fresh_j_bd = await self.st.get_video_job(job.id) or job
+                    await _upsert_overflow_breakdown_message(
+                        message.bot,
+                        self.st,
+                        fresh_j_bd,
+                        message.chat.id,
+                        f"📋 <b>Посценовая раскладка #{job.id} (текст обновлён, требуется пересинтез TTS):</b>\n\n"
+                        + "\n".join(refreshed_lines),
+                        override_key="__preview_breakdown_msg_id",
+                        force_new_below_media=False,
+                    )
+
+            nums_s = ", ".join(f"#{n}" for n in edited_nums)
+            kf_note = (
+                " Готовые кадры Nano Banana сохранены в кэше (<b>$0.00</b> на картинки) — нажми кнопку озвучки ниже, чтобы пересобрать только звук и тайминги."
+                if (was_post_preview or had_cached_keyframes)
+                else ""
+            )
+            i2v_note = (
+                f" (I2V-клип {', '.join('#' + str(x) for x in invalidated_i2v)} сброшен из-за смены хронометража)"
+                if invalidated_i2v
+                else ""
+            )
+            sent = await message.answer(
+                f"✅ Обновил текст озвучки сцен {nums_s} (<b>$0.00</b>).{kf_note}{i2v_note}\n\n"
                 + _format_script_card(job.id, new_script, assets_count=len(job.media_paths())),
                 parse_mode="HTML",
                 reply_markup=_kb_script_edit(job.id, script=new_script),

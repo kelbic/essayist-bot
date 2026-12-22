@@ -1605,9 +1605,9 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert [b.callback_data for row in kb_done_en.inline_keyboard for b in row] == ["vid:tmenu:1:done"]
     assert [b.callback_data for row in kb_done_ru.inline_keyboard for b in row] == ["vid:duben:1", "vid:tmenu:1:done"]
 
-    # 2. Прямая правка сцены на script_edit (с опечаткой `Сценана 2:`) -> МГНОВЕННО, $0.00, БЕЗ запуска воркера!
+    # 2. Прямая правка визуала кадра на script_edit (`Кадр 2:`) -> МГНОВЕННО, $0.00, БЕЗ запуска воркера!
     launches_before = len(runner.launches)
-    m_edit = make_message(bot, text="Сценана 2: Вояджер летит и успирается в галактический куб", mid=101)
+    m_edit = make_message(bot, text="Кадр 2: Вояджер летит и успирается в галактический куб", mid=101)
     await ctx.handle_grouped_input([m_edit])
     assert len(runner.launches) == launches_before
     j_ed = await st.get_video_job(1)
@@ -1617,12 +1617,12 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert sc_ed["beats"][1]["user_edited"] is True
     assert "✏️" in m_edit._answers[-1]["text"]
 
-    # 3. Прямая правка сцены на preview_ready при наличии кэша voice_clean_48k.wav -> запускает rebuild-scene ($0.00 TTS!)
+    # 3. Прямая правка визуала кадра на preview_ready при наличии кэша voice_clean_48k.wav -> запускает rebuild-scene ($0.00 TTS!)
     wd = Path(j_ed.work_dir)
     wd.mkdir(parents=True, exist_ok=True)
     (wd / "voice_clean_48k.wav").write_bytes(b"RIFF0000WAVE")
     await st.update_video_job(1, state="preview_ready")
-    m_edit2 = make_message(bot, text="Сцена 2: Вояджер входит в светящийся куб", mid=102)
+    m_edit2 = make_message(bot, text="Кадр 2: Вояджер входит в светящийся куб", mid=102)
     await ctx.handle_grouped_input([m_edit2])
     await _drain_bg()
     steps_after = [x["step"] for x in runner.launches[launches_before:]]
@@ -1798,8 +1798,8 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert any("Черновик: статика ($0.00)" in t for t in btn_txts)
     assert any("Живое видео: ВСЕ сцены" in t and "$1.28" in t for t in btn_txts)
     assert any("Живой ритм" in t and "$0.96" in t for t in btn_txts)
-    assert any("Другой шаблон ($0 TTS)" in t for t in btn_txts)
-    assert any("Перерисовать кадры" in t for t in btn_txts)
+    assert any("Стиль ($0)" in t for t in btn_txts)
+    assert any("Кадры ($" in t for t in btn_txts)
 
     # Клик `🚀 Собрать MP4 на статике ($0.00 · Ken Burns)` запускает офлайн-рендер (`private_network=True`, `no_veo=True`, отдельный `_cartoon_noveo.mp4`)!
     await st.update_video_job(jid_c, state="preview_ready")
@@ -1983,7 +1983,7 @@ async def test_pavelmosk_video_tester_access_and_isolation(tmp_path: Path, monke
     j_pavel = await st.get_video_job(1)
     assert j_pavel is not None and j_pavel.state == "script_edit" and j_pavel.theme == "cartoon"
 
-    m_pavel_edit = make_message(bot, text="Сцена 1: Ветер поднимает облако фосфора над дюнами", uid=PAVEL_ID, mid=21)
+    m_pavel_edit = make_message(bot, text="Кадр 1: Ветер поднимает облако фосфора над дюнами", uid=PAVEL_ID, mid=21)
     m_pavel_edit.from_user.username = "pavelmosk"
     await ctx.handle_grouped_input([m_pavel_edit])
     assert (await st.get_video_job(1)).script_dict()["beats"][0]["visual"] == "Ветер поднимает облако фосфора над дюнами"
@@ -2613,8 +2613,8 @@ async def test_gi14n_true_crime_ui_and_daily_tester_quotas(tmp_path: Path, monke
     assert kb_vlm_fail.inline_keyboard[1][0].callback_data == "vid:force_render_rhythm:1:1"
     assert "+$0.96" in kb_vlm_fail.inline_keyboard[1][0].text
 
-    # 3. Целевая правка 1 сцены (`4 + 1 = 5 <= 5`) проходит, а полный реролл 4 кадров (`5 + 4 > 5`) блокируется!
-    m_sc_edit = make_message(bot, text="Сцена 2: Старинный ключ и сургучная печать на зелёном сукне", uid=GI14N_ID, mid=102)
+    # 3. Целевая правка 1 кадра (`4 + 1 = 5 <= 5`) проходит, а полный реролл 4 кадров (`5 + 4 > 5`) блокируется!
+    m_sc_edit = make_message(bot, text="Кадр 2: Старинный ключ и сургучная печать на зелёном сукне", uid=GI14N_ID, mid=102)
     m_sc_edit.from_user.username = "Gi14n"
     await ctx.handle_grouped_input([m_sc_edit])
     await _drain()
@@ -2716,7 +2716,7 @@ async def test_post_job87_card_voice_profile_and_nonblocking_nb_vlm_note(
     assert "clone_clean" not in card_male
     assert "author_male · v2" in card_male
     assert "Авто-фото" not in card_male
-    assert "Сцена 2: Крупный план сургучной печати" in card_male
+    assert "Кадр 2: Крупный план сургучной печати" in card_male
     # 9 слов в тексте + `1537` (4 произносимых слова) = 13 произносимых слов!
     assert "13 слов" in card_male
 
@@ -3032,8 +3032,8 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     assert btn_map1_6["vid:scenes:1:6"].startswith("✅ ")
     assert "6 кадров" in " ".join(btn_map1_6.values()) or "6 нуар-кадров" in " ".join(btn_map1_6.values())
 
-    # Правка `Сцена 6: ...` на Шаге 1 обновляет 6-ю сцену за $0.00!
-    m_ed6 = make_message(bot, text="Сцена 6: Газовый фонарь гаснет над пустой набережной", uid=GI_UID, mid=702)
+    # Правка `Кадр 6: ...` на Шаге 1 обновляет визуал 6-й сцены за $0.00!
+    m_ed6 = make_message(bot, text="Кадр 6: Газовый фонарь гаснет над пустой набережной", uid=GI_UID, mid=702)
     m_ed6.from_user.username = "Gi14n"
     await ctx.handle_grouped_input([m_ed6])
     j1_ed6 = await st.get_video_job(1)

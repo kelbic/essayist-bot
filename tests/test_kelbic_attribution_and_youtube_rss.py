@@ -406,3 +406,232 @@ async def test_length_button_clears_markup_before_slow_osint_and_handles_double_
     await asyncio.wait_for(t1, timeout=2.0)
     await st.update_video_job(jid, state="cancelled")
 
+
+@pytest.mark.asyncio
+async def test_per_scene_cards_1024_caption_overflow_compact_buttons_and_batch_edit_png_cache(tmp_path: Path) -> None:
+    """Проверяет:
+    1) Посценовую раскладку `1️⃣..6️⃣` и подсветку `⚠️ >9` на Шаге 1, Шаге 2/3 и под готовым MP4;
+    2) Укладывание в `caption <= 1024` без лишнего сообщения И фоллбэк в ответное сообщение (с обновлением через `editMessageText`) при `> 1024` БЕЗ обрезки сцен;
+    3) Укороченные двухколоночные кнопки Шага 2/3 (`🎨 Стиль ($0)`, `🔄 Кадры ($0.24)`, `🎲 Дубль ($0.03)`, `📝 Текст`);
+    4) Пакетную правку `Сцена 1: ...\\nСцена 2: ...` на `preview_ready`, сохраняющую кэш PNG/JPG кадров Nano Banana на диске ($0.00 картинок).
+    """
+    import asyncio
+    import video_flow as vf
+
+    vo_overloaded = (
+        "Один американский программист потратил 1500 долларов, чтобы ИИ полностью автоматически прошёл за него 16 месяцев учёбы в университете. "
+        "Он не прочитал ни одной страницы учебника, но успешно получил диплом. "
+        "Чтобы обмануть проверку, бот изображал троечника: вставлял опечатки, подмешивал сленг, сдавал работы днём. "
+        "Но именно эта небрежность растрогала профессора антропологии: наконец-то текст живого человека! "
+        "А 22 устных экзамена он сдал по суфлёру: бот подсказывал даже запинки. "
+        "Сам автор признаётся: «У меня на руках настоящий диплом, но настоящего образования я не получил»"
+    )
+    beats6 = [
+        {"index": 1, "title": "АВТОПИЛОТ", "anchor_phrase": "Один американский программист", "visual": "Аудитория с роботом", "keyframe_prompt": "KF1"},
+        {"index": 2, "title": "ДИПЛОМ", "anchor_phrase": "Он не прочитал", "visual": "Закрытые учебники", "keyframe_prompt": "KF2"},
+        {"index": 3, "title": "ОПЕЧАТКИ", "anchor_phrase": "Чтобы обмануть проверку,", "visual": "Лист бумаги", "keyframe_prompt": "KF3"},
+        {"index": 4, "title": "ПРОФЕССОР", "anchor_phrase": "Но именно эта", "visual": "Профессор в кардигане", "keyframe_prompt": "KF4"},
+        {"index": 5, "title": "СУФЛЁР", "anchor_phrase": "А 22 устных", "visual": "Веб-камера на мониторе", "keyframe_prompt": "KF5"},
+        {"index": 6, "title": "ПРИЗНАНИЕ", "anchor_phrase": "Сам автор признаётся:", "visual": "Кабинет со стопкой бумаг", "keyframe_prompt": "KF6"},
+    ]
+    script6 = {
+        "lang": "ru",
+        "theme": "cartoon",
+        "target_scenes": 6,
+        "hud_title": "ДИПЛОМ ЗА 1500 ДОЛЛАРОВ",
+        "author_edited_text": True,
+        "voiceover_ru": vo_overloaded,
+        "beats": beats6,
+    }
+
+    # 1. Шаг 1: посценовая раскладка + флаг `⚠️ >9` на перегруженной Сцене 1
+    card_step1 = vf._format_script_card(116, script6)
+    for em in ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣"):
+        assert em in card_step1
+    assert "⚠️ &gt;9]" in card_step1
+    assert "<blockquote>" not in card_step1
+
+    # 2. Короткие мобильные кнопки Шага 2/3 (все двухколоночные подписи <= 18 символов)
+    kb_prev = vf._kb_preview_ready(116, theme="cartoon", veo_est_cost_usd=2.16, rhythm_est_cost_usd=1.44, n_shots=6, rhythm_count=4)
+    two_col_labels = [b.text for row in kb_prev.inline_keyboard if len(row) == 2 for b in row]
+    assert two_col_labels == ["🎨 Стиль ($0)", "🔄 Кадры ($0.24)", "🎲 Дубль ($0.03)", "📝 Текст"]
+    assert all(len(lbl) <= 18 for lbl in two_col_labels)
+
+    # 3. Шаг 2/3 (`_deliver_preview_bundle`): сначала умещается в `<= 1024`, затем проверяем overflow `> 1024`
+    st = store.Store(str(tmp_path / "cards_116.db"))
+    await st.init()
+    wd_root = tmp_path / "video_jobs"
+    wd = wd_root / "job_1"
+    (wd / "keyframes").mkdir(parents=True, exist_ok=True)
+    for idx in range(1, 7):
+        (wd / "keyframes" / f"kf_{idx:02d}.jpg").write_bytes(b"\xff\xd8\xff\xe0" + bytes([idx]) * 4096)
+    (wd / "contact_sheet_12.jpg").write_bytes(b"\xff\xd8\xff\xe0SHEET")
+    (wd / "voice_clean_48k.wav").write_bytes(b"RIFF0000WAVE")
+    (wd / "preview_audio.mp3").write_bytes(b"ID3AUDIO")
+
+    shots_sd = [
+        {"index": 1, "t0": 0.0, "t1": 8.0, "beat_dur_s": 8.0, "veo_seconds": 8, "spoken_text": "Один американский программист потратил 1500 долларов, чтобы ИИ полностью автоматически прошёл за него 16 месяцев учёбы в университете."},
+        {"index": 2, "t0": 8.0, "t1": 12.1, "beat_dur_s": 4.1, "veo_seconds": 4, "spoken_text": "Он не прочитал ни одной страницы учебника, но успешно получил диплом."},
+        {"index": 3, "t0": 12.1, "t1": 18.4, "beat_dur_s": 6.3, "veo_seconds": 6, "spoken_text": "Чтобы обмануть проверку, бот изображал троечника: вставлял опечатки, подмешивал сленг, сдавал работы днём."},
+        {"index": 4, "t0": 18.4, "t1": 24.1, "beat_dur_s": 5.7, "veo_seconds": 6, "spoken_text": "Но именно эта небрежность растрогала профессора антропологии: наконец-то текст живого человека!"},
+        {"index": 5, "t0": 24.1, "t1": 28.7, "beat_dur_s": 4.6, "veo_seconds": 5, "spoken_text": "А 22 устных экзамена он сдал по суфлёру: бот подсказывал даже запинки."},
+        {"index": 6, "t0": 28.7, "t1": 34.4, "beat_dur_s": 5.7, "veo_seconds": 6, "spoken_text": "Сам автор признаётся: «У меня на руках настоящий диплом, но настоящего образования я не получил»"},
+    ]
+    (wd / "story_data.json").write_text(
+        json.dumps({"duration_s": 34.4, "cartoon_plan": {"shots": shots_sd, "rhythm_indices": [1, 2, 4, 6]}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (wd / "script.json").write_text(json.dumps(script6, ensure_ascii=False), encoding="utf-8")
+
+    jid = await st.create_video_job(
+        user_id=265715923,
+        source_msg_id=501,
+        channel_id=0,
+        source_text="Тема диплома",
+        media_paths=[],
+        work_dir=str(wd),
+        state="preview_ready",
+    )
+    await st.update_video_job(jid, theme="cartoon", cost_usd=0.3082, script_json=json.dumps(script6, ensure_ascii=False), sheet_path=str(wd / "contact_sheet_12.jpg"), preview_mp3_path=str(wd / "preview_audio.mp3"))
+
+    class _RecBot:
+        def __init__(self) -> None:
+            self.photos: list[dict[str, Any]] = []
+            self.videos: list[dict[str, Any]] = []
+            self.messages: list[dict[str, Any]] = []
+            self.edited_texts: list[dict[str, Any]] = []
+            self._next_mid = 700
+
+        async def send_audio(self, chat_id: int, **kw):
+            self._next_mid += 1
+            return SimpleNamespace(message_id=self._next_mid)
+
+        async def send_photo(self, chat_id: int, **kw):
+            self._next_mid += 1
+            self.photos.append({"message_id": self._next_mid, **kw})
+            return SimpleNamespace(message_id=self._next_mid)
+
+        async def send_video(self, chat_id: int, **kw):
+            self._next_mid += 1
+            self.videos.append({"message_id": self._next_mid, **kw})
+            return SimpleNamespace(message_id=self._next_mid)
+
+        async def send_message(self, chat_id: int, text: str, **kw):
+            self._next_mid += 1
+            self.messages.append({"message_id": self._next_mid, "text": text, **kw})
+            return SimpleNamespace(message_id=self._next_mid)
+
+        async def edit_message_text(self, text: str, chat_id: int, message_id: int, **kw):
+            self.edited_texts.append({"message_id": message_id, "text": text, **kw})
+            return SimpleNamespace(message_id=message_id)
+
+    class _NoopRunner:
+        def __init__(self) -> None:
+            self.launches: list[dict[str, Any]] = []
+
+        async def launch(self, **kw):
+            self.launches.append(kw)
+
+        async def wait_result(self, *_a, **_kw):
+            return {
+                "ok": True,
+                "mp4_path": str(wd / "final.mp4"),
+                "animated_indices": [1, 2, 4, 6],
+                "render": {"duration_s": 35.97, "size_mb": 8.4, "fps": 30, "veo_total_sec": 24, "veo_cost_usd": 1.44},
+            }
+
+        async def stop(self, *_a, **_kw):
+            return None
+
+    bot = _RecBot()
+    runner = _NoopRunner()
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=265715923,
+        list_channels_cb=lambda _u: asyncio.sleep(0, result=[]),
+        run_essay_cb=lambda *_a: asyncio.sleep(0),
+        runner=runner,  # type: ignore[arg-type]
+        jobs_dir=wd_root,
+    )
+
+    # 3a. Компактная 6-сценная карточка укладывается прямо в caption фото (`<= 1024` видимых UTF-16 единиц)!
+    await ctx._deliver_preview_bundle(
+        bot,  # type: ignore[arg-type]
+        265715923,
+        jid,
+        meta={"duration_s": 34.4, "cartoon_shots": 6, "veo_est_cost_usd": 2.16, "rhythm_est_cost_usd": 1.44},
+        pf={"cartoon_shots": 6},
+    )
+    assert len(bot.photos) == 1
+    cap_fit = bot.photos[0]["caption"]
+    assert vf._telegram_visible_utf16_len(cap_fit) <= 1024
+    assert "1️⃣ 🎬" in cap_fit and "3️⃣ 🖼" in cap_fit and "6️⃣ 🎬" in cap_fit
+    assert "8.0с ⚠️ &gt;9]" in cap_fit
+    assert len(bot.messages) == 0
+
+    # 3b. При длинных заметках/сценах (`> 1024`) сцены НЕ режутся: шапка остаётся в caption, а полная раскладка `1️⃣..6️⃣` уходит отдельным сообщением!
+    await ctx._deliver_preview_bundle(
+        bot,  # type: ignore[arg-type]
+        265715923,
+        jid,
+        meta={
+            "duration_s": 34.4,
+            "cartoon_shots": 6,
+            "veo_est_cost_usd": 2.16,
+            "rhythm_est_cost_usd": 1.44,
+            "warning": "Длинная диагностическая заметка превью " * 5,
+            "vlm_status": "WARN (" + ("проверь деталь кадра; " * 6) + ")",
+        },
+        pf={"cartoon_shots": 6, "warnings": ["Дополнительное предупреждение префлайта для теста лимита 1024"]},
+    )
+    assert len(bot.photos) == 2
+    cap_short = bot.photos[1]["caption"]
+    assert vf._telegram_visible_utf16_len(cap_short) <= 1024
+    assert "в сообщении ниже" in cap_short
+    assert len(bot.messages) == 1
+    ov_txt = bot.messages[0]["text"]
+    for em in ("1️⃣ 🎬", "2️⃣ 🎬", "3️⃣ 🖼", "4️⃣ 🎬", "5️⃣ 🖼", "6️⃣ 🎬"):
+        assert em in ov_txt
+    assert "настоящего образования я не получил" in ov_txt  # без обрезки финала!
+
+    # 4. Пакетная правка `Сцена 1: ...\nСцена 2: ...` одним сообщением:
+    #    - сохраняет все 6 PNG/JPG кадров Nano Banana на диске (`0` запусков воркера / `$0.00` картинок);
+    #    - инвалидирует старый `voice_clean_48k.wav`;
+    #    - обновляет overflow-сообщение через `editMessageText`;
+    #    - снимает перегруз `⚠️ >9` со Сцены 1!
+    kf_bytes_before = {i: (wd / "keyframes" / f"kf_{i:02d}.jpg").read_bytes() for i in range(1, 7)}
+    answers_batch: list[str] = []
+    batch_msg = SimpleNamespace(
+        message_id=888,
+        text=(
+            "Сцена 1: Программист отдал 1500 долларов автономному боту.\n"
+            "Сцена 2: ИИ прошёл за него 16 месяцев вуза и получил диплом без учебников."
+        ),
+        caption=None,
+        photo=None,
+        media_group_id=None,
+        reply_to_message=None,
+        from_user=SimpleNamespace(id=265715923, username="kelbic"),
+        chat=SimpleNamespace(id=265715923, type="private"),
+        bot=bot,
+        answer=lambda text="", **_kw: (answers_batch.append(text), asyncio.sleep(0, result=SimpleNamespace(message_id=889)))[1],
+    )
+    await ctx.handle_grouped_input([batch_msg])  # type: ignore[list-item]
+    assert runner.launches == []
+    for i in range(1, 7):
+        assert (wd / "keyframes" / f"kf_{i:02d}.jpg").read_bytes() == kf_bytes_before[i]
+    assert not (wd / "voice_clean_48k.wav").exists()
+    assert len(bot.edited_texts) == 1
+    assert "⚠️ &gt;9]" not in answers_batch[-1]
+    assert "1️⃣ <code>[7 сл" in answers_batch[-1]
+
+    # 5. Финальный MP4 (`_await_render`) тоже выводит посценовую раскладку с иконками `🎬` / `🖼`
+    (wd / "final.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42MOCKMP4")
+    await st.update_video_job(jid, state="rendering")
+    await ctx._await_render(bot, 265715923, jid, "essvid-1-render-1", wd / "res_render.json")  # type: ignore[arg-type]
+    assert len(bot.videos) == 1
+    vid_cap = bot.videos[0]["caption"]
+    assert vf._telegram_visible_utf16_len(vid_cap) <= 1024
+    assert ("1️⃣ 🎬" in vid_cap) or any("1️⃣ 🎬" in m["text"] for m in bot.messages[1:])
+
+
