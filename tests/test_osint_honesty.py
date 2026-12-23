@@ -109,3 +109,11 @@ def test_card_flags_placeholder_props() -> None:
     script = {**SCRIPT, "beats": [{"index": 1, "title": "HOOK", "visual": "Рулон бумаги разматывается по полу"}]}
     assert "Кадры-заглушки" in vf._format_script_card(1, script)
     assert "Кадры-заглушки" not in vf._format_script_card(1, SCRIPT)
+
+
+def test_osint_button_is_always_on_script_card_in_its_own_row() -> None:
+    for script in (SCRIPT, {**SCRIPT, "visual_fit": "high", "fact_grounding": {"ok": True}}, None):
+        rows = vf._kb_script_edit(7, script=script).inline_keyboard
+        assert [len(r) for r in rows if any(b.callback_data == "vid:osint:7" for b in r)] == [1]
+    literal = vf._kb_script_edit(7, script={**SCRIPT, "source": "literal"}).inline_keyboard
+    assert not any(b.callback_data == "vid:osint:7" for r in literal for b in r)

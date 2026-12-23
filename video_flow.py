@@ -1285,19 +1285,14 @@ def _kb_script_edit(
             )
         )
     )
-    fg = script.get("fact_grounding") if isinstance(script, dict) and isinstance(script.get("fact_grounding"), dict) else {}
-    needs_osint_btn = bool(
-        fg.get("ungrounded_numbers")
-        or fg.get("short_unanchored_expansion")
-        or (isinstance(script, dict) and (script.get("low_video_substance") or script.get("teaser_without_outcome")))
-    )
     rows.extend(
         [
             [InlineKeyboardButton(text=prev_btn_txt, callback_data=f"vid:prev:{job_id}")],
+            # Дословный авторский текст поиск не дополняет, а переписывает целиком: там кнопки нет
             *(
-                [[InlineKeyboardButton(text="🔎 Добрать OSINT (~$0.003)", callback_data=f"vid:osint:{job_id}")]]
-                if needs_osint_btn
-                else []
+                []
+                if isinstance(script, dict) and script.get("source") == "literal"
+                else [[InlineKeyboardButton(text="🔎 Добрать OSINT (~$0.003)", callback_data=f"vid:osint:{job_id}")]]
             ),
             [
                 InlineKeyboardButton(text="🔄 Другой угол", callback_data=f"vid:angle:{job_id}"),
@@ -1657,10 +1652,11 @@ def _build_scene_voiceover_breakdown(
             get_spoken_word_budget as _get_sw_bud,
         )
 
-        bud_cfg = _get_sw_bud(lang_norm, bud_key)
+        pver_b = str(sc.get("prompt_version") or "")
+        bud_cfg = _get_sw_bud(lang_norm, bud_key, pver_b)
         s1_hi = int(bud_cfg["scene1_hard"][1])
         bd_hi = int(bud_cfg["body_hard"][1])
-        eval_rows = _eval_sb(vo, beats, lang=lang_norm, n_scenes=bud_key) if beats else []
+        eval_rows = _eval_sb(vo, beats, lang=lang_norm, n_scenes=bud_key, prompt_version=pver_b) if beats else []
     except Exception:
         _est_swc_b = lambda txt, lang="ru": len(str(txt or "").split())  # noqa: E731
         s1_hi = 11 if lang_norm == "en" else 9
@@ -1927,11 +1923,11 @@ def _resolve_job_prompt_version(job_id: int, *, existing: str = "", n_scenes: in
                 return "v4_director_intrigue"
             if n_scenes == 6 and ex_s == "v3_director":
                 return "v3_story6_arc"
-            if n_scenes == 4 and ex_s == "v3_story6_arc":
+            if n_scenes == 4 and ex_s in ("v3_story6_arc", "v6_1_essence"):
                 return "v3_director"
             return ex_s
         base = os.environ.get("SCRIPT_PROMPT_VERSION", "").strip() or (
-            "v3_story6_arc" if n_scenes == 6 else "v3_director"
+            (os.environ.get("SCRIPT_PROMPT_VERSION_6", "").strip() or "v6_1_essence") if n_scenes == 6 else "v3_director"
         )
         if os.environ.get("SCRIPT_AB_SPLIT", "").strip().lower() in ("1", "true", "yes", "on"):
             return f"{base}_{'b' if (int(job_id) % 2) == 1 else 'a'}"[:64]
