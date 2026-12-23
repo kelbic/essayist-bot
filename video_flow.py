@@ -1285,15 +1285,16 @@ def _kb_script_edit(
             )
         )
     )
+    # Только слабый источник: на обычной карточке лишняя кнопка, а дословный авторский текст поиск переписал бы целиком
+    needs_osint = (
+        isinstance(script, dict)
+        and script.get("source") != "literal"
+        and (script.get("visual_fit") == "low" or bool(script.get("teaser_without_outcome")))
+    )
     rows.extend(
         [
             [InlineKeyboardButton(text=prev_btn_txt, callback_data=f"vid:prev:{job_id}")],
-            # Дословный авторский текст поиск не дополняет, а переписывает целиком: там кнопки нет
-            *(
-                []
-                if isinstance(script, dict) and script.get("source") == "literal"
-                else [[InlineKeyboardButton(text="🔎 Добрать OSINT (~$0.003)", callback_data=f"vid:osint:{job_id}")]]
-            ),
+            *([[InlineKeyboardButton(text="🔎 Добрать OSINT (~$0.003)", callback_data=f"vid:osint:{job_id}")]] if needs_osint else []),
             [
                 InlineKeyboardButton(text="🔄 Другой угол", callback_data=f"vid:angle:{job_id}"),
                 InlineKeyboardButton(text="📝 Конвертировать в эссе", callback_data=f"vid:essay:{job_id}"),
@@ -1923,11 +1924,11 @@ def _resolve_job_prompt_version(job_id: int, *, existing: str = "", n_scenes: in
                 return "v4_director_intrigue"
             if n_scenes == 6 and ex_s == "v3_director":
                 return "v3_story6_arc"
-            if n_scenes == 4 and ex_s in ("v3_story6_arc", "v6_1_essence"):
+            if n_scenes == 4 and ex_s in ("v3_story6_arc", "v6_1_essence", "v6_2_essence"):
                 return "v3_director"
             return ex_s
         base = os.environ.get("SCRIPT_PROMPT_VERSION", "").strip() or (
-            (os.environ.get("SCRIPT_PROMPT_VERSION_6", "").strip() or "v6_1_essence") if n_scenes == 6 else "v3_director"
+            (os.environ.get("SCRIPT_PROMPT_VERSION_6", "").strip() or "v6_2_essence") if n_scenes == 6 else "v3_director"
         )
         if os.environ.get("SCRIPT_AB_SPLIT", "").strip().lower() in ("1", "true", "yes", "on"):
             return f"{base}_{'b' if (int(job_id) % 2) == 1 else 'a'}"[:64]

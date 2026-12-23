@@ -111,9 +111,12 @@ def test_card_flags_placeholder_props() -> None:
     assert "Кадры-заглушки" not in vf._format_script_card(1, SCRIPT)
 
 
-def test_osint_button_is_always_on_script_card_in_its_own_row() -> None:
-    for script in (SCRIPT, {**SCRIPT, "visual_fit": "high", "fact_grounding": {"ok": True}}, None):
-        rows = vf._kb_script_edit(7, script=script).inline_keyboard
-        assert [len(r) for r in rows if any(b.callback_data == "vid:osint:7" for b in r)] == [1]
-    literal = vf._kb_script_edit(7, script={**SCRIPT, "source": "literal"}).inline_keyboard
-    assert not any(b.callback_data == "vid:osint:7" for r in literal for b in r)
+def test_osint_button_only_on_weak_source_cards() -> None:
+    def shown(**over: object) -> bool:
+        rows = vf._kb_script_edit(7, script={**SCRIPT, "visual_fit": "high", "teaser_without_outcome": False, **over}).inline_keyboard
+        return any(b.callback_data == "vid:osint:7" for r in rows for b in r)
+
+    assert shown(visual_fit="low") and shown(teaser_without_outcome=True)
+    assert not shown() and not shown(visual_fit="medium", fact_grounding={"ungrounded_numbers": ["7"]})
+    # Дословный авторский текст поиск переписал бы целиком
+    assert not shown(visual_fit="low", source="literal")
