@@ -59,9 +59,6 @@ WORKER_PYTHON = Path(os.environ.get("VIDEO_WORKER_PYTHON", "/root/twidgest-bot/v
 WORKER_SCRIPT = Path(os.environ.get("VIDEO_WORKER_SCRIPT", str(TWIDGEST_ROOT / "scripts" / "essayist_video_worker.py")))
 # Мягкий запасной подклад, когда в `twidgest-bot/data/music/` нет треков (дБ относительно голоса)
 PAD_REL_DB = -20.0
-# Микро-пауза речи на границе сцен и перед финальной развязкой (как `ct.SCENE_BREATH_S` / `FINAL_SCENE_BREATH_S`)
-SCENE_BREATH_S = 0.20
-FINAL_SCENE_BREATH_S = 0.265
 VIDEO_ENV_FILE = Path(os.environ.get("VIDEO_ENV_FILE", "/etc/essayist-video.env"))
 VIDEO_JOBS_DIR = Path(os.environ.get("ESSBOT_VIDEO_JOBS_DIR", "/root/essayist-bot/video_jobs"))
 
@@ -5515,13 +5512,7 @@ class VideoFlowContext:
                         if old_s and clip_p.is_file():
                             veo_s = float(old_s.get("veo_seconds") or 4.0)
                             est_new_s = max(1.2, (float(new_wcs[ed_idx - 1]) / wps_est)) if (ed_idx - 1) < len(new_wcs) else veo_s
-                            # Микро-пауза перед следующей сценой удлиняет слот, но оживлять её клипом не нужно
-                            pause_s = (
-                                0.0
-                                if ed_idx >= len(new_wcs)
-                                else FINAL_SCENE_BREATH_S if ed_idx == len(new_wcs) - 1 else SCENE_BREATH_S
-                            )
-                            if est_new_s > veo_s * 1.15 + pause_s or est_new_s + pause_s < veo_s * 0.65:
+                            if est_new_s > veo_s * 1.15 or est_new_s < veo_s * 0.65:
                                 try:
                                     clip_p.unlink()
                                     invalidated_i2v.append(ed_idx)

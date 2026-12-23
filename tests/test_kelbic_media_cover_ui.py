@@ -226,9 +226,9 @@ def test_paid_presets_skip_media_scenes(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("words,kept", [(11, True), (12, False)])
-async def test_cached_i2v_clip_tolerates_scene_breath(tmp_path: Path, words: int, kept: bool) -> None:
-    """4-секундный клип покрывает 4.6с речи; 11 слов (5.0с) влезают только с учётом микро-паузы 0.2с и запаса."""
+@pytest.mark.parametrize("words,kept", [(10, True), (11, False)])
+async def test_cached_i2v_clip_kept_only_within_stretch(tmp_path: Path, words: int, kept: bool) -> None:
+    """Клип 4.18с растягивается до 4.8с речи: 10 слов (4.5с) влезают, 11 слов (5.0с) уже нет."""
     st, bot, _runner, ctx, _jid, wd = await _setup(tmp_path)
     veo_s = 4.18
     (wd / "story_data.json").write_text(
@@ -237,6 +237,6 @@ async def test_cached_i2v_clip_tolerates_scene_breath(tmp_path: Path, words: int
     clip = wd / "veo_clips" / "clip_02.mp4"
     clip.parent.mkdir()
     clip.write_bytes(b"clip")
-    assert veo_s * 1.15 < 11 / 2.2 <= veo_s * 1.15 + vf.SCENE_BREATH_S < 12 / 2.2
+    assert 10 / 2.2 < veo_s * 1.15 < 11 / 2.2
     await _say(ctx, bot, "Сцена 2: " + " ".join(["слово"] * (words - 1) + ["конец."]))
     assert clip.exists() is kept
