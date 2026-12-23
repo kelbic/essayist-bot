@@ -69,7 +69,27 @@ SHORT_SOURCE_ENRICH_MAX_WORDS = 50
 DEFAULT_TTS_MODEL = "eleven_multilingual_v2"
 FALLBACK_TTS_MODEL = "eleven_v4"
 DEFAULT_VIDEO_TESTER_USERNAMES: tuple[str, ...] = ("pavelmosk", "gi14n")
-_ACTIVE_NB_THEMES: tuple[str, ...] = ("cinema", "cartoon", "true_crime")
+# Шаблоны, у которых кадры рисует Nano Banana: значок, полное название, глагол и название кадров (2–4 / 5+)
+_NB_THEME_TEXT: dict[str, tuple[str, str, str, str, str]] = {
+    "cinema": ("🎬", "Кино · 35mm", "снимаю", "кино-кадра", "кино-кадров"),
+    "cartoon": ("🎨", "Мульт · бумага", "рисую", "кадра", "кадров"),
+    "true_crime": ("🕵️", "True Crime · архивный нуар", "снимаю", "нуар-кадра", "нуар-кадров"),
+    "cartoon_35mm": ("🎞", "Мульт 35мм · рисунок с киношным светом", "рисую", "кадра", "кадров"),
+    "apocalypse": ("🌋", "Апокалипсис · 35mm", "снимаю", "мрачного кадра", "мрачных кадров"),
+}
+_ACTIVE_NB_THEMES: tuple[str, ...] = tuple(_NB_THEME_TEXT)
+_THEME_NAMES: dict[str, str] = {
+    "three3d": "🧊 3D Док",
+    "paper": "📄 Бумага",
+    "cinema": "🎬 Кино",
+    "true_crime": "🕵️ True Crime",
+    "story": "🎭 Сюжет",
+    "cartoon": "🎨 Мульт",
+    "cartoon_35mm": "🎞 Мульт 35мм",
+    "apocalypse": "🌋 Апокалипсис",
+    "dark": "🌌 Тёмный",
+}
+_NB_THEME_LIST = ", ".join(_THEME_NAMES[t] for t in _ACTIVE_NB_THEMES)
 DEFAULT_TESTER_DAILY_VIDEO_CAP = 10
 DEFAULT_TESTER_DAILY_NANOBANANA_CAP = 40
 DEFAULT_TESTER_DAILY_I2V_RENDERS_CAP = 20
@@ -322,24 +342,11 @@ def _is_live_cartoon_fal_enabled() -> bool:
 
 def _norm_theme(theme: Any) -> str:
     t = str(theme or "dark").strip().lower()
-    return t if t in ("dark", "paper", "cinema", "story", "cartoon", "three3d", "true_crime") else "dark"
+    return t if t in _THEME_NAMES else "dark"
 
 
 def _theme_badge(theme: Any) -> str:
-    t = _norm_theme(theme)
-    if t == "three3d":
-        return "🧊 3D Док"
-    if t == "paper":
-        return "📄 Бумага"
-    if t == "cinema":
-        return "🎬 Кино"
-    if t == "true_crime":
-        return "🕵️ True Crime"
-    if t == "story":
-        return "🎭 Сюжет"
-    if t == "cartoon":
-        return "🎨 Мульт"
-    return "🌌 Тёмный"
+    return _THEME_NAMES[_norm_theme(theme)]
 
 
 def _ensure_twidgest_on_sys_path() -> None:
@@ -723,6 +730,8 @@ _THEME_PALETTES: dict[str, dict[str, str]] = {
         "ink": "#eef7ff",
     },
 }
+_THEME_PALETTES["cartoon_35mm"] = _THEME_PALETTES["cinema"]
+_THEME_PALETTES["apocalypse"] = _THEME_PALETTES["true_crime"]
 
 
 def _apply_theme_to_script(script: dict[str, Any] | None, new_theme: str) -> dict[str, Any]:
@@ -817,7 +826,7 @@ def _format_choose_lang_card(job_id: int, source_text: str) -> str:
         f"<i>{html.escape(_safe_excerpt(source_text or '[фото]', 200))}</i>\n\n"
         f"Сначала выберем язык и длину ролика (<b>⚡ ~20с</b> или <b>📖 ~33с</b>), "
         f"а затем напишем сценарий. Визуальный шаблон "
-        f"(<b>🎬 Кино</b>, <b>🎨 Мульт</b> или <b>🕵️ True Crime</b>) "
+        f"(<b>{_NB_THEME_LIST}</b>) "
         f"можно переключать прямо на карточке сценария."
     )
 
@@ -1108,7 +1117,11 @@ _TEMPLATE_BASE_ROWS: tuple[tuple[tuple[str, str], ...], ...] = (
         ("cartoon", "🎨 Мульт"),
     ),
     (
+        ("cartoon_35mm", "🎞 Мульт 35мм"),
         ("true_crime", "🕵️ True Crime"),
+    ),
+    (
+        ("apocalypse", "🌋 Апокалипсис"),
     ),
 )
 
@@ -1123,29 +1136,16 @@ def _estimate_template_cost_tails(script: dict[str, Any] | None = None) -> dict[
     default_tts_usd = 0.06 if def_scenes == 6 else 0.04
     tts_usd = max(0.03, round((len(vo) / 1000.0) * 0.11, 2)) if vo else default_tts_usd
     n_frames = max(3, min(6, len(beats) or def_scenes))
-    n_cartoon = n_frames
-    n_cinema = n_frames
-    n_tc = n_frames
-    kf_cartoon_usd = n_cartoon * 0.0398
-    kf_cinema_usd = n_cinema * 0.0398
-    kf_tc_usd = n_tc * 0.0398
+    kf_usd = n_frames * 0.0398
+    nb_tails = (f" (~${tts_usd + kf_usd:.2f})", f" (~${kf_usd:.2f})")
 
     tts_lbl = f" (~${tts_usd:.2f})"
-    cin_full = f" (~${tts_usd + kf_cinema_usd:.2f})"
-    cin_rb = f" (~${kf_cinema_usd:.2f})"
-    car_noveo_full = tts_usd + kf_cartoon_usd
-    car_full = f" (~${car_noveo_full:.2f})"
-    car_rb = f" (~${kf_cartoon_usd:.2f})"
-    tc_full = f" (~${tts_usd + kf_tc_usd:.2f})"
-    tc_rb = f" (~${kf_tc_usd:.2f})"
     return {
         "paper": (tts_lbl, " ($0)"),
         "dark": (tts_lbl, " ($0)"),
         "three3d": (tts_lbl, " ($0)"),
         "story": (tts_lbl, " ($0)"),
-        "cinema": (cin_full, cin_rb),
-        "cartoon": (car_full, car_rb),
-        "true_crime": (tc_full, tc_rb),
+        **{t: nb_tails for t in _ACTIVE_NB_THEMES},
     }
 
 
@@ -1241,39 +1241,14 @@ def _kb_script_edit(
             ]
         )
     n_frames_btn = max(3, min(6, len(beats_list) or cur_scenes))
-    n_car = n_frames_btn
-    n_cin = n_frames_btn
-    n_tc = n_frames_btn
     vo_s = str(
         (script or {}).get("voiceover_en")
         if str((script or {}).get("lang") or "ru").strip().lower() == "en"
         else ((script or {}).get("voiceover_ru") or (script or {}).get("voiceover_en") or "")
     ).strip()
     tts_est = max(0.03, round((len(vo_s) / 1000.0) * 0.11, 2)) if vo_s else (0.06 if cur_scenes == 6 else 0.04)
-    car_word = "кадра" if n_car in (3, 4) else "кадров"
-    cin_word = "кино-кадра" if n_cin in (3, 4) else "кино-кадров"
-    tc_word = "нуар-кадра" if n_tc in (3, 4) else "нуар-кадров"
-    prev_btn_txt = (
-        f"🧊 Озвучка + 3D-превью (~${tts_est:.2f})"
-        if cur_theme == "three3d"
-        else (
-            f"🕵️ Озвучка + {n_tc} {tc_word} (~${tts_est + n_tc * 0.0398:.2f})"
-            if cur_theme == "true_crime"
-            else (
-                f"🎨 Озвучка + {n_car} {car_word} (~${tts_est + n_car * 0.0398:.2f})"
-                if cur_theme == "cartoon"
-                else (
-                    f"🎬 Озвучка + {n_cin} {cin_word} (~${tts_est + n_cin * 0.0398:.2f})"
-                    if cur_theme == "cinema"
-                    else (
-                        f"🎭 Озвучка + Сюжет Opus (~${tts_est:.2f})"
-                        if cur_theme == "story"
-                        else f"🎙 Озвучка + 12 кадров (~${tts_est:.2f})"
-                    )
-                )
-            )
-        )
-    )
+    icon, _name, _verb, few_w, many_w = _NB_THEME_TEXT[cur_theme]  # выше тема уже приведена к одной из активных
+    prev_btn_txt = f"{icon} Озвучка + {n_frames_btn} {few_w if n_frames_btn in (3, 4) else many_w} (~${tts_est + n_frames_btn * 0.0398:.2f})"
     # Только слабый источник: на обычной карточке лишняя кнопка, а дословный авторский текст поиск переписал бы целиком
     needs_osint = (
         isinstance(script, dict)
@@ -2596,16 +2571,12 @@ class VideoFlowContext:
                     total_nb_frames = max(3, min(5 if pre_t_p == "cinema" else 6, len(beats_p) or 4))
                     need_nb = total_nb_frames
                     if bool(pre_sc_p.get("preserve_cached_keyframes")) and pre_job_p.work_dir:
-                        kf_dir_p = Path(pre_job_p.work_dir) / "keyframes"
-                        if kf_dir_p.is_dir():
-                            pfx_p = "cinema" if pre_t_p in ("cinema", "true_crime") else "kf"
-                            cached_on_disk = sum(
-                                1
-                                for idx_k in range(1, total_nb_frames + 1)
-                                if (kf_dir_p / f"{pfx_p}_{idx_k:02d}.jpg").is_file()
-                                or (kf_dir_p / f"kf_{idx_k:02d}.jpg").is_file()
-                            )
-                            need_nb = max(0, total_nb_frames - cached_on_disk)
+                        preset_p = _get_image_backend().get_style_preset(pre_t_p)
+                        kf_dir_p = Path(pre_job_p.work_dir) / preset_p["keyframes_subdir"]
+                        cached_on_disk = sum(
+                            (kf_dir_p / f"{preset_p['frame_prefix']}_{idx_k:02d}.jpg").is_file() for idx_k in range(1, total_nb_frames + 1)
+                        )
+                        need_nb = max(0, total_nb_frames - cached_on_disk)
                     usage_p = await self.st.get_tester_daily_usage(pre_job_p.user_id)
                     used_nb = int(usage_p["scenes_used"])
                     if need_nb > 0 and used_nb + need_nb > nb_cap:
@@ -2647,44 +2618,26 @@ class VideoFlowContext:
         wd = Path(job.work_dir)
         job_lang = "en" if str(getattr(job, "lang", "") or script.get("lang") or "ru").strip().lower() == "en" else "ru"
         job_theme = _norm_theme(getattr(job, "theme", "") or script.get("theme") or "dark")
-        is_cartoon = job_theme == "cartoon"
-        is_cinema = job_theme == "cinema"
-        is_true_crime = job_theme == "true_crime"
+        is_nb = job_theme in _ACTIVE_NB_THEMES
         is_story = job_theme == "story"
         live_flux = (
             _is_live_cartoon_fal_enabled()
-            if (is_cartoon or is_cinema or is_true_crime)
+            if is_nb
             else (False if is_story else (_is_live_flux_enabled() and self.enable_flux))
         )
         sp = script.get("stage_plan") if isinstance(script.get("stage_plan"), dict) else {}
         zone_cnt = max(4, min(5, len(sp.get("zones") or [])))
-        est_flux = 0 if is_story else (len(script.get("beats") or []) if (is_cartoon or is_cinema or is_true_crime) else (zone_cnt if self.enable_flux else 0))
+        est_flux = 0 if is_story else (len(script.get("beats") or []) if is_nb else (zone_cnt if self.enable_flux else 0))
         mq_cnt = len([q for q in (script.get("media_queries") or []) if str(q or "").strip()])
         pgen_voice_key = _resolve_job_voice_key(job, script, theme=job_theme)
         n_nb_kf = max(3, min(6, est_flux or 4))
         kf_usd_est = n_nb_kf * 0.0398
-        if is_cartoon:
-            kf_lbl = "milestone-кадра" if n_nb_kf in (3, 4) else "milestone-кадров"
+        if is_nb:
+            icon, look_name, verb, few_w, many_w = _NB_THEME_TEXT[job_theme]
             await bot.send_message(
                 chat_id,
-                f"🎨 Видео #{job_id} (<b>Мульт · бумага</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'} и рисую {n_nb_kf} {kf_lbl} через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
-                parse_mode="HTML",
-            )
-        elif is_cinema:
-            kf_lbl = "кино-кадра" if n_nb_kf in (3, 4) else "кино-кадров"
-            await bot.send_message(
-                chat_id,
-                f"🎬 Видео #{job_id} (<b>Кино · 35mm</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'} и снимаю {n_nb_kf} {kf_lbl} 9:16 через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
-                parse_mode="HTML",
-            )
-        elif is_true_crime:
-            kf_lbl = "нуар-кадра" if n_nb_kf in (3, 4) else "нуар-кадров"
-            await bot.send_message(
-                chat_id,
-                f"🕵️ Видео #{job_id} (<b>True Crime · архивный нуар</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'} и снимаю {n_nb_kf} {kf_lbl} 9:16 через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
+                f"{icon} Видео #{job_id} (<b>{look_name}</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
+                f"{'' if live else ' [MOCK $0]'} и {verb} {n_nb_kf} {few_w if n_nb_kf in (3, 4) else many_w} 9:16 через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
                 parse_mode="HTML",
             )
         elif is_story:
@@ -3357,10 +3310,11 @@ class VideoFlowContext:
                         )
                     return
 
-                # WP1: Изолированный VLM-критик контакт-листа (для `cartoon`, `cinema`, `true_crime` без Chromium repair!)
+                # WP1: Изолированный VLM-критик контакт-листа (для `_ACTIVE_NB_THEMES` без Chromium repair!)
                 is_cartoon_prev = (
                     _norm_theme(getattr(job, "theme", "dark")) in _ACTIVE_NB_THEMES
-                    or str(meta.get("scene_source") or "") in ("cartoon_flux", "cinema_nano_banana", "true_crime_nano_banana")
+                    or str(meta.get("scene_source") or "").endswith("_nano_banana")
+                    or meta.get("scene_source") == "cartoon_flux"
                 )
                 vlm_final_fail = False
                 vlm_final_issues: list[str] = []
@@ -3728,7 +3682,7 @@ class VideoFlowContext:
                 "\n<i>📎 В сцену 2 ($0.00): <code>Медиа 2</code> · вернуть ИИ-кадр: <code>ИИ 2</code></i>"
             )
         if is_nb_cur:
-            head_em = "🕵️" if job_theme_cur == "true_crime" else ("🎬" if job_theme_cur == "cinema" else "🎨")
+            head_em = _NB_THEME_TEXT[job_theme_cur][0]
             i2v_cap_line = (
                 f"\n• I2V: все {c_shots - n_cards_cur}/{c_shots} (<b>+${veo_est:.2f}</b>) · ритм {rhythm_k}/{c_shots} (<b>+${rhythm_est:.2f}</b>)"
                 if allow_i2v_cur
@@ -5412,7 +5366,7 @@ class VideoFlowContext:
         """`Медиа N` ставит в сцену карточку реального медиа источника, `ИИ N` возвращает кадр Nano Banana."""
         theme = _norm_theme(getattr(job, "theme", "") or script.get("theme") or "cartoon")
         if theme not in _ACTIVE_NB_THEMES:
-            await message.answer("ℹ️ Команды «Медиа N» и «ИИ N» работают в шаблонах Кино, Мульт и True Crime.")
+            await message.answer("ℹ️ Команды «Медиа N» и «ИИ N» работают в шаблонах " + _NB_THEME_LIST + ".")
             return
         if any(mode == "source" for _, mode in commands) and _load_evidence_media(job) is None:
             await message.answer(
@@ -5583,7 +5537,7 @@ class VideoFlowContext:
             if job.work_dir:
                 wd_p = Path(job.work_dir)
                 if wd_p.is_dir():
-                    kf_dir_v = wd_p / "keyframes"
+                    kf_dir_v = wd_p / _get_image_backend().get_style_preset(new_script.get("theme"))["keyframes_subdir"]
                     had_cached_keyframes = bool(kf_dir_v.is_dir() and any(kf_dir_v.glob("*.jpg")))
                     if not had_cached_keyframes:
                         new_script.pop("preserve_cached_keyframes", None)
@@ -6216,7 +6170,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if len(parts) >= 4 and parts[3].strip():
                 raw_target = parts[3].strip().lower()
                 if raw_target not in _ACTIVE_NB_THEMES:
-                    await cq.answer("Доступны шаблоны 🎬 Кино, 🎨 Мульт и 🕵️ True Crime", show_alert=True)
+                    await cq.answer(f"Доступны шаблоны: {_NB_THEME_LIST}", show_alert=True)
                     return
                 new_theme = raw_target
             else:

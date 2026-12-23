@@ -72,7 +72,7 @@ class Draft:
 
 VIDEO_BUSY_STATES = ("scripting", "previewing", "revoicing", "rendering", "dubbing_en")
 VIDEO_EDITABLE_STATES = ("script_edit", "preview_ready", "needs_source_text")
-_ALLOWED_VIDEO_THEMES = ("dark", "paper", "cinema", "story", "cartoon", "three3d", "true_crime")
+_ALLOWED_VIDEO_THEMES = ("dark", "paper", "cinema", "story", "cartoon", "three3d", "true_crime", "cartoon_35mm", "apocalypse")
 
 
 def extract_concept_passport_dict(script_json: dict | None) -> dict[str, str]:
@@ -1455,7 +1455,7 @@ class Store:
 
         motion_mode = str(ov.get("motion_mode") or "").strip().lower()
         if not motion_mode:
-            nb_themes = {"cartoon", "cinema", "true_crime"}
+            nb_themes = {"cartoon", "cinema", "true_crime", "cartoon_35mm", "apocalypse"}
             mp4_name = Path(job.mp4_path).name if job.mp4_path else ""
             sd_mode = ""
             sd_shots = scenes_count
