@@ -361,39 +361,28 @@ def _apply_script_variant(script: dict[str, Any], variant_index: int) -> dict[st
     return apply_script_variant(script, variant_index)
 
 
-def _parse_visual_frame_edits(raw_text: str) -> list[tuple[int, str]]:
-    """Распознаёт явные правки КАРТИНКИ сцены (`Кадр 2: ...`, `Визуал 1: ...`, `Frame 3: ...`), требующие перерисовки Nano Banana."""
+def _manual_edits() -> Any:
     _ensure_twidgest_on_sys_path()
-    from core.canvas_story_engine import parse_visual_frame_edits  # type: ignore[import-not-found]
-    return parse_visual_frame_edits(raw_text)
+    from core import manual_edits  # type: ignore[import-not-found]
+    return manual_edits
 
 
-def _parse_scene_voiceover_edits(raw_text: str) -> list[tuple[int, str]]:
-    """Распознаёт точечные и пакетные правки ТЕКСТА озвучки сцен (`Сцена 1: ...\\nСцена 2: ...`, `S1: ...`, `1: ...`)."""
-    _ensure_twidgest_on_sys_path()
-    from core.canvas_story_engine import parse_scene_voiceover_edits  # type: ignore[import-not-found]
-    return parse_scene_voiceover_edits(raw_text)
+def _scene_nums(nums: list[int]) -> str:
+    return ", ".join(f"#{n}" for n in nums)
 
 
-def _apply_scene_voiceover_edits(script: dict[str, Any], edits: list[tuple[int, str]]) -> tuple[dict[str, Any], list[int]]:
-    """Обновляет ТОЛЬКО текст озвучки указанных сцен (`$0.00` картинок, сохраняет кэш PNG/JPG Nano Banana) и пересчитывает `SPOKEN_WORD_BUDGETS`."""
-    _ensure_twidgest_on_sys_path()
-    from core.canvas_story_engine import apply_scene_voiceover_edits  # type: ignore[import-not-found]
-    return apply_scene_voiceover_edits(script, edits)
-
-
-def _parse_scene_beat_edits(raw_text: str) -> list[tuple[int, str]]:
-    """Распознаёт прямые правки визуала сцен (legacy-обёртка `core.canvas_story_engine.parse_scene_beat_edits`)."""
-    _ensure_twidgest_on_sys_path()
-    from core.canvas_story_engine import parse_scene_beat_edits  # type: ignore[import-not-found]
-    return parse_scene_beat_edits(raw_text)
-
-
-def _apply_scene_beat_edits(script: dict[str, Any], edits: list[tuple[int, str]]) -> tuple[dict[str, Any], list[int]]:
-    """Точечно обновляет `visual` указанных сцен в `script_json` за `$0.00` без изменения озвучки."""
-    _ensure_twidgest_on_sys_path()
-    from core.canvas_story_engine import apply_scene_beat_edits  # type: ignore[import-not-found]
-    return apply_scene_beat_edits(script, edits)
+def _edit_result_note(changes: dict[str, Any]) -> str:
+    """Что на самом деле изменила правка; пустая правка называется пустой (#133)."""
+    parts = [f"{label} {_scene_nums(changes[key])}" for key, label in (("text", "текст сцен"), ("frames", "описание кадров")) if changes.get(key)]
+    if parts:
+        return f"✅ Изменил: <b>{' · '.join(parts)}</b>"
+    other = "; ".join(changes.get("other") or [])
+    return (
+        "⚠️ <b>Изменения не применились (текст и кадры остались прежними)</b>"
+        + (f"\nПоменялось только: {html.escape(other)}." if other else "")
+        + "\n<i>Точно сработает так: <code>Сцена 6: новый текст</code> или <code>Кадр 2: что в кадре</code>. "
+        "Можно прислать блок «План кадров» или «Посценовая озвучка» из карточки со своими правками.</i>"
+    )
 
 
 def _parse_scene_media_commands(raw_text: str) -> list[tuple[int, str]]:
@@ -1801,7 +1790,7 @@ def _format_script_card(
     elif claim_st_card == "author_only":
         unf_line += "\n⚠️ <b>Достоверность:</b> <code>author_only</code> (один автор без независимой верификации — подача с оговоркой)"
     if bool(script.get("preserve_cached_keyframes")):
-        unf_line += "\n🖼 <b>Кэш кадров:</b> готовые иллюстрации Nano Banana сохранены (<b>$0.00</b> на картинки при пересинтезе озвучки)"
+        unf_line += "\n🖼 <b>Кэш кадров:</b> готовые иллюстрации Nano Banana сохранены (<b>$0.00</b>), перерисуются только кадры с новым описанием"
     cliches = [str(c) for c in (script.get("cliche_warnings") or []) if c]
     cliche_line = (
         f"\n⚠️ <i>Замечены штампы ({html.escape(', '.join(cliches[:2])[:100])}) — можно нажать «🔄 Другой угол» или поправить ответом.</i>"
@@ -1904,6 +1893,7 @@ def _format_script_card(
         + "\n\n<i>Как поправить прямо в чате:\n"
           "• Текст сцен ($0 кадры): <code>Сцена 1: ...\\nСцена 2: ...</code> (или <code>S1: ...</code>)\n"
           "• Перерисовать картинку (~$0.04, $0 TTS): <code>Кадр 2: Крупный план сургучной печати</code>\n"
+          "• Можно вернуть сюда блок «План кадров» или «Посценовая озвучка» со своими правками ($0).\n"
           "• Дословная озвучка: <code>Текст: ...</code> · Общая правка: просто напиши текстом.</i>"
     )
 
@@ -2563,9 +2553,11 @@ class VideoFlowContext:
                 return
             unf_meta = res.get("unfurl") if isinstance(res.get("unfurl"), dict) else {}
             unf_summary = str(unf_meta.get("summary") or "") if unf_meta.get("unfurled_count") else ""
+            edit_changes = res.get("edit_changes")
             sent = await bot.send_message(
                 chat_id,
-                _format_script_card(
+                (f"{_edit_result_note(edit_changes)}\n\n" if isinstance(edit_changes, dict) else "")
+                + _format_script_card(
                     job_id,
                     script,
                     assets_count=len(merged_media),
@@ -5505,17 +5497,35 @@ class VideoFlowContext:
             await self._apply_scene_media_commands(message, job, script, media_cmds)
             return
 
-        # 1a. Явная правка КАРТИНКИ конкретных сцен (`Кадр 2: ...` / `Визуал 2: ...`, перерисовка только этих PNG за ~$0.04, $0.00 TTS!)
-        visual_edits = _parse_visual_frame_edits(raw_text)
-        if visual_edits and isinstance(script.get("beats"), list) and script["beats"]:
+        # 1a. Точные правки без модели: `Сцена N:`, `Кадр N:` и блоки, скопированные из карточки
+        manual = _manual_edits().parse_manual_edits(raw_text)
+        changes: dict[str, list[int]] = {}
+        new_script = script
+        if manual is not None and isinstance(script.get("beats"), list) and script["beats"]:
             try:
-                new_script, edited_nums = _apply_scene_beat_edits(script, visual_edits)
+                new_script, changes = _manual_edits().apply_manual_edits(script, manual)
             except IndexError as exc:
                 await message.answer(
-                    f"⚠️ {html.escape(str(exc))}. Напиши, например: <code>Кадр 1: ...</code>",
+                    f"⚠️ {html.escape(str(exc))}. Напиши, например: <code>Сцена 1: ...</code> или <code>Кадр 1: ...</code>",
                     parse_mode="HTML",
                 )
                 return
+            # Просьбу рядом с правкой текста выполнит модель. Рядом с описанными кадрами — нет: она бы их переписала
+            request = "" if manual.frames else manual.request
+            skipped = " ".join(filter(None, (manual.lead, "" if request else manual.request)))
+            if skipped:
+                await message.answer(f"ℹ️ Беру только сами правки. Отдельно не выполнял: «{html.escape(skipped[:200])}»", parse_mode="HTML")
+            if not any(changes.values()):
+                if not request:
+                    await message.answer(_edit_result_note(changes), parse_mode="HTML")
+                    return
+                raw_text = request
+        else:
+            request = ""
+
+        # Изменились только кадры или заголовки (перерисовка только этих PNG за ~$0.04, $0.00 TTS!)
+        if any(changes.values()) and not changes["text"]:
+            edited_nums = changes["frames"]
             _new_rev, new_ov_json = _bump_card_rev_overrides(job)
             saved = await self.st.update_video_job_if_state(
                 job.id,
@@ -5535,7 +5545,14 @@ class VideoFlowContext:
                         os.replace(tmp_sp, wd_p / "script.json")
                     except OSError:
                         pass
-            nums_s = ", ".join(f"#{n}" for n in edited_nums)
+            nums_s = _scene_nums(edited_nums)
+            if not edited_nums:
+                what = f"заголовки сцен {_scene_nums(changes['titles'])}"
+                if job.state != "script_edit":
+                    await message.answer(f"✅ Обновил {what} (<b>$0.00</b>).", parse_mode="HTML")
+                    return
+            else:
+                what = f"описание кадра {nums_s}"
             has_cached_voice = bool(job.work_dir and (Path(job.work_dir) / "voice_clean_48k.wav").is_file())
             if job.state in ("preview_ready", "scene_failed", "done") and has_cached_voice:
                 await message.answer(
@@ -5548,7 +5565,7 @@ class VideoFlowContext:
                 )
                 return
             sent = await message.answer(
-                f"✅ Обновил описание кадра {nums_s} (<b>$0.00</b>, озвучка не изменена).\n\n"
+                f"✅ Обновил {what} (<b>$0.00</b>, озвучка не изменена).\n\n"
                 + _format_script_card(job.id, new_script, assets_count=len(job.media_paths())),
                 parse_mode="HTML",
                 reply_markup=_kb_script_edit(job.id, script=new_script),
@@ -5556,18 +5573,10 @@ class VideoFlowContext:
             await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
             return
 
-        # 1b. Точечная и пакетная правка ТЕКСТА озвучки сцен (`Сцена 1: ...\nСцена 2: ...`, `S1: ...`, `1: ...`)
-        #     СОХРАНЯЕТ все готовые PNG/JPG кадры Nano Banana ($0.00 на картинки!), инвалидируя только устаревший TTS/тайминги!
-        vo_scene_edits = _parse_scene_voiceover_edits(raw_text)
-        if vo_scene_edits and isinstance(script.get("beats"), list) and script["beats"]:
-            try:
-                new_script, edited_nums = _apply_scene_voiceover_edits(script, vo_scene_edits)
-            except IndexError as exc:
-                await message.answer(
-                    f"⚠️ {html.escape(str(exc))}. Напиши, например: <code>Сцена 1: ...</code>",
-                    parse_mode="HTML",
-                )
-                return
+        # 1b. Изменился текст озвучки: СОХРАНЯЕТ готовые PNG/JPG кадры Nano Banana ($0.00 на картинки!),
+        #     инвалидируя только устаревший TTS/тайминги; кадры с новым описанием перерисует сборка
+        if changes.get("text"):
+            edited_nums = changes["text"]
 
             had_cached_keyframes = False
             invalidated_i2v: list[int] = []
@@ -5578,6 +5587,8 @@ class VideoFlowContext:
                     had_cached_keyframes = bool(kf_dir_v.is_dir() and any(kf_dir_v.glob("*.jpg")))
                     if not had_cached_keyframes:
                         new_script.pop("preserve_cached_keyframes", None)
+                    for n in changes["frames"]:  # клип снят со старой картинки
+                        (wd_p / "veo_clips" / f"clip_{n:02d}.mp4").unlink(missing_ok=True)
                     # Если были готовые I2V-клипы в `veo_clips`, проверяем: вышла ли оценка длительности изменённой сцены за допуск растяжки `[0.75, 1.15]`
                     old_sd = _try_read_json(wd_p / "story_data.json") or {}
                     old_shots = ((old_sd.get("cartoon_plan") or {}).get("shots") or []) if isinstance(old_sd.get("cartoon_plan"), dict) else []
@@ -5652,9 +5663,19 @@ class VideoFlowContext:
                         force_new_below_media=False,
                     )
 
-            nums_s = ", ".join(f"#{n}" for n in edited_nums)
+            if request:
+                await message.answer(f"✅ Обновил текст озвучки сцен {_scene_nums(edited_nums)} (<b>$0.00</b>). Остальное передаю модели.", parse_mode="HTML")
+                await self.start_script_step(message.bot, message.chat.id, job.id, allowed_from=("script_edit",), edit_instruction=request)
+                return
+            nums_s = _scene_nums(edited_nums)
+            if changes["frames"]:
+                nums_s += f" и описание кадров {_scene_nums(changes['frames'])}"
             kf_note = (
-                " Готовые кадры Nano Banana сохранены в кэше (<b>$0.00</b> на картинки) — нажми кнопку озвучки ниже, чтобы пересобрать только звук и тайминги."
+                (
+                    f" При сборке перерисую только кадры {_scene_nums(changes['frames'])}, остальные возьму готовыми."
+                    if changes["frames"]
+                    else " Готовые кадры Nano Banana сохранены в кэше (<b>$0.00</b> на картинки) — нажми кнопку озвучки ниже, чтобы пересобрать только звук и тайминги."
+                )
                 if (was_post_preview or had_cached_keyframes)
                 else ""
             )
