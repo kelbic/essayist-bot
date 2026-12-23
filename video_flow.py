@@ -348,6 +348,12 @@ def _ensure_twidgest_on_sys_path() -> None:
         sys.path.append(root_s)
 
 
+def _source_gate() -> Any:
+    _ensure_twidgest_on_sys_path()
+    from core import source_gate  # type: ignore[import-not-found]
+    return source_gate
+
+
 def _apply_script_variant(script: dict[str, Any], variant_index: int) -> dict[str, Any]:
     """Мгновенно (`$0.00`, без вызова Opus) переключает активный вариант хука/ракурса в `script_json`."""
     _ensure_twidgest_on_sys_path()
@@ -1283,7 +1289,7 @@ def _kb_script_edit(
     needs_osint_btn = bool(
         fg.get("ungrounded_numbers")
         or fg.get("short_unanchored_expansion")
-        or (isinstance(script, dict) and script.get("low_video_substance"))
+        or (isinstance(script, dict) and (script.get("low_video_substance") or script.get("teaser_without_outcome")))
     )
     rows.extend(
         [
@@ -1811,7 +1817,12 @@ def _format_script_card(
     est_s = max(1, int(round(wc / wps_card + 0.50))) if wc else 0
     dur_note = f" (~{est_s}с)" if est_s else ""
     vfit_warn = ""
-    if vfit == "low":
+    if bool(script.get("teaser_without_outcome")):
+        vfit_warn = (
+            "\n\n⚠️ <b>Тизер без развязки: в источнике нет результата/вывода</b> — "
+            "добери факты кнопкой «🔎 Добрать OSINT» или возьми другой источник."
+        )
+    elif vfit == "low":
         reason_part = f" ({html.escape(vfit_note)})" if vfit_note else ""
         vfit_warn = (
             "\n\n⚠️ <b>Тема-мнение без визуального действия</b> (риск скучных текстовых слайдов)"
@@ -1822,6 +1833,16 @@ def _format_script_card(
             "\n\n⚠️ <b>Мало конкретной фактуры для видео</b> (`low_video_substance`: в источнике нет предметных эпизодов, "
             "шагов механизма или цифр) — лучше добрать фактуру или увести в <b>📝 Эссе</b>."
         )
+    if bool(script.get("osint_no_new_facts")):
+        vfit_warn += "\n\n🔎 <b>OSINT: новых данных сверх исходного поста не найдено</b> — оценка фактуры не повышена."
+    try:
+        _ensure_twidgest_on_sys_path()
+        from core.canvas_story_engine import audit_placeholder_props  # type: ignore[import-not-found]
+        prop_warns = audit_placeholder_props(script)
+    except Exception:
+        prop_warns = []
+    if prop_warns:
+        vfit_warn += f"\n\n🎨 <b>Кадры-заглушки:</b> {html.escape(' · '.join(prop_warns)[:220])}"
     raw_val_warns = list(script.get("pre_preview_warnings") or []) + [
         w for w in (script.get("validation_warnings") or []) if w not in (script.get("pre_preview_warnings") or [])
     ]
@@ -2166,12 +2187,14 @@ class VideoFlowContext:
         src_hash = hashlib.sha256(src.encode("utf-8")).hexdigest()[:16]
         cache_p = wd / "osint_brief.json"
         cached = _try_read_json(cache_p)
-        if cached and cached.get("source_hash") == src_hash and str(cached.get("brief") or "").strip():
-            return str(cached["brief"]).strip()
+        cached_brief = str(cached.get("brief") or "").strip() if cached and cached.get("source_hash") == src_hash else ""
+        if cached_brief and not force_osint:
+            return cached_brief
 
         if not allow_new_search or self.enrich_short_cb is None:
-            return ""
+            return cached_brief
 
+        source_gate = _source_gate()
         has_url = bool(re.search(r"https?://", src))
         text_for_check = src
         if has_url:
@@ -2207,14 +2230,21 @@ class VideoFlowContext:
 
         await bot.send_message(
             chat_id,
-            f"🔎 Видео #{job.id}: короткий пост ({wc} слов, якорь: <code>{gate_reason}</code>) — добираю проверенную фактуру веб-поиском (~$0.003)…",
+            f"🔎 Видео #{job.id}: ищу в вебе факты сверх исходного поста (~$0.003)…"
+            if force_osint
+            else f"🔎 Видео #{job.id}: короткий пост ({wc} слов, якорь: <code>{gate_reason}</code>) — добираю проверенную фактуру веб-поиском (~$0.003)…",
             parse_mode="HTML",
         )
         try:
-            brief, s_cost, s_in, s_out = await self.enrich_short_cb(text_for_check)
+            query = text_for_check
+            if source_gate.is_teaser_without_outcome(text_for_check):
+                query = f"Главный вопрос поиска: какой результат или вывод опубликован по этой проверке?\n\n{text_for_check}"
+            brief, s_cost, s_in, s_out = await self.enrich_short_cb(query)
         except Exception as exc:
             log.warning("Видео #%d: OSINT-обогащение пропущено (%s)", job.id, exc)
-            return ""
+            if force_osint:
+                await bot.send_message(chat_id, f"⚠️ Видео #{job.id}: веб-поиск не сработал, факты не добавлены.")
+            return cached_brief
 
         brief = str(brief or "").strip()
         s_cost_f = float(s_cost or 0.0)
@@ -2234,6 +2264,9 @@ class VideoFlowContext:
             )
             await self.st.add_video_job_cost(job.id, s_cost_f)
 
+        # Повторный поиск без новых фактов не затирает прежнюю справку
+        if cached_brief and not (brief and source_gate.osint_adds_external_facts(brief, text_for_check)):
+            return cached_brief
         if brief:
             wd.mkdir(parents=True, exist_ok=True)
             tmp = cache_p.with_suffix(".json.tmp")
@@ -2247,6 +2280,51 @@ class VideoFlowContext:
             )
             os.replace(tmp, cache_p)
         return brief
+
+    async def _keep_script_without_new_facts(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job: store.VideoJob,
+        wd: Path,
+        osint_brief: str,
+        edit_instruction: str,
+        before: store.VideoJob,
+    ) -> bool:
+        """Поиск ничего не добавил к посту: сценарий остаётся прежним, модель не пересказывает тот же источник ещё раз."""
+        source_gate = _source_gate()
+        script = job.script_dict() or {}
+        if not script or (edit_instruction and not source_gate.is_pure_osint_request(edit_instruction)):
+            return False
+        unf = _try_read_json(wd / "unfurled_source.json") or {}
+        src = str(job.source_text or "").strip()
+        if unf.get("original_text") == src and str(unf.get("enriched_text") or "").strip():
+            src = str(unf["enriched_text"]).strip()
+        if source_gate.osint_adds_external_facts(osint_brief, src):
+            return False
+        source_gate.apply_source_gate(
+            script, src, osint_brief=osint_brief, osint_requested=True, previous_fit=str(script.get("visual_fit") or "")
+        )
+        head = f"🔎 Видео #{job.id}: поиск не дал новых данных сверх исходного поста, сценарий оставил без изменений."
+        if before.state == "preview_ready":
+            # Готовое превью остаётся в силе: переозвучивать нечего
+            await self.st.update_video_job_if_state(
+                job.id, ("scripting",), state="preview_ready", unit_name=before.unit_name, result_path=before.result_path
+            )
+            await bot.send_message(chat_id, head)
+            return True
+        if not await self.st.update_video_job_if_state(
+            job.id, ("scripting",), state="script_edit", unit_name="", script_json=json.dumps(script, ensure_ascii=False)
+        ):
+            return True
+        sent = await bot.send_message(
+            chat_id,
+            f"{head}\n\n" + _format_script_card(job.id, script, assets_count=len(job.media_paths())),
+            parse_mode="HTML",
+            reply_markup=_kb_script_edit(job.id, script=script),
+        )
+        await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
+        return True
 
     async def start_script_step(
         self,
@@ -2316,6 +2394,8 @@ class VideoFlowContext:
             if not job_check or job_check.state != "scripting":
                 return False
             job = job_check
+            if force_osint and await self._keep_script_without_new_facts(bot, chat_id, job, wd, osint_brief, edit_instruction, pre_job_q):
+                return False
 
         job_lang = "en" if str(getattr(job, "lang", "ru") or "ru").strip().lower() == "en" else "ru"
         job_theme = _norm_theme(getattr(job, "theme", "dark") or "dark")
@@ -2350,6 +2430,7 @@ class VideoFlowContext:
             "lang": job_lang,
             "theme": job_theme,
             "osint_brief": osint_brief,
+            "osint_requested": bool(force_osint),
             "angle_hint": angle_hint,
             "edit_instruction": edit_instruction,
             "current_script": cur_sc_for_step or None,
@@ -5631,6 +5712,7 @@ class VideoFlowContext:
             job.id,
             allowed_from=("script_edit", "preview_ready", "scene_failed"),
             edit_instruction=raw_text,
+            force_osint=_source_gate().is_osint_request(raw_text),  # «добери OSINT» текстом — такой же поиск, как по кнопке
         )
 
     async def recover_inflight_jobs(self, bot: Bot) -> list[dict[str, Any]]:
