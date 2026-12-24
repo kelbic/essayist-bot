@@ -14,7 +14,7 @@ from scripts import video_gc
 from test_manual_edits_flow import _script, _setup
 from test_video_flow import ADMIN_ID, _drain_bg
 
-NEW = {"cartoon_35mm": "🎞 Мульт 35мм"}
+NEW = {"cartoon_35mm": "🎞 Мульт 35мм", "apocalypse": "🌋 Апокалипсис"}
 
 
 def _buttons(kb: Any) -> dict[str, str]:
@@ -70,10 +70,11 @@ def test_buttons_with_prices_on_script_card_and_in_picker() -> None:
         assert step1[f"vid:theme:133:{theme}"].startswith(f"{label} (~$")
         same_price = step1["vid:theme:133:cinema"].split("(")[1]
         assert step1[f"vid:theme:133:{theme}"].endswith(same_price)
-    assert picker["vid:theme:133:cartoon_35mm"] == "✅ 🎞 Мульт 35мм" and "vid:theme:133:apocalypse" not in picker
-    rows = [[b.callback_data.rsplit(":", 1)[1] for b in row] for row in vf._kb_theme_picker(133, script=script).inline_keyboard[:2]]
-    assert rows == [["cinema", "cartoon"], ["cartoon_35mm", "true_crime"]]
+    assert picker["vid:theme:133:cartoon_35mm"] == "✅ 🎞 Мульт 35мм" and picker["vid:theme:133:apocalypse"] == "🌋 Апокалипсис (~$0.24)"
+    rows = [[b.callback_data.rsplit(":", 1)[1] for b in row] for row in vf._kb_theme_picker(133, script=script).inline_keyboard[:3]]
+    assert rows == [["cinema", "cartoon"], ["cartoon_35mm", "true_crime"], ["apocalypse"]]
     assert any(t.startswith("🎞 Озвучка + 6 кадров") for t in _buttons(vf._kb_script_edit(133, script={**script, "theme": "cartoon_35mm"})).values())
+    assert any(t.startswith("🌋 Озвучка + 6 мрачных кадров") for t in _buttons(vf._kb_script_edit(133, script={**script, "theme": "apocalypse"})).values())
 
 
 @pytest.mark.asyncio

@@ -75,6 +75,7 @@ _NB_THEME_TEXT: dict[str, tuple[str, str, str, str, str]] = {
     "cartoon": ("🎨", "Мульт · бумага", "рисую", "кадра", "кадров"),
     "true_crime": ("🕵️", "True Crime · архивный нуар", "снимаю", "нуар-кадра", "нуар-кадров"),
     "cartoon_35mm": ("🎞", "Мульт 35мм · рисунок с киношным светом", "рисую", "кадра", "кадров"),
+    "apocalypse": ("🌋", "Апокалипсис · антиутопия 35mm", "снимаю", "мрачного кадра", "мрачных кадров"),
 }
 _ACTIVE_NB_THEMES: tuple[str, ...] = tuple(_NB_THEME_TEXT)
 _THEME_NAMES: dict[str, str] = {
@@ -1118,6 +1119,9 @@ _TEMPLATE_BASE_ROWS: tuple[tuple[tuple[str, str], ...], ...] = (
     (
         ("cartoon_35mm", "🎞 Мульт 35мм"),
         ("true_crime", "🕵️ True Crime"),
+    ),
+    (
+        ("apocalypse", "🌋 Апокалипсис"),
     ),
 )
 
