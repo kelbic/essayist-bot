@@ -6089,6 +6089,21 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             await ctx.st.update_video_job(job_id, state="cancelled", unit_name="")
             if old_unit:
                 await ctx.runner.stop(old_unit)
+            ov_cancel = job.job_overrides()
+            if ov_cancel.get("__pitch_event_key") and hasattr(ctx.st, "record_video_pitch_decision"):
+                try:
+                    raw_bid = str(ov_cancel.get("__pitch_batch_id") or "")
+                    await ctx.st.record_video_pitch_decision(
+                        batch_id=int(raw_bid) if raw_bid.isdigit() else None,
+                        event_key=str(ov_cancel.get("__pitch_event_key") or ""),
+                        decision="rejected",
+                        tweet_id=str(ov_cancel.get("__pitch_tweet_id") or ""),
+                        author=str(ov_cancel.get("__pitch_author") or ""),
+                        url=str(ov_cancel.get("__pitch_url") or ""),
+                        job_id=job_id,
+                    )
+                except Exception:
+                    pass
             await cq.answer("Отменено")
             await _safe_edit_markup(cq.message, f"✖ Задача <b>#{job_id}</b> отменена.", kb=None)
             return
@@ -6676,6 +6691,21 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
         if action == "prev":
             await cq.answer("Запускаю озвучку и 12 кадров…")
             if await ctx.start_preview_step(cq.bot, chat_id, job_id):
+                ov_prev = job.job_overrides()
+                if ov_prev.get("__pitch_event_key") and hasattr(ctx.st, "record_video_pitch_decision"):
+                    try:
+                        raw_bid = str(ov_prev.get("__pitch_batch_id") or "")
+                        await ctx.st.record_video_pitch_decision(
+                            batch_id=int(raw_bid) if raw_bid.isdigit() else None,
+                            event_key=str(ov_prev.get("__pitch_event_key") or ""),
+                            decision="accepted",
+                            tweet_id=str(ov_prev.get("__pitch_tweet_id") or ""),
+                            author=str(ov_prev.get("__pitch_author") or ""),
+                            url=str(ov_prev.get("__pitch_url") or ""),
+                            job_id=job_id,
+                        )
+                    except Exception:
+                        pass
                 await _safe_edit_markup(cq.message, kb=None)
             return
 

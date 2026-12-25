@@ -1074,6 +1074,13 @@ def _read_saved_playbook() -> dict | None:
         return None
 
 
+def load_active_channel_playbook() -> dict | None:
+    doc = _read_saved_playbook()
+    if isinstance(doc, dict) and bool(doc.get("enabled", True)):
+        return doc
+    return None
+
+
 async def refresh_channel_growth_playbook(
     st_obj: store.Store,
     *,
@@ -1480,6 +1487,619 @@ async def cb_vloop(cq: CallbackQuery) -> None:
         return
 
 
+# ---------------------------------------------------------------------------
+# P1-10: 12-часовой Видео-Питчер (`twidgest.db -> Auto-OSINT -> Step-1 HIL`)
+# ---------------------------------------------------------------------------
+
+DEFAULT_VIDEO_PITCH_HOURS = 12
+DEFAULT_VIDEO_PITCH_CHANNEL_ID = 6
+VIDEO_PITCH_TICK_SECONDS = 600
+VIDEO_PITCH_FREQ_CHOICES = (8, 12, 24)
+_CLAIM_STATUS_LINE_RE = re.compile(r"CLAIM_STATUS\s*:\s*(confirmed|author_only|disputed)", re.I)
+
+
+def _load_video_pitch_module():
+    import sys as _sys
+
+    tw_root = str(video_flow.TWIDGEST_ROOT)
+    if tw_root not in _sys.path:
+        _sys.path.insert(0, tw_root)
+    from core import video_pitch_digest as vpd  # type: ignore[import-not-found]
+
+    return vpd
+
+
+def _extract_osint_claim_status(brief: str) -> str:
+    m = _CLAIM_STATUS_LINE_RE.search(brief or "")
+    if m:
+        return m.group(1).lower()
+    return "confirmed" if (brief or "").strip() else ""
+
+
+def _format_video_pitch_digest_card(
+    batch: dict,
+    *,
+    note: str = "",
+) -> tuple[str, InlineKeyboardMarkup]:
+    items = list(batch.get("items") or [])
+    sel_idx = int(batch.get("selected_idx") or 0)
+    bid = int(batch["id"])
+    ch_id = int(batch.get("channel_id") or DEFAULT_VIDEO_PITCH_CHANNEL_ID)
+    pool_sz = int(batch.get("pool_size") or len(items))
+    active_jid = batch.get("active_job_id")
+    osint_st = str(batch.get("osint_status") or "").strip()
+
+    head_lines = [
+        f"🎬 <b>12ч Видео-Дайджест БД #{bid}</b> (Канал #{ch_id} · оценено тем: <b>{pool_sz}</b>)",
+    ]
+    if note:
+        head_lines.append(note)
+    head_lines.append("")
+
+    for idx, it in enumerate(items):
+        is_sel = idx == sel_idx
+        mark = "👉" if is_sel else f"{idx + 1}."
+        author = html.escape(str(it.get("author") or "source"))
+        hl = html.escape(str(it.get("headline_ru") or it.get("text") or "")[:125])
+        trig = html.escape(str(it.get("trigger_label") or ""))
+        likes = int(it.get("likes") or 0)
+        media_chip = " · 🎬MP4" if it.get("has_video") else (f" · 🖼×{it['photo_count']}" if int(it.get("photo_count") or 0) > 0 else "")
+        likes_chip = f" · ❤️{likes}" if likes > 0 else ""
+        url = str(it.get("url") or "").strip()
+        link = f' <a href="{html.escape(url)}">↗</a>' if url.startswith("https://") else ""
+        bold_open, bold_close = ("<b>", "</b>") if is_sel else ("", "")
+        head_lines.append(
+            f"{mark} {bold_open}{hl}{bold_close}{link}\n"
+            f"   <code>@{author}</code>{likes_chip}{media_chip} · <i>{trig}</i>"
+        )
+        if is_sel and it.get("hook_idea_ru"):
+            head_lines.append(f"   💡 <i>Хук: {html.escape(str(it['hook_idea_ru'])[:135])}</i>")
+
+    osint_labels = {
+        "confirmed": "🔎 Авто-OSINT: ✅ <b>confirmed</b> (факты подтверждены веб-источниками)",
+        "author_only": "🔎 Авто-OSINT: 🟡 <b>author_only</b> (утверждение одного источника, подаём с атрибуцией)",
+        "disputed": "🔎 Авто-OSINT: ⚠️ <b>disputed</b> (в вебе есть опровержение/спор — учтено в сценарии)",
+        "skipped": "🔎 Авто-OSINT: не требовался (в исходнике достаточно фактуры)",
+        "empty": "🔎 Авто-OSINT: веб-поиск не нашёл внешних цитат (строго по фактам поста)",
+    }
+    if osint_st in osint_labels:
+        head_lines.append("\n" + osint_labels[osint_st])
+
+    if active_jid:
+        head_lines.append(
+            f"👇 Ниже карточка <b>Шага 1 (Видео #{active_jid} · 🎨 Мульт · 6 сцен)</b> — "
+            f"отредактируй ответом, привяжи 📎 медиа или запускай в сборку."
+        )
+    else:
+        head_lines.append("\n✖ Текущий сюжет отклонён. Можешь выбрать другой номер из дайджеста ниже:")
+
+    switch_btns: list[InlineKeyboardButton] = []
+    for idx in range(len(items)):
+        if idx == sel_idx and active_jid:
+            continue
+        switch_btns.append(
+            InlineKeyboardButton(
+                text=f"🔄 Собрать №{idx + 1}",
+                callback_data=f"vpitch:pick:{bid}:{idx}",
+            )
+        )
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    if switch_btns:
+        for i in range(0, len(switch_btns), 3):
+            kb_rows.append(switch_btns[i : i + 3])
+    bottom_row: list[InlineKeyboardButton] = []
+    if active_jid:
+        bottom_row.append(InlineKeyboardButton(text=f"✖ Отклонить №{sel_idx + 1}", callback_data=f"vpitch:rej:{bid}"))
+    bottom_row.append(InlineKeyboardButton(text="⚙️ Питчер 12ч", callback_data="vpitch:panel"))
+    kb_rows.append(bottom_row)
+    return "\n".join(head_lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+async def _pitch_launch_selected_item(
+    bot: Bot,
+    *,
+    chat_id: int,
+    batch_id: int,
+    pick_idx: int,
+    auto_skip_disputed: bool = False,
+    unfurl_fn=None,
+    enrich_fn=None,
+    start_script: bool = True,
+) -> dict:
+    import hashlib as _hashlib
+
+    vpd = _load_video_pitch_module()
+    vctx = _ensure_video_router()
+    batch = await st.get_video_pitch_batch(batch_id)
+    if not batch or not batch.get("items"):
+        return {"ok": False, "reason": "batch_not_found"}
+
+    items = list(batch["items"])
+    idx = max(0, min(len(items) - 1, int(pick_idx)))
+    eff_unfurl = unfurl_fn if unfurl_fn is not None else _unfurl_video_text_only
+    eff_enrich = enrich_fn if enrich_fn is not None else _enrich_short_video_source
+
+    note = ""
+    chosen = items[idx]
+    unfurled_txt = ""
+    if chosen.get("url") or chosen.get("external_urls"):
+        try:
+            raw_for_unf = " ".join(
+                [
+                    str(chosen.get("url") or ""),
+                    *[
+                        str(u.get("expanded_url") or u.get("url") or "")
+                        for u in (chosen.get("external_urls") or [])
+                        if isinstance(u, dict)
+                    ],
+                ]
+            ).strip()
+            if raw_for_unf:
+                unfurled_txt = (await eff_unfurl(raw_for_unf)) or ""
+        except Exception as exc:
+            log.debug("vpitch unfurl skipped: %s", exc)
+
+    need_osint, _o_reason = vpd.should_trigger_pitch_osint(chosen, unfurled_txt)
+    osint_brief = ""
+    osint_status = "skipped"
+    claim_status = "confirmed"
+
+    if need_osint:
+        q_str = vpd.build_osint_query_for_candidate(chosen, unfurled_txt)
+        try:
+            osint_brief, s_cost, s_in, s_out = await eff_enrich(q_str)
+        except Exception as exc:
+            log.warning("vpitch auto-OSINT failed: %s", exc)
+            osint_brief, s_cost, s_in, s_out = "", 0.0, 0, 0
+        if float(s_cost or 0.0) > 0 or int(s_in or 0) > 0 or int(s_out or 0) > 0:
+            await st.record_cost(
+                int(batch.get("channel_id") or DEFAULT_VIDEO_PITCH_CHANNEL_ID),
+                ADMIN,
+                bool(osint_brief),
+                1 if osint_brief else 0,
+                int(s_in or 0),
+                int(s_out or 0),
+                cost_usd=float(s_cost or 0.0),
+                kind="video_search",
+                chars=len(osint_brief or ""),
+            )
+        if osint_brief.strip():
+            claim_status = _extract_osint_claim_status(osint_brief) or "confirmed"
+            osint_status = claim_status
+        else:
+            osint_status = "empty"
+
+        # Если при автовыборе №1 веб-поиск обнаружил опровержение (disputed), автоматически поднимаем №2
+        if auto_skip_disputed and claim_status == "disputed" and idx == 0 and len(items) >= 2:
+            await st.record_video_pitch_decision(
+                batch_id=batch_id,
+                event_key=str(chosen.get("event_key") or ""),
+                decision="switched",
+                tweet_id=str(chosen.get("tweet_id") or ""),
+                author=str(chosen.get("author") or ""),
+                url=str(chosen.get("url") or ""),
+            )
+            disputed_author = html.escape(str(chosen.get("author") or "source"))
+            res_second = await _pitch_launch_selected_item(
+                bot,
+                chat_id=chat_id,
+                batch_id=batch_id,
+                pick_idx=1,
+                auto_skip_disputed=False,
+                unfurl_fn=unfurl_fn,
+                enrich_fn=enrich_fn,
+                start_script=start_script,
+            )
+            if res_second.get("ok"):
+                res_second["auto_skipped_disputed_first"] = True
+                b2 = await st.get_video_pitch_batch(batch_id)
+                if b2 and b2.get("digest_msg_id"):
+                    txt2, kb2 = _format_video_pitch_digest_card(
+                        b2,
+                        note=f"⚠️ <i>Сюжет №1 (@{disputed_author}) отложен после авто-OSINT (<code>disputed</code>) → выбран №2.</i>",
+                    )
+                    try:
+                        await bot.edit_message_text(
+                            txt2, chat_id=chat_id, message_id=int(b2["digest_msg_id"]), parse_mode="HTML", reply_markup=kb2, disable_web_page_preview=True
+                        )
+                    except Exception:
+                        pass
+            return res_second
+
+    source_for_job = vpd.format_candidate_source_for_video_job(chosen, unfurled_extra=unfurled_txt)
+    eff_ch = int(batch.get("channel_id") or DEFAULT_VIDEO_PITCH_CHANNEL_ID)
+    jid = await st.create_video_job(
+        user_id=ADMIN,
+        channel_id=eff_ch,
+        source_text=source_for_job,
+        state="choose_format",
+        theme="cartoon",
+    )
+    wd = vctx.make_work_dir(jid) if vctx is not None else (video_flow.VIDEO_JOBS_DIR / f"job_{jid:05d}")
+    wd.mkdir(parents=True, exist_ok=True)
+    if osint_brief.strip():
+        src_hash = _hashlib.sha256(source_for_job.encode("utf-8")).hexdigest()[:16]
+        (wd / "osint_brief.json").write_text(
+            json.dumps({"source_hash": src_hash, "brief": osint_brief.strip(), "from_pitch": True}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    overrides = {
+        "target_scenes": "6",
+        "visual_style": "cartoon",
+        "topic_claim_status": claim_status or "confirmed",
+        "__pitch_batch_id": str(batch_id),
+        "__pitch_idx": str(idx),
+        "__pitch_event_key": str(chosen.get("event_key") or ""),
+        "__pitch_tweet_id": str(chosen.get("tweet_id") or ""),
+        "__pitch_author": str(chosen.get("author") or ""),
+        "__pitch_url": str(chosen.get("url") or ""),
+    }
+    await st.update_video_job(
+        jid,
+        work_dir=str(wd),
+        theme="cartoon",
+        job_overrides_json=json.dumps(overrides, ensure_ascii=False),
+    )
+    await st.update_video_pitch_batch(
+        batch_id,
+        selected_idx=idx,
+        active_job_id=jid,
+        osint_status=osint_status,
+    )
+    await st.record_video_pitch_decision(
+        batch_id=batch_id,
+        event_key=str(chosen.get("event_key") or ""),
+        decision="pitched",
+        tweet_id=str(chosen.get("tweet_id") or ""),
+        author=str(chosen.get("author") or ""),
+        url=str(chosen.get("url") or ""),
+        job_id=jid,
+    )
+
+    updated_batch = await st.get_video_pitch_batch(batch_id) or batch
+    card_txt, card_kb = _format_video_pitch_digest_card(updated_batch, note=note)
+    existing_msg_id = updated_batch.get("digest_msg_id")
+    if existing_msg_id:
+        try:
+            await bot.edit_message_text(
+                card_txt,
+                chat_id=chat_id,
+                message_id=int(existing_msg_id),
+                parse_mode="HTML",
+                reply_markup=card_kb,
+                disable_web_page_preview=True,
+            )
+        except Exception:
+            sent_d = await bot.send_message(chat_id, card_txt, parse_mode="HTML", reply_markup=card_kb, disable_web_page_preview=True)
+            await st.update_video_pitch_batch(batch_id, digest_msg_id=sent_d.message_id)
+    else:
+        sent_d = await bot.send_message(chat_id, card_txt, parse_mode="HTML", reply_markup=card_kb, disable_web_page_preview=True)
+        await st.update_video_pitch_batch(batch_id, digest_msg_id=sent_d.message_id)
+
+    started = False
+    if start_script and vctx is not None:
+        started = await vctx.start_script_step(bot, chat_id, jid)
+    return {
+        "ok": True,
+        "batch_id": batch_id,
+        "selected_idx": idx,
+        "job_id": jid,
+        "osint_status": osint_status,
+        "script_started": started,
+    }
+
+
+async def run_video_pitch_once(
+    bot: Bot,
+    *,
+    chat_id: int | None = None,
+    channel_id: int | None = None,
+    trigger_source: str = "auto_12h",
+    lookback_hours: float = 24.0,
+    run_free_radar: bool = True,
+    use_llm: bool = True,
+    llm_json_fn=None,
+    unfurl_fn=None,
+    enrich_fn=None,
+    start_script: bool = True,
+) -> dict:
+    """P1-10: собирает 12ч дайджест по всей свежей ленте `twidgest.db`, запускает авто-OSINT при необходимости и выдаёт карточку Шага 1."""
+    target_chat = int(chat_id or ADMIN)
+    raw_ch = await st.get_setting("video_pitch_channel_id", str(DEFAULT_VIDEO_PITCH_CHANNEL_ID))
+    eff_ch = int(channel_id) if channel_id is not None else (int(raw_ch) if str(raw_ch).isdigit() else DEFAULT_VIDEO_PITCH_CHANNEL_ID)
+
+    if run_free_radar and not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            await asyncio.to_thread(_run_free_radar_sync, TWIDGEST_DB, eff_ch)
+        except Exception as exc:
+            log.debug("vpitch free_radar refresh skipped: %s", exc)
+
+    vpd = _load_video_pitch_module()
+    pb = load_active_channel_playbook()
+    digest = await asyncio.to_thread(
+        vpd.build_video_pitch_digest,
+        TWIDGEST_DB,
+        essayist_db=ESSBOT_DB,
+        playbook=pb,
+        channel_id=eff_ch,
+        lookback_hours=lookback_hours,
+        top_k=5,
+        use_llm=use_llm,
+        llm_json_fn=llm_json_fn,
+    )
+    if not digest.get("ok") or not digest.get("items"):
+        return {"ok": False, "reason": digest.get("reason") or "empty_pool", "channel_id": eff_ch}
+
+    batch_id = await st.create_video_pitch_batch(
+        channel_id=eff_ch,
+        items=digest["items"],
+        pool_size=int(digest.get("pool_size") or len(digest["items"])),
+        ranked_by=str(digest.get("ranked_by") or "heuristic"),
+        selected_idx=0,
+        trigger_source=trigger_source,
+    )
+    await st.set_setting("video_pitch_last_at", datetime.now(timezone.utc).isoformat())
+    res = await _pitch_launch_selected_item(
+        bot,
+        chat_id=target_chat,
+        batch_id=batch_id,
+        pick_idx=0,
+        auto_skip_disputed=True,
+        unfurl_fn=unfurl_fn,
+        enrich_fn=enrich_fn,
+        start_script=start_script,
+    )
+    return {**res, "pool_size": digest.get("pool_size", 0), "ranked_by": digest.get("ranked_by")}
+
+
+async def _format_vpitch_panel(note: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    en_raw = await st.get_setting("video_pitch_enabled", "1")
+    enabled = str(en_raw).strip() != "0"
+    hrs_raw = await st.get_setting("video_pitch_hours", str(DEFAULT_VIDEO_PITCH_HOURS))
+    hrs = int(hrs_raw) if str(hrs_raw).isdigit() else DEFAULT_VIDEO_PITCH_HOURS
+    ch_raw = await st.get_setting("video_pitch_channel_id", str(DEFAULT_VIDEO_PITCH_CHANNEL_ID))
+    ch_id = int(ch_raw) if str(ch_raw).isdigit() else DEFAULT_VIDEO_PITCH_CHANNEL_ID
+    last_at = await st.get_setting("video_pitch_last_at", "")
+    stats = await st.get_video_pitch_stats()
+    dec = stats["decisions"]
+
+    lines = [
+        f"🎬 <b>12ч Видео-Питчер (Дайджест БД → Авто-OSINT → Шаг 1)</b>",
+        f"• Статус: {'✅ <b>АКТИВЕН</b>' if enabled else '⏸ <b>НА ПАУЗЕ</b>'} · интервал: <b>каждые {hrs}ч</b> · Канал <b>#{ch_id}</b>",
+        f"• Последний питч: <code>{html.escape(last_at[:19].replace('T', ' ') + ' UTC') if last_at else 'ещё не запускался'}</code>",
+        f"• Собрано дайджестов: <b>{stats['batches_count']}</b> · Golden Set решений: "
+        f"✅ в работу <b>{dec['accepted']}</b> · 🔄 смена сюжета <b>{dec['switched']}</b> · ✖ отклонено <b>{dec['rejected']}</b>",
+        "• Логика: сканирует все свежие новости в <code>twidgest.db</code> + <code>$0-radar</code>, отсеивает дубли/тизеры, "
+        "при нехватке фактов сам делает OSINT веб-поиск и присылает готовую карточку Шага 1 (<code>🎨 Мульт · 6 сцен</code>) без траты на рендер.",
+    ]
+    if note:
+        lines.append(f"\n{note}")
+
+    freq_row = [
+        InlineKeyboardButton(
+            text=("• " if h == hrs else "") + f"{h}ч",
+            callback_data=f"vpitch:freq:{h}",
+        )
+        for h in VIDEO_PITCH_FREQ_CHOICES
+    ]
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🎬 Собрать дайджест и сценарий сейчас", callback_data="vpitch:now")],
+            freq_row,
+            [
+                InlineKeyboardButton(
+                    text="⏸ Поставить на паузу" if enabled else "▶️ Включить авто-питчер",
+                    callback_data="vpitch:toggle",
+                )
+            ],
+        ]
+    )
+    return "\n".join(lines), kb
+
+
+@dp.message(Command("vpitch"))
+async def cmd_vpitch(message: Message, command: CommandObject) -> None:
+    if not _is_admin(message.from_user.id):
+        return
+    arg = (command.args or "").strip().lower()
+    if arg in ("now", "run", "go"):
+        wait_msg = await message.answer("📡 Собираю 12ч дайджест по БД, проверяю OSINT и готовлю сценарий Шага 1…")
+        res = await run_video_pitch_once(message.bot, chat_id=message.chat.id, trigger_source="manual")
+        try:
+            await wait_msg.delete()
+        except Exception:
+            pass
+        if not res.get("ok"):
+            await message.answer(
+                f"📭 Новых непросмотренных сюжетов для видео за последние 24ч в БД пока нет (<code>{html.escape(str(res.get('reason')))}</code>).",
+                parse_mode="HTML",
+            )
+        return
+    if arg.isdigit() and int(arg) > 0:
+        await st.set_setting("video_pitch_channel_id", str(int(arg)))
+        txt, kb = await _format_vpitch_panel(f"✅ Канал источника видео-питчера переключён на <b>#{int(arg)}</b>.")
+        await message.answer(txt, parse_mode="HTML", reply_markup=kb)
+        return
+    txt, kb = await _format_vpitch_panel()
+    await message.answer(txt, parse_mode="HTML", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("vpitch:"))
+async def cb_vpitch(cq: CallbackQuery) -> None:
+    if not _is_admin(cq.from_user.id):
+        await cq.answer("Только для админа", show_alert=True)
+        return
+    parts = (cq.data or "").split(":")
+    act = parts[1] if len(parts) >= 2 else ""
+    chat_id = cq.message.chat.id if cq.message else cq.from_user.id
+
+    if act == "panel":
+        await cq.answer()
+        txt, kb = await _format_vpitch_panel()
+        await cq.bot.send_message(chat_id, txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if act == "toggle":
+        cur = (await st.get_setting("video_pitch_enabled", "1")).strip() != "0"
+        await st.set_setting("video_pitch_enabled", "0" if cur else "1")
+        await cq.answer("Поставлено на паузу" if cur else "Авто-питчер включён")
+        txt, kb = await _format_vpitch_panel()
+        if cq.message:
+            await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if act == "freq" and len(parts) >= 3 and parts[2].isdigit():
+        h = int(parts[2])
+        if h in VIDEO_PITCH_FREQ_CHOICES:
+            await st.set_setting("video_pitch_hours", str(h))
+            await cq.answer(f"Интервал: {h}ч")
+            txt, kb = await _format_vpitch_panel()
+            if cq.message:
+                await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if act == "now":
+        await cq.answer("Собираю дайджест и сценарий…")
+        res = await run_video_pitch_once(cq.bot, chat_id=chat_id, trigger_source="manual")
+        if not res.get("ok"):
+            txt, kb = await _format_vpitch_panel(
+                f"📭 Новых непросмотренных тем за 24ч не найдено (<code>{html.escape(str(res.get('reason')))}</code>)."
+            )
+            if cq.message:
+                await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if act == "rej" and len(parts) >= 3 and parts[2].isdigit():
+        bid = int(parts[2])
+        batch = await st.get_video_pitch_batch(bid)
+        if not batch:
+            await cq.answer("Дайджест не найден", show_alert=True)
+            return
+        vctx = _ensure_video_router()
+        active_jid = batch.get("active_job_id")
+        sel_idx = int(batch.get("selected_idx") or 0)
+        items = list(batch.get("items") or [])
+        if active_jid:
+            prev_job = await st.get_video_job(int(active_jid))
+            if prev_job and prev_job.state in ("choose_format", "scripting", "script_edit", "needs_source_text"):
+                old_u = prev_job.unit_name
+                await st.update_video_job(prev_job.id, state="cancelled", unit_name="")
+                if old_u and vctx is not None:
+                    await vctx.runner.stop(old_u)
+                if prev_job.card_msg_id:
+                    try:
+                        await cq.bot.edit_message_text(
+                            f"✖ Питч <b>#{prev_job.id}</b> отклонён (сюжет запомнен и больше не всплывёт).",
+                            chat_id=chat_id,
+                            message_id=int(prev_job.card_msg_id),
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
+        if 0 <= sel_idx < len(items):
+            it = items[sel_idx]
+            await st.record_video_pitch_decision(
+                batch_id=bid,
+                event_key=str(it.get("event_key") or ""),
+                decision="rejected",
+                tweet_id=str(it.get("tweet_id") or ""),
+                author=str(it.get("author") or ""),
+                url=str(it.get("url") or ""),
+                job_id=int(active_jid) if active_jid else None,
+            )
+        await st.update_video_pitch_batch(bid, active_job_id=None)
+        await cq.answer("Сюжет отклонён")
+        b_after = await st.get_video_pitch_batch(bid)
+        if b_after and cq.message:
+            txt, kb = _format_video_pitch_digest_card(b_after)
+            await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+        return
+
+    if act == "pick" and len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
+        bid = int(parts[2])
+        new_idx = int(parts[3])
+        batch = await st.get_video_pitch_batch(bid)
+        if not batch:
+            await cq.answer("Дайджест не найден", show_alert=True)
+            return
+        vctx = _ensure_video_router()
+        prev_jid = batch.get("active_job_id")
+        prev_idx = int(batch.get("selected_idx") or 0)
+        items = list(batch.get("items") or [])
+        if prev_jid:
+            prev_job = await st.get_video_job(int(prev_jid))
+            if prev_job and prev_job.state in ("choose_format", "scripting", "script_edit", "needs_source_text"):
+                old_u = prev_job.unit_name
+                await st.update_video_job(prev_job.id, state="cancelled", unit_name="")
+                if old_u and vctx is not None:
+                    await vctx.runner.stop(old_u)
+                if prev_job.card_msg_id:
+                    try:
+                        await cq.bot.edit_message_text(
+                            f"🔄 Задача <b>#{prev_job.id}</b> заменена на сюжет №{new_idx + 1} из дайджеста #{bid}.",
+                            chat_id=chat_id,
+                            message_id=int(prev_job.card_msg_id),
+                            parse_mode="HTML",
+                        )
+                    except Exception:
+                        pass
+        if 0 <= prev_idx < len(items) and prev_idx != new_idx:
+            pit = items[prev_idx]
+            await st.record_video_pitch_decision(
+                batch_id=bid,
+                event_key=str(pit.get("event_key") or ""),
+                decision="switched",
+                tweet_id=str(pit.get("tweet_id") or ""),
+                author=str(pit.get("author") or ""),
+                url=str(pit.get("url") or ""),
+                job_id=int(prev_jid) if prev_jid else None,
+            )
+        await cq.answer(f"Собираю сценарий по сюжету №{new_idx + 1}…")
+        await _pitch_launch_selected_item(
+            cq.bot,
+            chat_id=chat_id,
+            batch_id=bid,
+            pick_idx=new_idx,
+            auto_skip_disputed=False,
+        )
+        return
+
+
+async def video_pitch_loop(bot: Bot) -> None:
+    """Фоновый 12ч продюсер-таймер: дважды в сутки присылает дайджест БД + готовый сценарий Шага 1."""
+    await asyncio.sleep(45)
+    while True:
+        try:
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                enabled = (await st.get_setting("video_pitch_enabled", "1")).strip() != "0"
+                if enabled:
+                    now_utc = datetime.now(timezone.utc)
+                    # Дневное окно 08:30–22:30 МСК (05:30–19:30 UTC), чтобы не будить ночью
+                    utc_hour_frac = now_utc.hour + now_utc.minute / 60.0
+                    in_daytime_msk = 5.5 <= utc_hour_frac <= 19.5
+                    hrs_raw = await st.get_setting("video_pitch_hours", str(DEFAULT_VIDEO_PITCH_HOURS))
+                    freq_h = int(hrs_raw) if str(hrs_raw).isdigit() else DEFAULT_VIDEO_PITCH_HOURS
+                    last_raw = await st.get_setting("video_pitch_last_at", "")
+                    due = _is_due(last_raw or None, freq_h, now_utc)
+                    if in_daytime_msk and due:
+                        # Не перебиваем активную редактуру или идущий рендер
+                        busy = await st.list_busy_video_jobs()
+                        active_edit = await st.get_latest_active_video_job(ADMIN, max_age_minutes=30)
+                        if not busy and active_edit is None:
+                            res = await run_video_pitch_once(bot, chat_id=ADMIN, trigger_source="auto_12h")
+                            if res.get("ok"):
+                                log.info(
+                                    "video_pitch_loop: pitched batch #%s -> job #%s (pool=%s, osint=%s)",
+                                    res.get("batch_id"),
+                                    res.get("job_id"),
+                                    res.get("pool_size"),
+                                    res.get("osint_status"),
+                                )
+        except Exception as exc:
+            log.warning("video_pitch_loop tick error: %s", exc)
+        await asyncio.sleep(VIDEO_PITCH_TICK_SECONDS)
+
+
 def _find_outliers_sync(twidgest_db: str, min_mult: float = 10.0, limit: int = 8) -> list[dict]:
     import sys as _sys
 
@@ -1616,6 +2236,7 @@ async def cmd_help(message: Message, command: CommandObject) -> None:
             "• /vstats [UC...] — $0-трекер YouTube RSS (просмотры и лайки на 6ч / 24ч / 48ч / 7д)\n"
             "• /outliers [10] — радар тем с ≥10× к медиане нишевых аккаунтов (из Twidgest)\n"
             "• /radar [channel_id] — $0-инжест свежих AI-новостей и аномалий (RSS + HN + TG + fxtwitter)\n"
+            "• /vpitch [now] — 12ч видео-дайджест БД + авто-OSINT + готовый сценарий Шага 1\n"
             "• /costs [дни] — расходы (эссе + видео TTS)\n"
             "• /v <текст> — сразу в ветку 🎬 Видеоролик (⚡ ~20с / 📖 ~33с)\n"
             "• /e <текст> — сразу в ветку 📝 Разбор-эссе\n"
@@ -2450,6 +3071,12 @@ async def main() -> None:
     await st.backfill_initial_scripts_from_disk()
     if not await st.get_setting("youtube_channel_id", ""):
         await st.set_setting("youtube_channel_id", DEFAULT_KELBIC_YOUTUBE_CHANNEL_ID)
+    if not await st.get_setting("video_pitch_enabled", ""):
+        await st.set_setting("video_pitch_enabled", "1")
+    if not await st.get_setting("video_pitch_hours", ""):
+        await st.set_setting("video_pitch_hours", str(DEFAULT_VIDEO_PITCH_HOURS))
+    if not await st.get_setting("video_pitch_channel_id", ""):
+        await st.set_setting("video_pitch_channel_id", str(DEFAULT_VIDEO_PITCH_CHANNEL_ID))
     await st.seed_default_video_testers(
         list(video_flow.DEFAULT_VIDEO_TESTER_USERNAMES),
         note="тестирование видео",
@@ -2465,8 +3092,10 @@ async def main() -> None:
             log.info("video_flow recovery: %s", rec)
     asyncio.create_task(timer_loop(bot))
     asyncio.create_task(youtube_stats_loop())
+    asyncio.create_task(video_pitch_loop(bot))
     await bot.set_my_commands([
         BotCommand(command="start", description="Начать / зарегистрироваться у бота"),
+        BotCommand(command="vpitch", description="12ч видео-дайджест БД + авто-OSINT + сценарий Шага 1"),
         BotCommand(command="vloop", description="Граф автоулучшения Shorts и Playbook канала"),
         BotCommand(command="vstats", description="Динамика просмотров и лайков YouTube (6ч/24ч/48ч/7д)"),
         BotCommand(command="essay", description="Разбор: выбрать тему канала — /essay <id> [all]"),

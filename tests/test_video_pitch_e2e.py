@@ -1,0 +1,234 @@
+"""Сквозные тесты P1-10 в `essayist-bot`: 12ч дайджест -> авто-OSINT (включая фильтр disputed) -> карточка Шага 1 -> смена №2 / отказ."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from aiogram.filters import CommandObject
+
+import bot as bot_mod
+import store
+import video_flow
+
+
+class _FakeSentMsg:
+    def __init__(self, message_id: int, chat_id: int, text: str, reply_markup=None):
+        self.message_id = message_id
+        self.chat = SimpleNamespace(id=chat_id)
+        self.text = text
+        self.reply_markup = reply_markup
+
+    async def delete(self):
+        return True
+
+
+class _FakeBot:
+    def __init__(self):
+        self._seq = 500
+        self.sent: list[dict] = []
+        self.edited: list[dict] = []
+
+    async def send_message(self, chat_id: int, text: str, **kwargs):
+        self._seq += 1
+        rec = {"message_id": self._seq, "chat_id": chat_id, "text": text, **kwargs}
+        self.sent.append(rec)
+        return _FakeSentMsg(self._seq, chat_id, text, kwargs.get("reply_markup"))
+
+    async def edit_message_text(self, text: str, *, chat_id: int, message_id: int, **kwargs):
+        rec = {"message_id": message_id, "chat_id": chat_id, "text": text, **kwargs}
+        self.edited.append(rec)
+        return _FakeSentMsg(message_id, chat_id, text, kwargs.get("reply_markup"))
+
+
+def _seed_twidgest_db(path: Path) -> None:
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE digest_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            channel_id INTEGER NOT NULL,
+            tweet_id TEXT NOT NULL,
+            twitter_username TEXT NOT NULL,
+            text TEXT NOT NULL,
+            url TEXT NOT NULL,
+            likes INTEGER DEFAULT 0,
+            retweets INTEGER DEFAULT 0,
+            media_url TEXT,
+            queued_at TEXT NOT NULL,
+            tweet_created_at TEXT,
+            interest_score INTEGER,
+            substance TEXT,
+            cluster_id INTEGER,
+            media_json TEXT,
+            urls_json TEXT,
+            quoted_json TEXT,
+            source_kind TEXT,
+            video_evidence_score INTEGER,
+            posted_at_single TEXT,
+            digested_at TEXT
+        );
+        """
+    )
+    now_sql = "2026-12-25 10:30:00"
+    # Сюжет 1: вирусный слух (@dummerspast39) с приложенным роликом, по которому OSINT вернёт disputed -> автопереход на Сюжет 2!
+    rumor_mp4 = json.dumps([{"type": "video", "best_mp4_url": "https://video.twimg.com/rumor.mp4", "duration_ms": 8000}])
+    conn.execute(
+        "INSERT INTO digest_queue (channel_id, tweet_id, twitter_username, text, url, likes, retweets, queued_at, tweet_created_at, interest_score, substance, media_json) "
+        "VALUES (6, '2001', 'dummerspast39', 'Breaking leak: OpenAI allegedly deleted GPT-6 weights costing $500M after researcher revolt in SF', 'https://x.com/dummerspast39/status/2001', 19900, 2950, ?, ?, 10, 'ok', ?)",
+        (now_sql, now_sql, rumor_mp4),
+    )
+    # Сюжет 2: эксперимент с роботом + MP4 (confirmed по OSINT)
+    mp4_json = json.dumps([{"type": "video", "best_mp4_url": "https://video.twimg.com/g1.mp4", "duration_ms": 9000}])
+    conn.execute(
+        "INSERT INTO digest_queue (channel_id, tweet_id, twitter_username, text, url, likes, retweets, queued_at, tweet_created_at, interest_score, substance, media_json) "
+        "VALUES (6, '2002', 'UnitreeRobotics', 'Unitree robot cooked scrambled eggs in a real home kitchen experiment without dropping a pan', 'https://x.com/UnitreeRobotics/status/2002', 5200, 610, ?, ?, 9, 'ok', ?)",
+        (now_sql, now_sql, mp4_json),
+    )
+    # Сюжет 3: эксперимент профессора со студентами
+    conn.execute(
+        "INSERT INTO digest_queue (channel_id, tweet_id, twitter_username, text, url, likes, retweets, queued_at, tweet_created_at, interest_score, substance) "
+        "VALUES (6, '2003', 'emollick', 'Wharton professor let 120 MBA students use AI agents for a 48-hour startup challenge and measured revenue', 'https://x.com/emollick/status/2003', 4100, 420, ?, ?, 9, 'ok')",
+        (now_sql, now_sql),
+    )
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.asyncio
+async def test_vpitch_auto_osint_disputed_guard_switch_and_reject_memory(tmp_path: Path, monkeypatch) -> None:
+    tw_db = tmp_path / "twidgest.db"
+    es_db = tmp_path / "essayist.db"
+    jobs_dir = tmp_path / "video_jobs"
+    _seed_twidgest_db(tw_db)
+
+    test_store = store.Store(str(es_db))
+    await test_store.init()
+
+    monkeypatch.setattr(bot_mod, "st", test_store)
+    monkeypatch.setattr(bot_mod, "ADMIN", 265715923)
+    monkeypatch.setattr(bot_mod, "TWIDGEST_DB", str(tw_db))
+    monkeypatch.setattr(bot_mod, "ESSBOT_DB", str(es_db))
+    monkeypatch.setattr(video_flow, "VIDEO_JOBS_DIR", jobs_dir)
+
+    started_scripts: list[int] = []
+
+    class _StubVideoCtx:
+        def make_work_dir(self, jid: int) -> Path:
+            p = jobs_dir / f"job_{jid:05d}"
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+
+        async def start_script_step(self, bot, chat_id: int, jid: int) -> bool:
+            started_scripts.append(jid)
+            await test_store.update_video_job(jid, state="script_edit", card_msg_id=7770 + jid)
+            return True
+
+        runner = SimpleNamespace(stop=lambda _u: None)
+
+    stub_vctx = _StubVideoCtx()
+    monkeypatch.setattr(bot_mod, "_video_ctx", stub_vctx)
+    monkeypatch.setattr(bot_mod, "_ensure_video_router", lambda: stub_vctx)
+
+    osint_queries: list[str] = []
+
+    async def fake_enrich(query: str):
+        osint_queries.append(query)
+        if "dummerspast39" in query or "deleted GPT-6" in query:
+            return (
+                "CLAIM_STATUS: disputed\n- Слух опровергнут инженерами лаборатории, пост оказался первоапрельской пародией.",
+                0.003,
+                320,
+                110,
+            )
+        return (
+            "CLAIM_STATUS: confirmed\n- Робот Unitree G1 действительно приготовил яичницу на демо в Ханчжоу за 4 минуты.",
+            0.003,
+            300,
+            95,
+        )
+
+    async def fake_unfurl(_raw: str) -> str:
+        return ""
+
+    fake_bot = _FakeBot()
+    res = await bot_mod.run_video_pitch_once(
+        fake_bot,
+        chat_id=265715923,
+        channel_id=6,
+        run_free_radar=False,
+        use_llm=False,
+        unfurl_fn=fake_unfurl,
+        enrich_fn=fake_enrich,
+    )
+
+    assert res["ok"] is True
+    # Сюжет №1 (@dummerspast39) получил disputed от OSINT -> автоматически поднят сюжет №2 (@UnitreeRobotics)!
+    assert res["auto_skipped_disputed_first"] is True
+    assert res["selected_idx"] == 1
+    assert res["osint_status"] == "confirmed"
+    jid_1 = res["job_id"]
+    assert started_scripts == [jid_1]
+    assert len(osint_queries) == 2
+
+    created_job = await test_store.get_video_job(jid_1)
+    assert created_job is not None
+    assert created_job.theme == "cartoon"
+    assert "https://x.com/UnitreeRobotics/status/2002" in created_job.source_text
+    # Проверяем, что osint_brief.json предзаписан с точным source_hash (чтобы video_flow не тратил повторный поиск!)
+    osint_cache = json.loads((Path(created_job.work_dir) / "osint_brief.json").read_text("utf-8"))
+    expected_hash = hashlib.sha256(created_job.source_text.encode("utf-8")).hexdigest()[:16]
+    assert osint_cache["source_hash"] == expected_hash
+    assert "CLAIM_STATUS: confirmed" in osint_cache["brief"]
+
+    # HIL переключается кнопкой на Сюжет №3 (vpitch:pick:<batch_id>:2)
+    batch_id = res["batch_id"]
+    batch_doc = await test_store.get_video_pitch_batch(batch_id)
+    assert batch_doc is not None
+
+    answers: list[str] = []
+
+    class _FakeCQ:
+        def __init__(self, data: str):
+            self.data = data
+            self.from_user = SimpleNamespace(id=265715923)
+            self.bot = fake_bot
+            self.message = SimpleNamespace(
+                chat=SimpleNamespace(id=265715923),
+                message_id=batch_doc["digest_msg_id"],
+                edit_text=self._edit_text,
+            )
+
+        async def _edit_text(self, text: str, **kwargs):
+            fake_bot.edited.append({"text": text, **kwargs})
+
+        async def answer(self, txt: str = "", **_kw):
+            answers.append(txt)
+
+    monkeypatch.setattr(bot_mod, "_enrich_short_video_source", fake_enrich)
+    monkeypatch.setattr(bot_mod, "_unfurl_video_text_only", fake_unfurl)
+
+    await bot_mod.cb_vpitch(_FakeCQ(f"vpitch:pick:{batch_id}:2"))
+    prev_job_after_switch = await test_store.get_video_job(jid_1)
+    assert prev_job_after_switch.state == "cancelled"
+    batch_after_pick = await test_store.get_video_pitch_batch(batch_id)
+    assert batch_after_pick["selected_idx"] == 2
+    jid_2 = batch_after_pick["active_job_id"]
+    assert jid_2 != jid_1 and jid_2 in started_scripts
+
+    # HIL отклоняет Сюжет №3 (vpitch:rej:<batch_id>) -> он запоминается в video_pitch_decisions и больше не предлагается!
+    await bot_mod.cb_vpitch(_FakeCQ(f"vpitch:rej:{batch_id}"))
+    rej_job = await test_store.get_video_job(jid_2)
+    assert rej_job.state == "cancelled"
+
+    stats = await test_store.get_video_pitch_stats()
+    assert stats["decisions"]["rejected"] == 1
+    assert stats["decisions"]["switched"] >= 1
+
+    # Следующий прогон видит, что сюжет #2003 отклонён ('rejected'), и больше не включает его в пул
+    vpd = bot_mod._load_video_pitch_module()
+    pool_next = vpd.collect_video_pitch_pool(tw_db, essayist_db=es_db, channel_id=6, now_utc="2026-12-25T11:30:00Z")
+    assert all(c["tweet_id"] != "2003" for c in pool_next)

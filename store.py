@@ -408,6 +408,32 @@ CREATE TABLE IF NOT EXISTS youtube_video_checkpoints (
     captured_at_utc TEXT NOT NULL,
     PRIMARY KEY (video_id, checkpoint)
 );
+CREATE TABLE IF NOT EXISTS video_pitch_batches (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id     INTEGER NOT NULL,
+    pool_size      INTEGER NOT NULL DEFAULT 0,
+    ranked_by      TEXT NOT NULL DEFAULT 'heuristic',
+    items_json     TEXT NOT NULL DEFAULT '[]',
+    selected_idx   INTEGER NOT NULL DEFAULT 0,
+    active_job_id  INTEGER,
+    digest_msg_id  INTEGER,
+    trigger_source TEXT NOT NULL DEFAULT 'auto_12h',
+    osint_status   TEXT NOT NULL DEFAULT '',
+    created_at     TEXT NOT NULL,
+    updated_at     TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_pitch_decisions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id   INTEGER,
+    event_key  TEXT NOT NULL,
+    tweet_id   TEXT NOT NULL DEFAULT '',
+    author     TEXT NOT NULL DEFAULT '',
+    url        TEXT NOT NULL DEFAULT '',
+    decision   TEXT NOT NULL,
+    job_id     INTEGER,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vpitch_dec_event ON video_pitch_decisions(event_key, decision);
 """
 
 
@@ -2244,3 +2270,114 @@ class Store:
                 (str(video_id or "").strip(),),
             )).fetchall()
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # P1-10: 12-часовой Видео-Питчер (батчи дайджеста и решения HIL)
+    # ------------------------------------------------------------------
+    async def create_video_pitch_batch(
+        self,
+        *,
+        channel_id: int,
+        items: list[dict],
+        pool_size: int = 0,
+        ranked_by: str = "heuristic",
+        selected_idx: int = 0,
+        trigger_source: str = "auto_12h",
+    ) -> int:
+        now = _now()
+        payload = json.dumps(list(items or []), ensure_ascii=False)
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            cur = await db.execute(
+                "INSERT INTO video_pitch_batches("
+                "channel_id, pool_size, ranked_by, items_json, selected_idx, trigger_source, created_at, updated_at"
+                ") VALUES(?,?,?,?,?,?,?,?)",
+                (int(channel_id), int(pool_size), str(ranked_by or "heuristic"), payload, int(selected_idx), str(trigger_source or "auto_12h"), now, now),
+            )
+            await db.commit()
+            return int(cur.lastrowid)
+
+    async def get_video_pitch_batch(self, batch_id: int) -> dict | None:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            row = await (await db.execute(
+                "SELECT * FROM video_pitch_batches WHERE id=?", (int(batch_id),)
+            )).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        try:
+            items = json.loads(str(d.get("items_json") or "[]"))
+            d["items"] = items if isinstance(items, list) else []
+        except ValueError:
+            d["items"] = []
+        return d
+
+    async def update_video_pitch_batch(self, batch_id: int, **fields: Any) -> None:
+        allowed = {"selected_idx", "active_job_id", "digest_msg_id", "osint_status", "items_json"}
+        clean = {k: v for k, v in fields.items() if k in allowed}
+        if not clean:
+            return
+        clean["updated_at"] = _now()
+        cols = ", ".join(f"{k}=?" for k in clean)
+        vals = [*clean.values(), int(batch_id)]
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute(f"UPDATE video_pitch_batches SET {cols} WHERE id=?", vals)
+            await db.commit()
+
+    async def record_video_pitch_decision(
+        self,
+        *,
+        event_key: str,
+        decision: str,
+        batch_id: int | None = None,
+        tweet_id: str = "",
+        author: str = "",
+        url: str = "",
+        job_id: int | None = None,
+    ) -> None:
+        ek = str(event_key or "").strip()
+        dec = str(decision or "").strip().lower()
+        if not ek or not dec:
+            return
+        now = _now()
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute(
+                "INSERT INTO video_pitch_decisions("
+                "batch_id, event_key, tweet_id, author, url, decision, job_id, created_at"
+                ") VALUES(?,?,?,?,?,?,?,?)",
+                (
+                    int(batch_id) if batch_id is not None else None,
+                    ek,
+                    str(tweet_id or "").strip(),
+                    str(author or "").strip(),
+                    str(url or "").strip(),
+                    dec,
+                    int(job_id) if job_id is not None else None,
+                    now,
+                ),
+            )
+            await db.commit()
+
+    async def get_video_pitch_stats(self) -> dict[str, Any]:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            b_cnt = (await (await db.execute("SELECT COUNT(*) FROM video_pitch_batches")).fetchone())[0]
+            last_row = await (await db.execute(
+                "SELECT id, channel_id, pool_size, ranked_by, active_job_id, created_at "
+                "FROM video_pitch_batches ORDER BY id DESC LIMIT 1"
+            )).fetchone()
+            counts: dict[str, int] = {"pitched": 0, "accepted": 0, "switched": 0, "rejected": 0}
+            for r in await (await db.execute(
+                "SELECT decision, COUNT(DISTINCT event_key) AS c FROM video_pitch_decisions GROUP BY decision"
+            )).fetchall():
+                counts[str(r["decision"])] = int(r["c"] or 0)
+        return {
+            "batches_count": int(b_cnt or 0),
+            "last_batch": dict(last_row) if last_row else None,
+            "decisions": counts,
+        }
