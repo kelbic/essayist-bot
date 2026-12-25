@@ -1545,12 +1545,14 @@ def _format_video_pitch_digest_card(
         likes = int(it.get("likes") or 0)
         media_chip = " · 🎬MP4" if it.get("has_video") else (f" · 🖼×{it['photo_count']}" if int(it.get("photo_count") or 0) > 0 else "")
         likes_chip = f" · ❤️{likes}" if likes > 0 else ""
+        lb = float(it.get("learned_boost") or 0.0)
+        learn_chip = f" · 🧠{'+' if lb > 0 else ''}{lb:.1f}" if abs(lb) >= 1.5 else ""
         url = str(it.get("url") or "").strip()
         link = f' <a href="{html.escape(url)}">↗</a>' if url.startswith("https://") else ""
         bold_open, bold_close = ("<b>", "</b>") if is_sel else ("", "")
         head_lines.append(
             f"{mark} {bold_open}{hl}{bold_close}{link}\n"
-            f"   <code>@{author}</code>{likes_chip}{media_chip} · <i>{trig}</i>"
+            f"   <code>@{author}</code>{likes_chip}{media_chip} · <i>{trig}</i>{learn_chip}"
         )
         if is_sel and it.get("hook_idea_ru"):
             head_lines.append(f"   💡 <i>Хук: {html.escape(str(it['hook_idea_ru'])[:135])}</i>")
@@ -1869,9 +1871,41 @@ async def _format_vpitch_panel(note: str = "") -> tuple[str, InlineKeyboardMarku
         f"• Последний питч: <code>{html.escape(last_at[:19].replace('T', ' ') + ' UTC') if last_at else 'ещё не запускался'}</code>",
         f"• Собрано дайджестов: <b>{stats['batches_count']}</b> · Golden Set решений: "
         f"✅ в работу <b>{dec['accepted']}</b> · 🔄 смена сюжета <b>{dec['switched']}</b> · ✖ отклонено <b>{dec['rejected']}</b>",
-        "• Логика: сканирует все свежие новости в <code>twidgest.db</code> + <code>$0-radar</code>, отсеивает дубли/тизеры, "
-        "при нехватке фактов сам делает OSINT веб-поиск и присылает готовую карточку Шага 1 (<code>🎨 Мульт · 6 сцен</code>) без траты на рендер.",
     ]
+    try:
+        vpd = _load_video_pitch_module()
+        prof = await asyncio.to_thread(vpd.learn_selector_profile, ESSBOT_DB)
+    except Exception:
+        prof = {}
+    if isinstance(prof, dict) and prof.get("has_signal"):
+        sc = prof.get("signal_counts") or {}
+        lines.append(
+            f"\n🧠 <b>Контур 3 — Самообучение ядра отбора (АКТИВЕН):</b>\n"
+            f"• Сигналов в памяти: YouTube <b>{sc.get('youtube_pubs', 0)}</b> · "
+            f"взято в сборку <b>{sc.get('accepted_or_done', 0)}</b> · "
+            f"отклонено/провалы <b>{sc.get('rejected_or_flops', 0)}</b> · "
+            f"правок сценария <b>{sc.get('edited_scripts', 0)}</b>"
+        )
+        t_boosts = prof.get("trigger_boosts") or {}
+        t_labels = prof.get("trigger_labels") or {}
+        if t_boosts:
+            t_chips = [
+                f"{html.escape(str(t_labels.get(tc, tc)))} <b>{'+' if v > 0 else ''}{v:.1f}</b>"
+                for tc, v in list(t_boosts.items())[:5]
+                if abs(float(v)) >= 0.8
+            ]
+            if t_chips:
+                lines.append("• Веса триггеров: " + " · ".join(t_chips))
+        a_boosts = prof.get("author_boosts") or {}
+        if a_boosts:
+            top_pos = [(a, v) for a, v in a_boosts.items() if float(v) >= 1.5][:3]
+            top_neg = sorted([(a, v) for a, v in a_boosts.items() if float(v) <= -1.5], key=lambda kv: kv[1])[:3]
+            a_chips = [
+                f"<code>@{html.escape(a)}</code> <b>{'+' if v > 0 else ''}{v:.1f}</b>"
+                for a, v in [*top_pos, *top_neg]
+            ]
+            if a_chips:
+                lines.append("• Веса источников: " + " · ".join(a_chips))
     if note:
         lines.append(f"\n{note}")
 
