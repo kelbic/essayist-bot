@@ -11,8 +11,10 @@ twidgest read-only (candidates). Связующий ключ — Telegram user i
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
+from typing import Any
 
 from pathlib import Path
 import aiosqlite
@@ -1787,19 +1789,71 @@ class Store:
             )).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _match_youtube_entry_to_job_candidates(
+        entry: dict[str, Any],
+        candidates: list[dict[str, Any]],
+        claimed_job_ids: set[int],
+    ) -> int | None:
+        """Авто-сопоставление ролика YouTube Shorts с готовой задачей `video_jobs` (`state='done'`) без ручного `/vpub`."""
+        title = str(entry.get("title") or "").strip()
+        desc = str(entry.get("description") or "").strip()
+        yt_text = f"{title} {desc}".lower().replace("ё", "е")
+        yt_tokens = {w for w in re.findall(r"[а-яa-z0-9]{4,}", yt_text) if w not in {"видео", "shorts", "youtube", "нейросети", "нейросеть", "модель", "модели", "которые", "который", "только", "больше", "почти"}}
+        if not yt_tokens and len(title) < 8:
+            return None
+        title_clean = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", title.lower().replace("ё", "е"))).strip()
+        pub_dt = youtube_rss.parse_utc_datetime(entry.get("published_at_utc"))
+
+        best_jid: int | None = None
+        best_score = 0.0
+        for cand in candidates:
+            jid = int(cand["id"])
+            if jid in claimed_job_ids:
+                continue
+            time_bonus = 0.0
+            created_after_pub = False
+            if pub_dt is not None and cand.get("created_dt") is not None:
+                diff_s = (pub_dt - cand["created_dt"]).total_seconds()
+                if -7200 <= diff_s <= 48 * 3600:
+                    time_bonus = 0.18
+                elif -7200 <= diff_s <= 120 * 3600:
+                    time_bonus = 0.08
+                elif diff_s < -7200:
+                    created_after_pub = True
+            j_tokens = cand["tokens"]
+            overlap = len(yt_tokens & j_tokens)
+            exact_title_hit = bool(len(title_clean) >= 14 and title_clean[:28] in cand["clean_vo_hud"])
+            if overlap < 3 and not exact_title_hit:
+                continue
+            if created_after_pub and overlap < 4 and not exact_title_hit:
+                continue
+            denom = max(3, min(len(yt_tokens) or 3, 14))
+            score = (overlap / denom) + (0.65 if exact_title_hit else 0.0) + time_bonus
+            if score > best_score and score >= 0.36:
+                best_score = score
+                best_jid = jid
+        return best_jid
+
     async def record_youtube_rss_snapshot(
         self,
         entries: list[dict],
         *,
         channel_id: str = "",
         now_utc: datetime | str | None = None,
+        api_enrichment: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Сохраняет снимок YouTube RSS и фиксирует точки динамики `6h / 24h / 48h / 7d` по `video_id`."""
+        """Сохраняет снимок YouTube RSS (+ опциональное обогащение YouTube API), авто-линкует с `video_jobs`
+        и фиксирует точки динамики `6h / 24h / 48h / 7d` по `video_id`.
+        """
         now_dt = youtube_rss.parse_utc_datetime(now_utc) or datetime.now(timezone.utc)
         now_iso = youtube_rss.normalize_utc_iso(now_dt)
+        now_local = _now()
         upserted = 0
         checkpoints_saved: list[dict[str, Any]] = []
         linked_pubs = 0
+        auto_matched_jobs: list[dict[str, Any]] = []
+        api_map = api_enrichment or {}
 
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")
@@ -1808,23 +1862,76 @@ class Store:
                 "SELECT id, job_id, url, youtube_video_id FROM video_publications"
             )).fetchall()
             vid_to_pub: dict[str, tuple[int, int]] = {}
+            claimed_job_ids: set[int] = set()
             for pr in pub_rows:
                 p_vid = str(pr["youtube_video_id"] or "").strip() or youtube_rss.extract_youtube_video_id(pr["url"])
+                p_jid = int(pr["job_id"])
+                claimed_job_ids.add(p_jid)
                 if p_vid:
-                    vid_to_pub[p_vid] = (int(pr["id"]), int(pr["job_id"]))
+                    vid_to_pub[p_vid] = (int(pr["id"]), p_jid)
+
+            existing_yt_jobs = await (await db.execute(
+                "SELECT video_id, job_id FROM youtube_video_metrics WHERE job_id IS NOT NULL AND job_id > 0"
+            )).fetchall()
+            vid_to_existing_jid: dict[str, int] = {
+                str(r["video_id"]): int(r["job_id"]) for r in existing_yt_jobs if r["video_id"]
+            }
+            claimed_job_ids.update(vid_to_existing_jid.values())
+
+            # Подготавливаем кандидатов `done` из `video_jobs` для автоматической склейки без ручного `/vpub`
+            done_rows = await (await db.execute(
+                "SELECT * FROM video_jobs WHERE state='done' ORDER BY id DESC LIMIT 250"
+            )).fetchall()
+            job_candidates: list[dict[str, Any]] = []
+            done_jobs_by_id: dict[int, VideoJob] = {}
+            for dr in done_rows:
+                vj = self._row_to_video_job(dr)
+                done_jobs_by_id[vj.id] = vj
+                sc_d = vj.script_dict() or {}
+                vo_s = str(sc_d.get("voiceover_ru") or sc_d.get("voiceover_en") or "")
+                hud_s = str(sc_d.get("hud_title") or "")
+                src_s = str(vj.source_text or "")
+                full_low = f"{vo_s} {hud_s} {src_s}".lower().replace("ё", "е")
+                clean_vo_hud = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", f"{vo_s} {hud_s}".lower().replace("ё", "е"))).strip()
+                toks = {w for w in re.findall(r"[а-яa-z0-9]{4,}", full_low) if w not in {"видео", "shorts", "youtube", "нейросети", "нейросеть", "модель", "модели", "которые", "который", "только", "больше", "почти"}}
+                job_candidates.append(
+                    {
+                        "id": vj.id,
+                        "full_text": full_low,
+                        "clean_vo_hud": clean_vo_hud,
+                        "tokens": toks,
+                        "created_dt": youtube_rss.parse_utc_datetime(vj.created_at),
+                    }
+                )
 
             for ent in entries or []:
                 vid = youtube_rss.extract_youtube_video_id(ent.get("video_id") or ent.get("url"))
                 if not vid:
                     continue
+                extra = api_map.get(vid) or {}
                 eff_ch = str(ent.get("channel_id") or channel_id or "").strip()
-                title = str(ent.get("title") or "").strip()[:200]
+                title = str(extra.get("title") or ent.get("title") or "").strip()[:200]
+                desc = str(extra.get("description") or ent.get("description") or "").strip()[:800]
                 url = str(ent.get("url") or f"https://www.youtube.com/shorts/{vid}").strip()[:400]
-                pub_utc = youtube_rss.normalize_utc_iso(ent.get("published_at_utc"))
-                views = max(0, int(ent.get("views") or 0))
-                likes = max(0, int(ent.get("likes") or 0))
+                pub_utc = youtube_rss.normalize_utc_iso(ent.get("published_at_utc") or extra.get("published_at_utc"))
+                views = max(0, int(extra.get("views") if extra.get("views") is not None else (ent.get("views") or 0)))
+                likes = max(0, int(extra.get("likes") if extra.get("likes") is not None else (ent.get("likes") or 0)))
+                hold_3s = extra.get("hold_3s_pct")
+                avg_vp = extra.get("avg_view_pct")
+                comments_n = extra.get("comments")
+
                 matched_pub = vid_to_pub.get(vid)
-                matched_job_id = matched_pub[1] if matched_pub else None
+                matched_job_id: int | None = matched_pub[1] if matched_pub else vid_to_existing_jid.get(vid)
+                if matched_job_id is None:
+                    auto_jid = self._match_youtube_entry_to_job_candidates(
+                        {"title": title, "description": desc, "published_at_utc": pub_utc},
+                        job_candidates,
+                        claimed_job_ids,
+                    )
+                    if auto_jid is not None:
+                        matched_job_id = auto_jid
+                        claimed_job_ids.add(auto_jid)
+                        auto_matched_jobs.append({"video_id": vid, "job_id": auto_jid, "title": title})
 
                 await db.execute(
                     "INSERT INTO youtube_video_metrics("
@@ -1882,10 +1989,70 @@ class Store:
                         "youtube_video_id=?, "
                         "views=?, "
                         "likes=?, "
+                        "hold_3s_pct=COALESCE(?, hold_3s_pct), "
+                        "avg_view_pct=COALESCE(?, avg_view_pct), "
+                        "comments=COALESCE(?, comments), "
                         "published_at_utc=CASE WHEN ? != '' THEN ? ELSE published_at_utc END, "
                         "updated_at=? "
                         "WHERE id=?",
-                        (vid, views, likes, pub_utc, pub_utc, now_iso, matched_pub[0]),
+                        (vid, views, likes, hold_3s, avg_vp, comments_n, pub_utc, pub_utc, now_iso, matched_pub[0]),
+                    )
+                    linked_pubs += 1
+                elif matched_job_id is not None and matched_job_id in done_jobs_by_id:
+                    # Авто-создание записи `video_publications` для сматченного ролика с полной атрибуцией задачи!
+                    vj_m = done_jobs_by_id[matched_job_id]
+                    ov_m = vj_m.job_overrides()
+                    sc_m = vj_m.script_dict()
+                    cp_m = _extract_concept_passport_dict(sc_m)
+                    attr_m = self.extract_job_publication_attribution(vj_m)
+                    eff_prof_m = str(ov_m.get("script_profile") or ov_m.get("__script_profile") or "hook_first").strip()
+                    eff_caps_m = str(ov_m.get("captions_mode") or ov_m.get("__captions_mode") or "karaoke").strip()
+                    await db.execute(
+                        "INSERT INTO video_publications("
+                        "job_id, platform, url, published_at, published_at_utc, views, likes, "
+                        "avg_view_pct, completion_pct, hold_3s_pct, comments, "
+                        "script_profile, captions_mode, theme, visual_style, prompt_version, scenes_count, "
+                        "voice_id, motion_mode, topic_claim_status, youtube_video_id, "
+                        "format_tag, angle_label, hook_text, concept_line, updated_at"
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(job_id, platform) DO UPDATE SET "
+                        "url=excluded.url, "
+                        "published_at_utc=CASE WHEN excluded.published_at_utc != '' THEN excluded.published_at_utc ELSE video_publications.published_at_utc END, "
+                        "views=excluded.views, "
+                        "likes=excluded.likes, "
+                        "avg_view_pct=COALESCE(excluded.avg_view_pct, video_publications.avg_view_pct), "
+                        "hold_3s_pct=COALESCE(excluded.hold_3s_pct, video_publications.hold_3s_pct), "
+                        "comments=COALESCE(excluded.comments, video_publications.comments), "
+                        "youtube_video_id=excluded.youtube_video_id, "
+                        "updated_at=excluded.updated_at",
+                        (
+                            matched_job_id,
+                            "shorts",
+                            url,
+                            now_local,
+                            pub_utc or now_iso,
+                            views,
+                            likes,
+                            avg_vp,
+                            None,
+                            hold_3s,
+                            int(comments_n or 0),
+                            eff_prof_m,
+                            eff_caps_m,
+                            vj_m.theme,
+                            attr_m["visual_style"] or vj_m.theme,
+                            attr_m["prompt_version"],
+                            attr_m["scenes_count"],
+                            attr_m["voice_id"],
+                            attr_m["motion_mode"],
+                            attr_m["topic_claim_status"],
+                            vid,
+                            cp_m["format_tag"],
+                            cp_m["angle_label"],
+                            cp_m["hook_text"] or title[:120],
+                            cp_m["concept_line"],
+                            now_iso,
+                        ),
                     )
                     linked_pubs += 1
             await db.commit()
@@ -1894,7 +2061,56 @@ class Store:
             "videos_upserted": upserted,
             "checkpoints_saved": checkpoints_saved,
             "linked_publications_updated": linked_pubs,
+            "auto_matched_jobs": auto_matched_jobs,
         }
+
+    async def list_enriched_publications_for_loop(self, limit: int = 120) -> list[dict[str, Any]]:
+        """Возвращает публикации, склеенные с `video_jobs` и `youtube_video_metrics` для графа автоулучшения."""
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                "SELECT p.*, "
+                "m.title AS yt_title, m.published_at_utc AS yt_published_at_utc, "
+                "m.views_6h, m.views_24h, m.views_48h, m.views_7d, "
+                "j.script_json, j.work_dir, j.source_text "
+                "FROM video_publications p "
+                "LEFT JOIN youtube_video_metrics m ON m.video_id = p.youtube_video_id "
+                "LEFT JOIN video_jobs j ON j.id = p.job_id "
+                "WHERE p.platform = 'shorts' "
+                "ORDER BY CASE WHEN p.published_at_utc != '' THEN p.published_at_utc ELSE p.updated_at END DESC "
+                "LIMIT ?",
+                (int(limit),),
+            )).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            sc_raw = d.pop("script_json", "") or ""
+            try:
+                sc = json.loads(sc_raw) if sc_raw else {}
+            except Exception:
+                sc = {}
+            vo = str(sc.get("voiceover_ru") or sc.get("voiceover_en") or "").strip()
+            beats = [b for b in (sc.get("beats") or []) if isinstance(b, dict)]
+            wd_str = str(d.get("work_dir") or "").strip()
+            dur_s = 0.0
+            has_source_card = any(b.get("media_mode") == "source" for b in beats)
+            if wd_str:
+                sd_p = Path(wd_str) / "story_data.json"
+                if sd_p.is_file():
+                    try:
+                        dur_s = round(float((json.loads(sd_p.read_text("utf-8")) or {}).get("duration_s") or 0.0), 1)
+                    except Exception:
+                        dur_s = 0.0
+            first_sent = re.split(r"(?<=[.!?…])\s+", vo, maxsplit=1)[0].strip() if vo else ""
+            d["voiceover"] = vo
+            d["first_line"] = first_sent or str(d.get("hook_text") or "")
+            d["title"] = str(d.get("yt_title") or sc.get("hud_title") or first_sent)[:160]
+            d["duration_s"] = dur_s
+            d["has_source_card"] = has_source_card
+            d["beat_titles"] = [str(b.get("title") or "")[:40] for b in beats[:6]]
+            out.append(d)
+        return out
 
     async def list_youtube_video_metrics(self, limit: int = 15) -> list[dict]:
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:

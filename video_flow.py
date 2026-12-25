@@ -1854,6 +1854,8 @@ def _format_script_card(
     arch = str(sp.get("archetype") or "").strip()
     arch_note = f" · 🎥 <code>{html.escape(arch[:20])}</code>" if arch else ""
     osint_note = " · 🔎 OSINT" if osint_enriched else ""
+    pb_ver_card = script.get("playbook_version")
+    loop_note = f" · 📈 loop:v{int(pb_ver_card)}" if str(pb_ver_card or "").isdigit() and int(pb_ver_card) > 0 else ""
     raw_mq = script.get("media_queries") or legacy_v.get("media_queries") or []
     media_queries = [str(q).strip() for q in raw_mq if str(q or "").strip()][:2]
     mq_line = (
@@ -1979,7 +1981,7 @@ def _format_script_card(
     )
     return (
         f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · {fmt_len_badge} · Шаг 1/3 — Сценарий</b>\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{outlier_line}{vfit_warn}{density_hint_line}{fg_line}{sync_line}{pre_line}{ret_line}\n\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{loop_note}{mq_line}{unf_line}{outlier_line}{vfit_warn}{density_hint_line}{fg_line}{sync_line}{pre_line}{ret_line}\n\n"
         f"<b>Посценовая озвучка (<code>{html.escape(voice_card_lbl)}</code>):</b>\n"
         f"{vo_block_html}\n\n"
         f"<b>План кадров ({len(beat_lines)}):</b>\n"

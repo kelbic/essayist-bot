@@ -50,3 +50,4 @@ publish_log.jsonl
 *.jsonl
 video_jobs/
 assets/characters/
+channel_playbook.json

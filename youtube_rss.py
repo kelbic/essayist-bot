@@ -178,10 +178,12 @@ def parse_youtube_feed_xml(xml_data: bytes | str) -> dict[str, Any]:
 
         views = 0
         likes = 0
+        description = ""
         mgroup = entry.find(f"{_MEDIA_NS}group")
         if mgroup is not None:
             if not title:
                 title = (mgroup.findtext(f"{_MEDIA_NS}title") or "").strip()
+            description = (mgroup.findtext(f"{_MEDIA_NS}description") or "").strip()
             comm = mgroup.find(f"{_MEDIA_NS}community")
             if comm is not None:
                 stats_el = comm.find(f"{_MEDIA_NS}statistics")
@@ -199,6 +201,7 @@ def parse_youtube_feed_xml(xml_data: bytes | str) -> dict[str, Any]:
                 "video_id": vid,
                 "channel_id": entry_ch or ch_id,
                 "title": title[:200],
+                "description": description[:800],
                 "url": link_url[:400],
                 "published_at_utc": pub_utc,
                 "updated_at_utc": upd_utc,

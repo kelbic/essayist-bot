@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import math
 import os
@@ -42,11 +43,13 @@ import crosslinks
 import essayist as _essayist_mod
 import store
 import video_flow
+import youtube_analytics
 import youtube_rss
 from essayist import generate_essay
 
 load_dotenv()
 ADMIN = int(os.environ.get("ADMIN_USER_ID", "0"))
+DEFAULT_KELBIC_YOUTUBE_CHANNEL_ID = "UCYR9k55YiuTW6PkQBINCekg"
 
 # Антифлуд для алертов админу об инфра-ошибках (мёртвая модель/API).
 # Не чаще раза в 10 минут — чтобы шквал ошибок не завалил админа сотней сообщений.
@@ -1043,28 +1046,121 @@ async def cmd_vpub(message: Message, command: CommandObject) -> None:
 YOUTUBE_STATS_POLL_SECONDS = 3600
 
 
+def _load_growth_loop_module():
+    import sys as _sys
+
+    tw_root = str(video_flow.TWIDGEST_ROOT)
+    if tw_root not in _sys.path:
+        _sys.path.insert(0, tw_root)
+    from core import channel_growth_loop as cgl  # type: ignore[import-not-found]
+
+    return cgl
+
+
+def _playbook_file_path() -> Path:
+    cgl = _load_growth_loop_module()
+    p = cgl.resolve_playbook_path(essayist_db=st.db_path)
+    return p if p is not None else (Path(st.db_path).resolve().parent / "channel_playbook.json")
+
+
+def _read_saved_playbook() -> dict | None:
+    p = _playbook_file_path()
+    if not p.is_file():
+        return None
+    try:
+        doc = json.loads(p.read_text("utf-8"))
+        return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+async def refresh_channel_growth_playbook(
+    st_obj: store.Store,
+    *,
+    use_llm: bool = False,
+    llm_json_fn=None,
+    now_utc: datetime | None = None,
+) -> dict:
+    """Пересчитывает `channel_playbook.json` по статистике отстоявшихся Shorts канала."""
+    cgl = _load_growth_loop_module()
+    pubs = await st_obj.list_enriched_publications_for_loop(limit=120)
+    pb_path = cgl.resolve_playbook_path(essayist_db=st_obj.db_path) or (
+        Path(st_obj.db_path).resolve().parent / "channel_playbook.json"
+    )
+    prev_pb = None
+    if pb_path.is_file():
+        try:
+            prev_pb = json.loads(pb_path.read_text("utf-8"))
+        except (OSError, ValueError):
+            prev_pb = None
+    res = await asyncio.to_thread(
+        cgl.evolve_channel_playbook,
+        pubs,
+        prev_playbook=prev_pb if isinstance(prev_pb, dict) else None,
+        use_llm=use_llm,
+        llm_json_fn=llm_json_fn,
+        now_utc=now_utc,
+    )
+    if res.get("ok") and isinstance(res.get("playbook"), dict):
+        cgl.save_playbook_atomic(pb_path, res["playbook"])
+        res["playbook_path"] = str(pb_path)
+    return res
+
+
 async def poll_youtube_channel_stats_once(
     st_obj: store.Store,
     *,
     channel_id: str = "",
     http_get=None,
+    api_http_json=None,
     now_utc: datetime | None = None,
+    auto_refresh_playbook: bool = True,
 ) -> dict:
-    """Опрашивает публичный YouTube RSS фид канала ($0.00) и фиксирует точки `6h / 24h / 48h / 7d`."""
+    """Node 1: опрашивает YouTube RSS (+ YouTube Data/Analytics API при наличии ключей),
+    автоматически связывает Shorts с `video_jobs`, пишет точки `6h/24h/48h/7d` и при новых данных обновляет Playbook.
+    """
     saved_cid = await st_obj.get_setting("youtube_channel_id", "")
     cid = youtube_rss.resolve_configured_youtube_channel_id(channel_id, saved_cid)
     if not cid:
         return {"ok": False, "reason": "no_channel_id", "channel_id": ""}
     feed = await asyncio.to_thread(youtube_rss.fetch_youtube_channel_feed, cid, http_get=http_get)
+    entries = list(feed.get("entries") or [])
+    api_enrichment: dict = {}
+    api_mode = youtube_analytics.describe_connection_mode()
+    if entries and (api_http_json is not None or (api_mode["mode"] != "rss_public" and not os.environ.get("PYTEST_CURRENT_TEST"))):
+        try:
+            vids = [str(e.get("video_id") or "") for e in entries if e.get("video_id")]
+            api_enrichment = await asyncio.to_thread(
+                youtube_analytics.fetch_optional_api_enrichment,
+                vids,
+                http_json=api_http_json,
+            )
+        except Exception as api_exc:
+            log.warning("youtube_analytics optional enrichment degraded to RSS: %s", api_exc)
+
     snap = await st_obj.record_youtube_rss_snapshot(
-        feed.get("entries") or [],
+        entries,
         channel_id=str(feed.get("channel_id") or cid),
         now_utc=now_utc,
+        api_enrichment=api_enrichment or None,
     )
+    playbook_refreshed = False
+    if auto_refresh_playbook and not os.environ.get("PYTEST_CURRENT_TEST"):
+        pb_p = (Path(st_obj.db_path).resolve().parent / "channel_playbook.json")
+        has_settled_cp = any(c.get("checkpoint") in ("24h", "48h", "7d") for c in (snap.get("checkpoints_saved") or []))
+        if not pb_p.is_file() or has_settled_cp or bool(snap.get("auto_matched_jobs")):
+            try:
+                pb_res = await refresh_channel_growth_playbook(st_obj, use_llm=False, now_utc=now_utc)
+                playbook_refreshed = bool(pb_res.get("ok"))
+            except Exception as pb_exc:
+                log.warning("auto refresh_channel_growth_playbook skipped: %s", pb_exc)
     return {
         "ok": True,
         "channel_id": str(feed.get("channel_id") or cid),
         "channel_title": str(feed.get("channel_title") or ""),
+        "api_mode": api_mode["mode"],
+        "api_enriched_count": len(api_enrichment),
+        "playbook_refreshed": playbook_refreshed,
         **snap,
     }
 
@@ -1142,6 +1238,180 @@ async def cmd_vstats(message: Message, command: CommandObject) -> None:
             f"<b>{int(r.get('views') or 0)}</b>👁 · <b>{int(r.get('likes') or 0)}</b>👍{cp_line}"
         )
     await message.answer("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
+
+
+def _kb_vloop(enabled: bool) -> InlineKeyboardMarkup:
+    tog_lbl = "⏸ Выкл подмес в сценарист" if enabled else "▶️ Вкл подмес в сценарист"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Пересобрать Playbook (LLM)", callback_data="vloop:evolve")],
+            [
+                InlineKeyboardButton(text="📡 Опросить YouTube", callback_data="vloop:poll"),
+                InlineKeyboardButton(text=tog_lbl, callback_data="vloop:toggle"),
+            ],
+            [InlineKeyboardButton(text="🔑 Как подключить YouTube API", callback_data="vloop:api_help")],
+        ]
+    )
+
+
+async def _format_vloop_dashboard(poll_note: str = "") -> tuple[str, InlineKeyboardMarkup]:
+    saved_cid = await st.get_setting("youtube_channel_id", "")
+    cid = youtube_rss.resolve_configured_youtube_channel_id("", saved_cid) or DEFAULT_KELBIC_YOUTUBE_CHANNEL_ID
+    conn_info = youtube_analytics.describe_connection_mode()
+    pubs = await st.list_enriched_publications_for_loop(limit=120)
+    cgl = _load_growth_loop_module()
+    cohort = cgl.evaluate_channel_cohorts(pubs)
+    pb = _read_saved_playbook()
+    enabled = bool((pb or {}).get("enabled", True))
+
+    head = [
+        "🔁 <b>Граф автоулучшения канала (Loop &amp; Playbook)</b>",
+        *( [poll_note.strip()] if poll_note.strip() else [] ),
+        f"• Канал: <code>{html.escape(cid)}</code> · источник: <i>{html.escape(conn_info['label'])}</i>",
+        f"• Сматчено Shorts ⇄ сборки: <b>{len(pubs)}</b> (отстоялось ≥16ч: <b>{cohort['settled_count']}</b>, свежих в посеве: {cohort['pending_fresh_count']})",
+    ]
+    if cohort["settled_count"] > 0:
+        head.append(
+            f"• Медиана канала: <b>{int(round(cohort['median_views']))}</b>👁 · ER лайков: <b>{cohort['median_like_rate_pct']}%</b> · "
+            f"пробой полки 1000+: <b>{cohort['shelf_break_rate_pct']}%</b> ({cohort.get('shelf_break_count', 0)}/{cohort['settled_count']})"
+        )
+
+    if not pb:
+        head.append(
+            "\nℹ️ <code>channel_playbook.json</code> ещё не собран — нажми «🔄 Пересобрать Playbook (LLM)» ниже."
+        )
+        return "\n".join(head), _kb_vloop(enabled)
+
+    st_badge = "✅ АКТИВЕН (подмешивается в Сценарист + Критик хука + Режиссёр)" if enabled else "⏸ НА ПАУЗЕ"
+    rec = pb.get("recommended_defaults") or {}
+    dur_w = rec.get("duration_window_s") or [24, 34]
+    head.extend(
+        [
+            f"• Playbook: <b>v{int(pb.get('version') or 1)}</b> ({html.escape(str(pb.get('evolved_by') or 'stats'))}) — {st_badge}",
+            f"• Лучший коридор по данным: <b>{rec.get('scenes', 6)} сцен · {dur_w[0]}–{dur_w[1]}с · {html.escape(', '.join(rec.get('top_styles') or ['cartoon_35mm']))} · {html.escape(str(rec.get('motion_mode') or 'i2v_rhythm'))}</b>",
+        ]
+    )
+    wins = pb.get("winning_hook_rules") or []
+    if wins:
+        head.append("\n🏆 <b>Рабочие приёмы хука (Node 4 → Writer):</b>\n" + "\n".join(f"• {html.escape(str(w))}" for w in wins[:3]))
+    antis = pb.get("anti_patterns") or []
+    if antis:
+        head.append("\n🚫 <b>Анти-паттерны &lt;400 просм. (Node 4 → Self-Correction Loop):</b>\n" + "\n".join(f"• {html.escape(str(a))}" for a in antis[:3]))
+    dirs = pb.get("scene_director_rules") or []
+    if dirs:
+        head.append("\n🎬 <b>Правила раскадровки (Node 4 → Director):</b>\n" + "\n".join(f"• {html.escape(str(d))}" for d in dirs[:2]))
+    return "\n".join(head)[:4050], _kb_vloop(enabled)
+
+
+@dp.message(Command("vloop"))
+async def cmd_vloop(message: Message, command: CommandObject) -> None:
+    """Панель графа автотрекинга YouTube и самообновляющегося `channel_playbook.json`."""
+    if not _is_admin(message.from_user.id):
+        return
+    arg = (command.args or "").strip().lower()
+    note = ""
+    if arg in ("evolve", "rebuild", "llm"):
+        wait_m = await message.answer("🧠 Опрашиваю YouTube и пересобираю Playbook через LLM-критика по лидерам/аутсайдерам канала…")
+        saved_cid = await st.get_setting("youtube_channel_id", "") or DEFAULT_KELBIC_YOUTUBE_CHANNEL_ID
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                await poll_youtube_channel_stats_once(st, channel_id=saved_cid, auto_refresh_playbook=False)
+            except Exception as exc:
+                log.warning("vloop poll error: %s", exc)
+        ev_res = await refresh_channel_growth_playbook(st, use_llm=True)
+        try:
+            await wait_m.delete()
+        except Exception:
+            pass
+        note = (
+            f"✅ Playbook обновлён до <b>v{ev_res['playbook']['version']}</b> ({html.escape(ev_res['playbook']['evolved_by'])})."
+            if ev_res.get("ok")
+            else f"⚠️ {html.escape(str(ev_res.get('reason') or 'не удалось обновить'))}"
+        )
+    elif arg in ("on", "off", "toggle"):
+        pb = _read_saved_playbook()
+        if pb is None:
+            ev_res = await refresh_channel_growth_playbook(st, use_llm=False)
+            pb = ev_res.get("playbook") if ev_res.get("ok") else None
+        if pb is not None:
+            new_en = True if arg == "on" else (False if arg == "off" else (not bool(pb.get("enabled", True))))
+            pb["enabled"] = new_en
+            _load_growth_loop_module().save_playbook_atomic(_playbook_file_path(), pb)
+            note = "✅ Автоподмес Playbook включён." if new_en else "⏸ Автоподмес Playbook поставлен на паузу."
+    txt, kb = await _format_vloop_dashboard(note)
+    await message.answer(txt, parse_mode="HTML", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("vloop:"))
+async def cb_vloop(cq: CallbackQuery) -> None:
+    if not _is_admin(cq.from_user.id):
+        await cq.answer("Только для владельца", show_alert=True)
+        return
+    act = (cq.data or "").split(":", 1)[1]
+    if act == "api_help":
+        await cq.answer()
+        help_html = (
+            "🔑 <b>Как подключить официальный YouTube Analytics API v2 ($0.00):</b>\n\n"
+            "Сейчас уже работает бесплатный RSS-трекер (просмотры + лайки 6ч/24ч/48ч/7д + авто-склейка со сборками).\n"
+            "Чтобы добавить в граф <b>% не смахнувших хук (`engagedViews`)</b>, <b>средний % досмотра (`averageViewPercentage`)</b> и <b>подписки с каждого Short</b>:\n\n"
+            "1️⃣ В <a href=\"https://console.cloud.google.com/apis/library\">Google Cloud Console</a> создай проект и включи <b>YouTube Data API v3</b> и <b>YouTube Analytics API</b>.\n"
+            "2️⃣ В <i>Credentials → Create Credentials → OAuth client ID</i> выбери тип <b>Desktop app</b> (в <i>OAuth consent screen → Audience</i> добавь свой Google-аккаунт канала в Test users).\n"
+            "3️⃣ Запусти одноразовый скрипт (запрашивает строго read-only права):\n"
+            "<code>/root/twidgest-bot/venv/bin/python /root/essayist-bot/scripts/youtube_oauth_setup.py --client-id ID --client-secret SECRET</code>\n"
+            "4️⃣ Вставь выданные 3 строки <code>YOUTUBE_OAUTH_*</code> в <code>/etc/essayist-video.env</code> и перезапусти <code>essayist-bot.service</code> — трекер подхватит удержание автоматически."
+        )
+        if cq.message:
+            await cq.message.answer(help_html, parse_mode="HTML", disable_web_page_preview=True)
+        return
+
+    if act == "poll":
+        await cq.answer("Опрашиваю YouTube…")
+        cid = (await st.get_setting("youtube_channel_id", "")) or DEFAULT_KELBIC_YOUTUBE_CHANNEL_ID
+        try:
+            res = await poll_youtube_channel_stats_once(st, channel_id=cid)
+            m_cnt = len(res.get("auto_matched_jobs") or [])
+            note = f"📡 Обновлено роликов: <b>{res.get('videos_upserted', 0)}</b> · новых связок со сборками: <b>{m_cnt}</b>"
+        except Exception as exc:
+            note = f"⚠️ Ошибка опроса: {html.escape(str(exc)[:140])}"
+        txt, kb = await _format_vloop_dashboard(note)
+        if cq.message:
+            await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if act == "toggle":
+        pb = _read_saved_playbook()
+        if pb is None:
+            ev_res = await refresh_channel_growth_playbook(st, use_llm=False)
+            pb = ev_res.get("playbook") if ev_res.get("ok") else None
+        if pb is None:
+            await cq.answer("Сначала собери Playbook (нужно >= 5 отстоявшихся Shorts)", show_alert=True)
+            return
+        pb["enabled"] = not bool(pb.get("enabled", True))
+        _load_growth_loop_module().save_playbook_atomic(_playbook_file_path(), pb)
+        await cq.answer("Включено" if pb["enabled"] else "На паузе")
+        txt, kb = await _format_vloop_dashboard()
+        if cq.message:
+            await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
+        return
+
+    if act == "evolve":
+        await cq.answer("Пересобираю Playbook через LLM…")
+        cid = (await st.get_setting("youtube_channel_id", "")) or DEFAULT_KELBIC_YOUTUBE_CHANNEL_ID
+        if not os.environ.get("PYTEST_CURRENT_TEST"):
+            try:
+                await poll_youtube_channel_stats_once(st, channel_id=cid, auto_refresh_playbook=False)
+            except Exception as exc:
+                log.warning("cb_vloop poll warning: %s", exc)
+        ev_res = await refresh_channel_growth_playbook(st, use_llm=True)
+        note = (
+            f"✅ Playbook пересобран: <b>v{ev_res['playbook']['version']}</b> ({html.escape(ev_res['playbook']['evolved_by'])})"
+            if ev_res.get("ok")
+            else f"⚠️ {html.escape(str(ev_res.get('reason') or 'ошибка'))}"
+        )
+        txt, kb = await _format_vloop_dashboard(note)
+        if cq.message:
+            await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
+        return
 
 
 def _find_outliers_sync(twidgest_db: str, min_mult: float = 10.0, limit: int = 8) -> list[dict]:
@@ -2110,6 +2380,8 @@ async def main() -> None:
     if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN не задан в .env")
     await st.init()
+    if not await st.get_setting("youtube_channel_id", ""):
+        await st.set_setting("youtube_channel_id", DEFAULT_KELBIC_YOUTUBE_CHANNEL_ID)
     await st.seed_default_video_testers(
         list(video_flow.DEFAULT_VIDEO_TESTER_USERNAMES),
         note="тестирование видео",
@@ -2127,6 +2399,8 @@ async def main() -> None:
     asyncio.create_task(youtube_stats_loop())
     await bot.set_my_commands([
         BotCommand(command="start", description="Начать / зарегистрироваться у бота"),
+        BotCommand(command="vloop", description="Граф автоулучшения Shorts и Playbook канала"),
+        BotCommand(command="vstats", description="Динамика просмотров и лайков YouTube (6ч/24ч/48ч/7д)"),
         BotCommand(command="essay", description="Разбор: выбрать тему канала — /essay <id> [all]"),
         BotCommand(command="timer", description="Автоподбор: вкл/выкл и частота по каналам"),
         BotCommand(command="help", description="Справка по командам"),

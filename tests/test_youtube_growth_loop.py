@@ -1,0 +1,213 @@
+"""Тесты авто-склейки YouTube Shorts ⇄ `video_jobs`, коннектора YouTube Analytics API и панели `/vloop`."""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from aiogram.filters import CommandObject
+
+import bot as bot_mod
+import store
+import youtube_analytics as ya
+
+
+RSS_WITH_DESCRIPTIONS = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015"
+      xmlns:media="http://search.yahoo.com/mrss/"
+      xmlns="http://www.w3.org/2005/Atom">
+  <yt:channelId>UCYR9k55YiuTW6PkQBINCekg</yt:channelId>
+  <title>Kelbic</title>
+  <entry>
+    <id>yt:video:6l8rzEYLTR8</id>
+    <yt:videoId>6l8rzEYLTR8</yt:videoId>
+    <title>«У меня на руках настоящий диплом, но настоящего образования я не получил»</title>
+    <published>2026-12-22T09:09:54+00:00</published>
+    <media:group>
+      <media:description>Американский программист потратил 1500 долларов, чтобы ИИ прошёл за него 16 месяцев университета.</media:description>
+      <media:community>
+        <media:starRating count="100" average="5.00" min="1" max="5"/>
+        <media:statistics views="6253"/>
+      </media:community>
+    </media:group>
+  </entry>
+  <entry>
+    <id>yt:video:MKKLGtxKSiE</id>
+    <yt:videoId>MKKLGtxKSiE</yt:videoId>
+    <title>Чему котята учат роботов</title>
+    <published>2026-12-24T09:16:04+00:00</published>
+    <media:group>
+      <media:description>Один котёнок ходил сам, а второго носили в корзине в классическом опыте восприятия.</media:description>
+      <media:community>
+        <media:starRating count="52" average="5.00" min="1" max="5"/>
+        <media:statistics views="1635"/>
+      </media:community>
+    </media:group>
+  </entry>
+  <entry>
+    <id>yt:video:nUNNraISwj0</id>
+    <yt:videoId>nUNNraISwj0</yt:videoId>
+    <title>Anthropic выпустила язык Rattle</title>
+    <published>2026-12-19T05:41:43+00:00</published>
+    <media:group>
+      <media:description>Anthropic выпустила язык программирования Rattle, где корректность доказывается до байтов x86.</media:description>
+      <media:community>
+        <media:starRating count="0" average="0.00" min="1" max="5"/>
+        <media:statistics views="173"/>
+      </media:community>
+    </media:group>
+  </entry>
+  <entry>
+    <id>yt:video:vT4_1VXgvPs</id>
+    <yt:videoId>vT4_1VXgvPs</yt:videoId>
+    <title>Вы смотрели фильм Стивена Спилберга «Искусственный разум»?</title>
+    <published>2026-12-22T14:20:50+00:00</published>
+    <media:group>
+      <media:description>Робота-мальчика находят во льдах спустя две тысячи лет в финале фильма Спилберга.</media:description>
+      <media:community>
+        <media:starRating count="93" average="5.00" min="1" max="5"/>
+        <media:statistics views="3967"/>
+      </media:community>
+    </media:group>
+  </entry>
+  <entry>
+    <id>yt:video:EROG1Gm91kk</id>
+    <yt:videoId>EROG1Gm91kk</yt:videoId>
+    <title>OpenAI запустила Skydive</title>
+    <published>2026-12-14T21:51:43+00:00</published>
+    <media:group>
+      <media:description>OpenAI запустила Skydive под девизом вы говорите Skydive делает.</media:description>
+      <media:community>
+        <media:starRating count="3" average="5.00" min="1" max="5"/>
+        <media:statistics views="275"/>
+      </media:community>
+    </media:group>
+  </entry>
+</feed>
+"""
+
+
+def test_youtube_analytics_oauth_and_data_api_enrichment() -> None:
+    assert ya.parse_iso8601_duration_sec("PT34S") == 34
+    assert ya.parse_iso8601_duration_sec("PT1M5S") == 65
+
+    def _fake_google_http(url: str, *, method: str = "GET", headers=None, form_body=None, **_kw):
+        if "oauth2.googleapis.com/token" in url:
+            assert method == "POST" and form_body["grant_type"] == "refresh_token"
+            return {"access_token": "ya29.mock_token"}
+        if "googleapis.com/youtube/v3/videos" in url:
+            assert headers["Authorization"] == "Bearer ya29.mock_token"
+            return {
+                "items": [
+                    {
+                        "id": "6l8rzEYLTR8",
+                        "snippet": {"title": "Диплом за 1500$", "description": "Кейс с ботом", "publishedAt": "2026-12-22T09:09:54Z"},
+                        "contentDetails": {"duration": "PT34S"},
+                        "statistics": {"viewCount": "6300", "likeCount": "102", "commentCount": "19"},
+                    }
+                ]
+            }
+        if "youtubeanalytics.googleapis.com/v2/reports" in url:
+            return {
+                "columnHeaders": [
+                    {"name": "video"},
+                    {"name": "views"},
+                    {"name": "engagedViews"},
+                    {"name": "likes"},
+                    {"name": "comments"},
+                    {"name": "shares"},
+                    {"name": "subscribersGained"},
+                    {"name": "subscribersLost"},
+                    {"name": "averageViewDuration"},
+                    {"name": "averageViewPercentage"},
+                ],
+                "rows": [
+                    ["6l8rzEYLTR8", 6100, 4636, 99, 18, 41, 7, 1, 29.8, 87.6],
+                ],
+            }
+        raise AssertionError(f"Unexpected URL {url}")
+
+    enriched = ya.fetch_optional_api_enrichment(
+        ["6l8rzEYLTR8"],
+        creds={"client_id": "cid", "client_secret": "sec", "refresh_token": "rtok", "api_key": ""},
+        http_json=_fake_google_http,
+    )
+    rec = enriched["6l8rzEYLTR8"]
+    assert rec["views"] == 6300  # берётся свежий максимум Data API vs Analytics
+    assert rec["comments"] == 19
+    assert rec["hold_3s_pct"] == 76.0  # 4636 / 6100
+    assert rec["avg_view_pct"] == 87.6
+    assert rec["subs_net"] == 6
+
+
+@pytest.mark.asyncio
+async def test_auto_match_youtube_shorts_to_jobs_and_vloop_playbook(tmp_path: Path, monkeypatch) -> None:
+    db_p = tmp_path / "loop_test.db"
+    st = store.Store(str(db_p))
+    await st.init()
+    await st.set_setting("youtube_channel_id", "UCYR9k55YiuTW6PkQBINCekg")
+
+    specs = [
+        ("cartoon", 6, "Один американский программист потратил 1500 долларов, чтобы ИИ прошёл за него 16 месяцев университета и получил настоящий диплом."),
+        ("cartoon_35mm", 6, "Один котёнок ходил сам, а второго носили в корзине, и только активный котёнок научился видеть препятствия."),
+        ("cartoon", 4, "Anthropic выпустила язык программирования Rattle, где корректность программ доказывается до байтов x86."),
+        ("true_crime", 6, "Вы смотрели фильм Стивена Спилберга Искусственный разум? Робота-мальчика находят во льдах спустя две тысячи лет."),
+        ("cartoon", 4, "OpenAI запустила сервис Skydive под девизом вы говорите, Skydive делает."),
+    ]
+    created_jids = []
+    for idx, (theme, n_sc, vo) in enumerate(specs, 1):
+        wd = tmp_path / f"job_{idx}"
+        wd.mkdir()
+        (wd / "story_data.json").write_text(json.dumps({"duration_s": 31.0 if n_sc == 6 else 20.0}), encoding="utf-8")
+        sc = {"theme": theme, "voiceover_ru": vo, "hud_title": vo[:32].upper(), "beats": [{"index": i, "title": f"S{i}"} for i in range(1, n_sc + 1)]}
+        jid = await st.create_video_job(user_id=265715923, source_text=vo, work_dir=str(wd), state="rendering")
+        await st.update_video_job(jid, state="done", theme=theme, prompt_version="v5_prose_first", script_json=json.dumps(sc, ensure_ascii=False))
+        await st.sync_job_export_attribution(jid, motion_mode="i2v_rhythm", voice_id="author_male", visual_style=theme, scenes_count=n_sc)
+        created_jids.append(jid)
+
+    # Опрашиваем RSS (+ мок Analytics API для первого ролика) — все 5 Shorts должны САМИ сматчиться со своими `video_jobs` без `/vpub`!
+    res = await bot_mod.poll_youtube_channel_stats_once(
+        st,
+        http_get=lambda _u, _t: RSS_WITH_DESCRIPTIONS.encode("utf-8"),
+        now_utc=datetime(2026, 12, 25, 8, 30, 0, tzinfo=timezone.utc),
+        auto_refresh_playbook=False,
+    )
+    assert res["ok"] is True
+    assert len(res["auto_matched_jobs"]) == 5
+    pubs = await st.list_enriched_publications_for_loop()
+    assert len(pubs) == 5
+    assert {p["job_id"] for p in pubs} == set(created_jids)
+
+    # Генерируем `channel_playbook.json` и проверяем панель `/vloop` + переключение `toggle`
+    monkeypatch.setattr(bot_mod, "st", st)
+    monkeypatch.setattr(bot_mod, "ADMIN", 265715923)
+    pb_path = tmp_path / "channel_playbook.json"
+    monkeypatch.setenv("CHANNEL_PLAYBOOK_PATH", str(pb_path))
+
+    ev_res = await bot_mod.refresh_channel_growth_playbook(
+        st,
+        use_llm=False,
+        now_utc=datetime(2026, 12, 25, 8, 30, 0, tzinfo=timezone.utc),
+    )
+    assert ev_res["ok"] is True
+    assert pb_path.is_file()
+
+    answers: list[dict] = []
+    fake_msg = SimpleNamespace(
+        from_user=SimpleNamespace(id=265715923, username="kelbic"),
+        answer=lambda text="", **kw: (answers.append({"text": text, **kw}), SimpleNamespace(delete=lambda: None))[1],
+    )
+    # _make async answer wrapper
+    async def _ans_async(text: str = "", **kw):
+        answers.append({"text": text, **kw})
+        return SimpleNamespace(delete=lambda: None)
+
+    fake_msg.answer = _ans_async
+    await bot_mod.cmd_vloop(fake_msg, CommandObject(prefix="/", command="vloop", args=""))
+    assert "Playbook: <b>v1</b>" in answers[-1]["text"]
+    assert "АКТИВЕН" in answers[-1]["text"]
+
+    await bot_mod.cmd_vloop(fake_msg, CommandObject(prefix="/", command="vloop", args="off"))
+    assert "НА ПАУЗЕ" in answers[-1]["text"]
