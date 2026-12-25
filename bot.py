@@ -1110,6 +1110,30 @@ async def refresh_channel_growth_playbook(
     return res
 
 
+def _should_auto_evolve_with_llm(
+    prev_pb: dict | None,
+    *,
+    min_interval_sec: int = 1800,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Автопилот Playbook: разрешает фоновый LLM-синтез правил не чаще 1 раза за `min_interval_sec`."""
+    if not isinstance(prev_pb, dict) or prev_pb.get("evolved_by") != "llm_dual_loop_evolver":
+        return True
+    raw_ts = str(prev_pb.get("last_llm_evolved_at_utc") or prev_pb.get("updated_at_utc") or "").strip()
+    if not raw_ts:
+        return True
+    try:
+        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        ref = now_utc or datetime.now(timezone.utc)
+        if ref.tzinfo is None:
+            ref = ref.replace(tzinfo=timezone.utc)
+        return (ref - dt).total_seconds() >= min_interval_sec
+    except ValueError:
+        return True
+
+
 async def _on_video_job_rendered(job_id: int) -> None:
     """Контур 2: сразу после сборки MP4 (`state='done'`), если автор правил черновик, обновляет Playbook."""
     if os.environ.get("PYTEST_CURRENT_TEST"):
@@ -1118,9 +1142,16 @@ async def _on_video_job_rendered(job_id: int) -> None:
         j = await st.get_video_job(job_id)
         if j is None or not j.initial_script_json or j.initial_script_json == j.script_json:
             return
-        res = await refresh_channel_growth_playbook(st, use_llm=False)
+        prev_pb = load_active_channel_playbook()
+        auto_llm = _should_auto_evolve_with_llm(prev_pb, min_interval_sec=1800)
+        res = await refresh_channel_growth_playbook(st, use_llm=auto_llm)
         if res.get("ok"):
-            log.info("growth_loop contour2 updated after edited job #%d -> playbook v%s", job_id, res["playbook"]["version"])
+            log.info(
+                "growth_loop contour2 updated after edited job #%d -> playbook v%s (llm=%s)",
+                job_id,
+                res["playbook"]["version"],
+                auto_llm,
+            )
     except Exception as exc:
         log.warning("growth_loop contour2 post-render refresh skipped for #%d: %s", job_id, exc)
 
@@ -1168,7 +1199,14 @@ async def poll_youtube_channel_stats_once(
         has_settled_cp = any(c.get("checkpoint") in ("24h", "48h", "7d") for c in (snap.get("checkpoints_saved") or []))
         if not pb_p.is_file() or has_settled_cp or bool(snap.get("auto_matched_jobs")):
             try:
-                pb_res = await refresh_channel_growth_playbook(st_obj, use_llm=False, now_utc=now_utc)
+                prev_pb = None
+                if pb_p.is_file():
+                    try:
+                        prev_pb = json.loads(pb_p.read_text("utf-8"))
+                    except (OSError, ValueError):
+                        prev_pb = None
+                auto_llm = _should_auto_evolve_with_llm(prev_pb, min_interval_sec=3600, now_utc=now_utc)
+                pb_res = await refresh_channel_growth_playbook(st_obj, use_llm=auto_llm, now_utc=now_utc)
                 playbook_refreshed = bool(pb_res.get("ok"))
             except Exception as pb_exc:
                 log.warning("auto refresh_channel_growth_playbook skipped: %s", pb_exc)
