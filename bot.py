@@ -1335,12 +1335,14 @@ async def _format_vloop_dashboard(poll_note: str = "") -> tuple[str, InlineKeybo
         f"• Канал: <code>{html.escape(cid)}</code> · <i>{html.escape(conn_info['label'])}</i>",
         f"• <b>Контур 1 (YouTube):</b> Shorts ⇄ сборки: <b>{len(pubs)}</b> (отстоялось ≥16ч: <b>{cohort['settled_count']}</b>, в посеве: {cohort['pending_fresh_count']})",
         f"• <b>Контур 2 (Твои правки Черновик → Финал):</b> <b>{edit_rep['edited_jobs_count']}</b> рол. "
-        f"(хуки: <b>{edit_rep['hook_edits_count']}</b>, кадры: <b>{edit_rep['frame_edits_count']}</b>, подтверждено хитами YouTube: <b>{edit_rep['validated_winner_edits']}</b>)",
+        f"(хуки: <b>{edit_rep['hook_edits_count']}</b>, финалы: <b>{edit_rep.get('ending_edits_count', 0)}</b>, кадры: <b>{edit_rep['frame_edits_count']}</b>, подтверждено хитами YouTube: <b>{edit_rep['validated_winner_edits']}</b>)",
     ]
     if cohort["settled_count"] > 0:
+        apv_part = f" · APV: <b>{cohort['median_avg_view_pct']}%</b>" if cohort.get("median_avg_view_pct") is not None else ""
         head.append(
-            f"• Медиана канала: <b>{int(round(cohort['median_views']))}</b>👁 · ER лайков: <b>{cohort['median_like_rate_pct']}%</b> · "
-            f"пробой полки 1000+: <b>{cohort['shelf_break_rate_pct']}%</b> ({cohort.get('shelf_break_count', 0)}/{cohort['settled_count']})"
+            f"• Медиана канала: <b>{int(round(cohort['median_views']))}</b>👁 · ER лайков: <b>{cohort['median_like_rate_pct']}%</b>{apv_part} · "
+            f"комм: <b>{cohort.get('total_comments', 0)}</b> · репосты: <b>{cohort.get('total_shares', 0)}</b> · "
+            f"пробой 1000+: <b>{cohort['shelf_break_rate_pct']}%</b> ({cohort.get('shelf_break_count', 0)}/{cohort['settled_count']})"
         )
 
     if not pb:
@@ -1364,6 +1366,9 @@ async def _format_vloop_dashboard(poll_note: str = "") -> tuple[str, InlineKeybo
     antis = pb.get("anti_patterns") or []
     if antis:
         head.append("\n🚫 <b>Контур 1 — Анти-паттерны свайпов:</b>\n" + "\n".join(f"• {html.escape(str(a))}" for a in antis[:3]))
+    ends = pb.get("ending_rules") or []
+    if ends:
+        head.append("\n🎯 <b>Контур 1 — Финалы (досмотр, комм., репосты):</b>\n" + "\n".join(f"• {html.escape(str(e))}" for e in ends[:2]))
     at_rules = pb.get("author_text_rules") or []
     if at_rules:
         head.append("\n✍️ <b>Контур 2 — Почерк автора (текст):</b>\n" + "\n".join(f"• {html.escape(str(r))}" for r in at_rules[:3]))

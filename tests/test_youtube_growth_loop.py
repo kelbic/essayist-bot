@@ -167,10 +167,32 @@ async def test_auto_match_youtube_shorts_to_jobs_and_vloop_playbook(tmp_path: Pa
         await st.sync_job_export_attribution(jid, motion_mode="i2v_rhythm", voice_id="author_male", visual_style=theme, scenes_count=n_sc)
         created_jids.append(jid)
 
-    # Опрашиваем RSS (+ мок Analytics API для первого ролика) — все 5 Shorts должны САМИ сматчиться со своими `video_jobs` без `/vpub`!
+    # Опрашиваем RSS + мок Analytics API (comments/shares/APV) — все 5 Shorts должны САМИ сматчиться со своими `video_jobs`!
+    def _mock_api_http(url: str, **_kw):
+        if "oauth2.googleapis.com/token" in url:
+            return {"access_token": "tok"}
+        if "youtube/v3/videos" in url:
+            return {"items": [{"id": "6l8rzEYLTR8", "statistics": {"viewCount": "6253", "likeCount": "100", "commentCount": "12"}}]}
+        if "youtubeanalytics.googleapis.com" in url:
+            return {
+                "columnHeaders": [
+                    {"name": "video"}, {"name": "views"}, {"name": "engagedViews"},
+                    {"name": "likes"}, {"name": "comments"}, {"name": "shares"},
+                    {"name": "subscribersGained"}, {"name": "subscribersLost"},
+                    {"name": "averageViewDuration"}, {"name": "averageViewPercentage"},
+                ],
+                "rows": [["6l8rzEYLTR8", 6100, 4636, 100, 12, 27, 6, 0, 29.8, 88.4]],
+            }
+        raise AssertionError(url)
+
+    monkeypatch.setenv("YOUTUBE_OAUTH_CLIENT_ID", "cid")
+    monkeypatch.setenv("YOUTUBE_OAUTH_CLIENT_SECRET", "sec")
+    monkeypatch.setenv("YOUTUBE_OAUTH_REFRESH_TOKEN", "rtok")
+
     res = await bot_mod.poll_youtube_channel_stats_once(
         st,
         http_get=lambda _u, _t: RSS_WITH_DESCRIPTIONS.encode("utf-8"),
+        api_http_json=_mock_api_http,
         now_utc=datetime(2026, 12, 25, 8, 30, 0, tzinfo=timezone.utc),
         auto_refresh_playbook=False,
     )
@@ -179,6 +201,26 @@ async def test_auto_match_youtube_shorts_to_jobs_and_vloop_playbook(tmp_path: Pa
     pubs = await st.list_enriched_publications_for_loop()
     assert len(pubs) == 5
     assert {p["job_id"] for p in pubs} == set(created_jids)
+    pub_diploma = next(p for p in pubs if p["youtube_video_id"] == "6l8rzEYLTR8")
+    assert pub_diploma["comments"] == 12
+    assert pub_diploma["shares"] == 27
+    assert pub_diploma["avg_view_pct"] == 88.4
+    assert "получил настоящий диплом" in pub_diploma["first_line"]
+
+    # Повторный RSS-only тик без API НЕ затирает сохранённые `comments` и `shares` нулями
+    monkeypatch.delenv("YOUTUBE_OAUTH_CLIENT_ID", raising=False)
+    monkeypatch.delenv("YOUTUBE_OAUTH_CLIENT_SECRET", raising=False)
+    monkeypatch.delenv("YOUTUBE_OAUTH_REFRESH_TOKEN", raising=False)
+    await bot_mod.poll_youtube_channel_stats_once(
+        st,
+        http_get=lambda _u, _t: RSS_WITH_DESCRIPTIONS.encode("utf-8"),
+        now_utc=datetime(2026, 12, 25, 9, 30, 0, tzinfo=timezone.utc),
+        auto_refresh_playbook=False,
+    )
+    pubs_after = await st.list_enriched_publications_for_loop()
+    pub_diploma_after = next(p for p in pubs_after if p["youtube_video_id"] == "6l8rzEYLTR8")
+    assert pub_diploma_after["comments"] == 12
+    assert pub_diploma_after["shares"] == 27
 
     # Генерируем `channel_playbook.json` и проверяем панель `/vloop` + переключение `toggle`
     monkeypatch.setattr(bot_mod, "st", st)
@@ -264,6 +306,8 @@ async def test_backfill_initial_scripts_from_disk_survives_gc_and_feeds_contour2
 
     txt, _kb = await bot_mod._format_vloop_dashboard()
     assert "Контур 2 (Твои правки Черновик → Финал)" in txt
+    assert "финалы:" in txt
+    assert "Финалы (досмотр, комм., репосты)" in txt
     assert "Почерк автора (текст)" in txt
     assert "Почерк автора (промпты кадров)" in txt
 

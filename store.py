@@ -362,6 +362,7 @@ CREATE TABLE IF NOT EXISTS video_publications (
     completion_pct     REAL,
     hold_3s_pct        REAL,
     comments           INTEGER NOT NULL DEFAULT 0,
+    shares             INTEGER NOT NULL DEFAULT 0,
     script_profile     TEXT NOT NULL DEFAULT 'hook_first',
     captions_mode      TEXT NOT NULL DEFAULT 'karaoke',
     theme              TEXT NOT NULL DEFAULT '',
@@ -535,6 +536,7 @@ class Store:
             ("topic_claim_status", "TEXT NOT NULL DEFAULT ''"),
             ("published_at_utc", "TEXT NOT NULL DEFAULT ''"),
             ("likes", "INTEGER NOT NULL DEFAULT 0"),
+            ("shares", "INTEGER NOT NULL DEFAULT 0"),
             ("youtube_video_id", "TEXT NOT NULL DEFAULT ''"),
         ):
             if col not in pcols:
@@ -1627,6 +1629,7 @@ class Store:
         completion_pct: float | None = None,
         hold_3s_pct: float | None = None,
         comments: int | None = None,
+        shares: int | None = None,
         script_profile: str | None = None,
         captions_mode: str | None = None,
         theme: str | None = None,
@@ -1694,11 +1697,11 @@ class Store:
             await db.execute(
                 "INSERT INTO video_publications("
                 "job_id, platform, url, published_at, published_at_utc, views, likes, "
-                "avg_view_pct, completion_pct, hold_3s_pct, comments, "
+                "avg_view_pct, completion_pct, hold_3s_pct, comments, shares, "
                 "script_profile, captions_mode, theme, visual_style, prompt_version, scenes_count, "
                 "voice_id, motion_mode, topic_claim_status, youtube_video_id, "
                 "format_tag, angle_label, hook_text, concept_line, updated_at"
-                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(job_id, platform) DO UPDATE SET "
                 "url=CASE WHEN excluded.url != '' THEN excluded.url ELSE video_publications.url END, "
                 "published_at_utc=CASE "
@@ -1711,6 +1714,7 @@ class Store:
                 "completion_pct=COALESCE(?, video_publications.completion_pct), "
                 "hold_3s_pct=COALESCE(?, video_publications.hold_3s_pct), "
                 "comments=COALESCE(?, video_publications.comments), "
+                "shares=COALESCE(?, video_publications.shares), "
                 "script_profile=excluded.script_profile, "
                 "captions_mode=excluded.captions_mode, "
                 "theme=CASE WHEN excluded.theme != '' THEN excluded.theme ELSE video_publications.theme END, "
@@ -1729,12 +1733,12 @@ class Store:
                 (
                     int(job_id), plat, clean_url, now, eff_pub_utc,
                     int(views or 0), int(likes or 0),
-                    avg_view_pct, completion_pct, hold_3s_pct, int(comments or 0),
+                    avg_view_pct, completion_pct, hold_3s_pct, int(comments or 0), int(shares or 0),
                     eff_profile, eff_caps, eff_theme, eff_style, eff_pver, eff_scenes,
                     eff_voice, eff_motion, eff_claim, yt_vid,
                     eff_fmt, eff_ang, eff_hook, eff_line, now,
                     explicit_pub_utc, explicit_pub_utc,
-                    views, likes, avg_view_pct, completion_pct, hold_3s_pct, comments,
+                    views, likes, avg_view_pct, completion_pct, hold_3s_pct, comments, shares,
                 ),
             )
             await db.commit()
@@ -1957,6 +1961,7 @@ class Store:
                 hold_3s = extra.get("hold_3s_pct")
                 avg_vp = extra.get("avg_view_pct")
                 comments_n = extra.get("comments")
+                shares_n = extra.get("shares")
 
                 matched_pub = vid_to_pub.get(vid)
                 matched_job_id: int | None = matched_pub[1] if matched_pub else vid_to_existing_jid.get(vid)
@@ -2030,10 +2035,11 @@ class Store:
                         "hold_3s_pct=COALESCE(?, hold_3s_pct), "
                         "avg_view_pct=COALESCE(?, avg_view_pct), "
                         "comments=COALESCE(?, comments), "
+                        "shares=COALESCE(?, shares), "
                         "published_at_utc=CASE WHEN ? != '' THEN ? ELSE published_at_utc END, "
                         "updated_at=? "
                         "WHERE id=?",
-                        (vid, views, likes, hold_3s, avg_vp, comments_n, pub_utc, pub_utc, now_iso, matched_pub[0]),
+                        (vid, views, likes, hold_3s, avg_vp, comments_n, shares_n, pub_utc, pub_utc, now_iso, matched_pub[0]),
                     )
                     linked_pubs += 1
                 elif matched_job_id is not None and matched_job_id in done_jobs_by_id:
@@ -2048,11 +2054,11 @@ class Store:
                     await db.execute(
                         "INSERT INTO video_publications("
                         "job_id, platform, url, published_at, published_at_utc, views, likes, "
-                        "avg_view_pct, completion_pct, hold_3s_pct, comments, "
+                        "avg_view_pct, completion_pct, hold_3s_pct, comments, shares, "
                         "script_profile, captions_mode, theme, visual_style, prompt_version, scenes_count, "
                         "voice_id, motion_mode, topic_claim_status, youtube_video_id, "
                         "format_tag, angle_label, hook_text, concept_line, updated_at"
-                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                        ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                         "ON CONFLICT(job_id, platform) DO UPDATE SET "
                         "url=excluded.url, "
                         "published_at_utc=CASE WHEN excluded.published_at_utc != '' THEN excluded.published_at_utc ELSE video_publications.published_at_utc END, "
@@ -2060,7 +2066,8 @@ class Store:
                         "likes=excluded.likes, "
                         "avg_view_pct=COALESCE(excluded.avg_view_pct, video_publications.avg_view_pct), "
                         "hold_3s_pct=COALESCE(excluded.hold_3s_pct, video_publications.hold_3s_pct), "
-                        "comments=COALESCE(excluded.comments, video_publications.comments), "
+                        "comments=COALESCE(?, video_publications.comments), "
+                        "shares=COALESCE(?, video_publications.shares), "
                         "youtube_video_id=excluded.youtube_video_id, "
                         "updated_at=excluded.updated_at",
                         (
@@ -2075,6 +2082,7 @@ class Store:
                             None,
                             hold_3s,
                             int(comments_n or 0),
+                            int(shares_n or 0),
                             eff_prof_m,
                             eff_caps_m,
                             vj_m.theme,
@@ -2090,6 +2098,8 @@ class Store:
                             cp_m["hook_text"] or title[:120],
                             cp_m["concept_line"],
                             now_iso,
+                            comments_n,
+                            shares_n,
                         ),
                     )
                     linked_pubs += 1
@@ -2140,9 +2150,12 @@ class Store:
                         dur_s = round(float((json.loads(sd_p.read_text("utf-8")) or {}).get("duration_s") or 0.0), 1)
                     except Exception:
                         dur_s = 0.0
-            first_sent = re.split(r"(?<=[.!?…])\s+", vo, maxsplit=1)[0].strip() if vo else ""
+            sents = [s.strip() for s in re.split(r"(?<=[.!?…])\s+", vo) if s.strip()] if vo else []
+            first_sent = sents[0] if sents else ""
+            last_sent = sents[-1] if len(sents) >= 2 else ""
             d["voiceover"] = vo
             d["first_line"] = first_sent or str(d.get("hook_text") or "")
+            d["last_line"] = last_sent
             d["title"] = str(d.get("yt_title") or sc.get("hud_title") or first_sent)[:160]
             d["duration_s"] = dur_s
             d["has_source_card"] = has_source_card
@@ -2213,7 +2226,7 @@ class Store:
             rows = await (await db.execute(
                 "SELECT j.id AS job_id, j.theme, j.prompt_version, j.created_at, j.updated_at, "
                 "j.source_text, j.initial_script_json, j.script_json, "
-                "p.youtube_video_id, p.published_at_utc, p.views, p.likes, p.hold_3s_pct, p.avg_view_pct "
+                "p.youtube_video_id, p.published_at_utc, p.views, p.likes, p.comments, p.shares, p.hold_3s_pct, p.avg_view_pct "
                 "FROM video_jobs j "
                 "LEFT JOIN video_publications p ON p.job_id = j.id AND p.platform = 'shorts' "
                 "WHERE j.state = 'done' AND j.initial_script_json != '' AND j.script_json != '' "
@@ -2243,6 +2256,8 @@ class Store:
                     "published_at_utc": str(r["published_at_utc"] or ""),
                     "views": int(r["views"]) if r["views"] is not None else None,
                     "likes": int(r["likes"]) if r["likes"] is not None else None,
+                    "comments": int(r["comments"]) if r["comments"] is not None else None,
+                    "shares": int(r["shares"]) if r["shares"] is not None else None,
                     "hold_3s_pct": float(r["hold_3s_pct"]) if r["hold_3s_pct"] is not None else None,
                     "avg_view_pct": float(r["avg_view_pct"]) if r["avg_view_pct"] is not None else None,
                 }
