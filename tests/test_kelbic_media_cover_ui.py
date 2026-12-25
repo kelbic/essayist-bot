@@ -240,3 +240,126 @@ async def test_cached_i2v_clip_kept_only_within_stretch(tmp_path: Path, words: i
     assert 10 / 2.2 < veo_s * 1.15 < 11 / 2.2
     await _say(ctx, bot, "Сцена 2: " + " ".join(["слово"] * (words - 1) + ["конец."]))
     assert clip.exists() is kept
+
+
+@pytest.mark.asyncio
+async def test_step1_and_post_storyboard_media_picker_insert_replace_remove(tmp_path: Path, monkeypatch) -> None:
+    """Кнопки выбора сцены для реального медиа из твита на Шаге 1 (`script_edit`), Шаге 2 (`preview_ready`) и `done`:
+    вставка в выбранную сцену, замена сцены за 1 тап и полное удаление обратно на ИИ-кадр ($0.00).
+    """
+    monkeypatch.setattr(vf, "_is_live_cartoon_fal_enabled", lambda: True)
+    st, bot, runner, ctx, jid, wd = await _setup(tmp_path, state="script_edit", evidence=True, voice=False)
+    handler = vf.create_video_router(ctx).callback_query.handlers[0].callback
+
+    edited_markups: list[dict] = []
+    toasts: list[tuple[str, bool]] = []
+
+    class _CardMsg:
+        def __init__(self, mid: int = 42) -> None:
+            self.message_id = mid
+            self.chat = SimpleNamespace(id=ADMIN_ID, type="private")
+            self.text = "card"
+            self.caption = None
+
+        async def edit_text(self, text: str, reply_markup=None, **_kw):
+            self.text = text
+            edited_markups.append({"text": text, "kb": reply_markup})
+            return self
+
+        async def edit_reply_markup(self, reply_markup=None, **_kw):
+            edited_markups.append({"text": None, "kb": reply_markup})
+            return self
+
+    card_msg = _CardMsg()
+
+    async def _tap(data: str) -> None:
+        async def _ans(text: str = "", show_alert: bool = False, **_kw):
+            toasts.append((text, show_alert))
+
+        await handler(
+            SimpleNamespace(
+                from_user=SimpleNamespace(id=ADMIN_ID, username="kelbic"),
+                data=data,
+                bot=bot,
+                answer=_ans,
+                message=card_msg,
+            )
+        )
+        await _drain_bg()
+
+    # 1. Шаг 1 (`script_edit`): карточка сразу показывает `📎 Медиа источника` и кнопку `📎 Вставить скрин/фото в сцену ($0)`
+    ev = vf._load_evidence_media(await st.get_video_job(jid))
+    assert ev is not None
+    s1_html = vf._format_script_card(jid, SCRIPT, evidence_media=ev)
+    assert "📎 <b>Медиа источника:</b> фото/скриншот @openai" in s1_html
+    s1_btns = _buttons(vf._kb_script_edit(jid, script=SCRIPT, evidence_media=ev))
+    assert s1_btns["📎 Вставить скрин/фото в сцену ($0)"] == f"vid:mmenu:{jid}:script"
+
+    # Открываем пикер сцен на Шаге 1 -> вставляем в Сцену 2 -> заменяем на Сцену 4 за 1 клик -> убираем
+    await _tap(f"vid:mmenu:{jid}:script")
+    picker_s1 = _buttons(edited_markups[-1]["kb"])
+    assert [k for k in picker_s1 if "Сц." in k] == ["📎 Сц. 1", "📎 Сц. 2", "📎 Сц. 3", "📎 Сц. 4"]
+
+    await _tap(f"vid:mset:{jid}:2:script")
+    assert runner.launches == []
+    assert _modes(await st.get_video_job(jid)) == ["ai", "source", "ai", "ai"]
+    assert "2️⃣ 📎" in (edited_markups[-1]["text"] or "")
+    assert "3 ИИ + 1 медиа" in " ".join(_buttons(edited_markups[-1]["kb"]).keys())
+    assert f"vid:mmenu:{jid}:script" in _buttons(edited_markups[-1]["kb"]).values()
+
+    # Замена Сцены 2 -> Сцену 4 одним нажатием (`#2` возвращается в ИИ, `#4` становится медиа)
+    await _tap(f"vid:mset:{jid}:4:script")
+    assert _modes(await st.get_video_job(jid)) == ["ai", "ai", "ai", "source"]
+    assert runner.launches == []
+
+    # Удаление кнопкой `🗑 Убрать медиа`
+    await _tap(f"vid:mmenu:{jid}:script")
+    assert "🗑 Убрать медиа (вернуть ИИ-кадр)" in _buttons(edited_markups[-1]["kb"])
+    await _tap(f"vid:mclear:{jid}:script")
+    assert _modes(await st.get_video_job(jid)) == ["ai", "ai", "ai", "ai"]
+
+    # 2. Шаг 2 (`preview_ready`, после раскадровки): кнопка под коллажем -> вставка в #3 -> замена #3 -> #1 -> удаление
+    (wd / "voice_clean_48k.wav").write_bytes(b"RIFF")
+    _noise(wd / "contact_sheet_12.jpg")
+    await st.update_video_job(jid, state="preview_ready")
+    await ctx._deliver_preview_bundle(bot, ADMIN_ID, jid, meta={"duration_s": 20.0, "cartoon_shots": 4}, pf={})
+    prev_btns = _buttons(bot.sent_photos[-1]["reply_markup"])
+    assert prev_btns["📎 Вставить скрин/фото в сцену ($0)"] == f"vid:mmenu:{jid}:prev"
+
+    await _tap(f"vid:mmenu:{jid}:prev")
+    assert f"vid:mset:{jid}:3:prev" in _buttons(edited_markups[-1]["kb"]).values()
+
+    # Вставляем в Сцену 3 ($0.00, без live_flux)
+    await _tap(f"vid:mset:{jid}:3:prev")
+    assert _modes(await st.get_video_job(jid)) == ["ai", "ai", "source", "ai"]
+    rb_runs = [x for x in runner.launches if x["step"] == "rebuild-scene"]
+    assert len(rb_runs) == 1
+    assert rb_runs[0]["request_payload"]["media_toggle"] is True
+    assert "live_flux" not in rb_runs[0]
+    prev_btns_after = _buttons(bot.sent_photos[-1]["reply_markup"])
+    assert prev_btns_after["📎 Медиа: сцена #3 (заменить / убрать)"] == f"vid:mmenu:{jid}:prev"
+
+    # Заменяем Сцену 3 -> Сцену 1 одним кликом ($0.00, одна пересборка вместо двух!)
+    runner.launches.clear()
+    await _tap(f"vid:mset:{jid}:1:prev")
+    assert _modes(await st.get_video_job(jid)) == ["source", "ai", "ai", "ai"]
+    rb_runs_2 = [x for x in runner.launches if x["step"] == "rebuild-scene"]
+    assert len(rb_runs_2) == 1 and "live_flux" not in rb_runs_2[0]
+
+    # Убираем со Сцены 1 повторным тапом по активной сцене `#1` ($0.00)
+    runner.launches.clear()
+    await _tap(f"vid:mset:{jid}:1:prev")
+    assert _modes(await st.get_video_job(jid)) == ["ai", "ai", "ai", "ai"]
+    rb_runs_3 = [x for x in runner.launches if x["step"] == "rebuild-scene"]
+    assert len(rb_runs_3) == 1 and "live_flux" not in rb_runs_3[0]
+
+    # 3. На готовом MP4 (`done`) кнопка `📎 Вставить...` также доступна, а `mback` возвращает клавиатуру `done`
+    await ctx.start_render_step(bot, ADMIN_ID, jid, no_veo=True, animate_scenes=[])
+    await _drain_bg()
+    assert (await st.get_video_job(jid)).state == "done"
+    done_btns = _buttons(bot.sent_videos[-1]["reply_markup"])
+    assert done_btns["📎 Вставить скрин/фото в сцену ($0)"] == f"vid:mmenu:{jid}:done"
+    await _tap(f"vid:mmenu:{jid}:done")
+    await _tap(f"vid:mback:{jid}:done")
+    assert f"vid:mmenu:{jid}:done" in _buttons(edited_markups[-1]["kb"]).values()
+

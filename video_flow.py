@@ -430,6 +430,50 @@ def _format_evidence_label(evidence: dict[str, Any]) -> str:
     return f"{kind} {html.escape(src)}".strip()
 
 
+def _media_entry_button_label(
+    active_scenes: list[int] | None = None,
+    evidence: dict[str, Any] | None = None,
+) -> str:
+    nums = [int(x) for x in (active_scenes or []) if int(x) > 0]
+    if nums:
+        if len(nums) == 1:
+            return f"📎 Медиа: сцена #{nums[0]} (заменить / убрать)"
+        joined = ", ".join(f"#{n}" for n in nums)
+        return f"📎 Медиа: {joined} (заменить / убрать)"
+    ev_type = str((evidence or {}).get("type") or "").strip().lower()
+    kind_lbl = "видео" if ev_type == "video" else ("скрин/фото" if ev_type == "image" else "медиа")
+    return f"📎 Вставить {kind_lbl} в сцену ($0)"
+
+
+def _kb_media_scene_picker(
+    job_id: int,
+    *,
+    n_scenes: int = 4,
+    active_scenes: list[int] | None = None,
+    origin: str = "prev",
+) -> InlineKeyboardMarkup:
+    orig = origin if origin in ("script", "prev", "fail", "done") else "prev"
+    n_eff = max(1, min(10, int(n_scenes or 4)))
+    active_set = {int(x) for x in (active_scenes or []) if int(x) > 0}
+    per_row = 4 if n_eff <= 4 else 3
+    rows: list[list[InlineKeyboardButton]] = []
+    cur_row: list[InlineKeyboardButton] = []
+    for idx in range(1, n_eff + 1):
+        lbl = f"✅ Сц. {idx}" if idx in active_set else f"📎 Сц. {idx}"
+        cur_row.append(InlineKeyboardButton(text=lbl, callback_data=f"vid:mset:{job_id}:{idx}:{orig}"))
+        if len(cur_row) >= per_row:
+            rows.append(cur_row)
+            cur_row = []
+    if cur_row:
+        rows.append(cur_row)
+    if active_set:
+        rows.append(
+            [InlineKeyboardButton(text="🗑 Убрать медиа (вернуть ИИ-кадр)", callback_data=f"vid:mclear:{job_id}:{orig}")]
+        )
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"vid:mback:{job_id}:{orig}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def _ai_frame_ready(job: store.VideoJob, theme: str, scene_num: int) -> bool:
     _ensure_twidgest_on_sys_path()
     from core.cartoon_video_engine import ai_frame_ready  # type: ignore[import-not-found]
@@ -1136,7 +1180,8 @@ def _estimate_template_cost_tails(script: dict[str, Any] | None = None) -> dict[
     default_tts_usd = 0.06 if def_scenes == 6 else 0.04
     tts_usd = max(0.03, round((len(vo) / 1000.0) * 0.11, 2)) if vo else default_tts_usd
     n_frames = max(3, min(6, len(beats) or def_scenes))
-    kf_usd = n_frames * 0.0398
+    n_cards = len(_media_scene_numbers(script))
+    kf_usd = max(0, n_frames - n_cards) * 0.0398
     nb_tails = (f" (~${tts_usd + kf_usd:.2f})", f" (~${kf_usd:.2f})")
 
     tts_lbl = f" (~${tts_usd:.2f})"
@@ -1197,6 +1242,7 @@ def _kb_script_edit(
     *,
     voice_key: str | None = None,
     target_scenes: int | None = None,
+    evidence_media: dict[str, Any] | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     cur_theme = _norm_theme((script or {}).get("theme") or "cartoon")
@@ -1240,7 +1286,19 @@ def _kb_script_edit(
                 ),
             ]
         )
+    active_media_nums = _media_scene_numbers(script)
+    if cur_theme in _ACTIVE_NB_THEMES and (evidence_media is not None or active_media_nums):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=_media_entry_button_label(active_media_nums, evidence_media),
+                    callback_data=f"vid:mmenu:{job_id}:script",
+                )
+            ]
+        )
     n_frames_btn = max(3, min(6, len(beats_list) or cur_scenes))
+    n_cards_btn = len(active_media_nums)
+    n_ai_btn = max(0, n_frames_btn - n_cards_btn)
     vo_s = str(
         (script or {}).get("voiceover_en")
         if str((script or {}).get("lang") or "ru").strip().lower() == "en"
@@ -1248,7 +1306,10 @@ def _kb_script_edit(
     ).strip()
     tts_est = max(0.03, round((len(vo_s) / 1000.0) * 0.11, 2)) if vo_s else (0.06 if cur_scenes == 6 else 0.04)
     icon, _name, _verb, few_w, many_w = _NB_THEME_TEXT[cur_theme]  # выше тема уже приведена к одной из активных
-    prev_btn_txt = f"{icon} Озвучка + {n_frames_btn} {few_w if n_frames_btn in (3, 4) else many_w} (~${tts_est + n_frames_btn * 0.0398:.2f})"
+    if n_cards_btn > 0:
+        prev_btn_txt = f"{icon} Озвучка + {n_ai_btn} ИИ + {n_cards_btn} медиа (~${tts_est + n_ai_btn * 0.0398:.2f})"
+    else:
+        prev_btn_txt = f"{icon} Озвучка + {n_frames_btn} {few_w if n_frames_btn in (3, 4) else many_w} (~${tts_est + n_frames_btn * 0.0398:.2f})"
     # Только слабый источник: на обычной карточке лишняя кнопка, а дословный авторский текст поиск переписал бы целиком
     needs_osint = (
         isinstance(script, dict)
@@ -1303,10 +1364,19 @@ def _kb_preview_ready(
     allow_paid_i2v: bool = True,
     voice_key: str = "author_male",
     n_cards: int = 0,
+    evidence_media: dict[str, Any] | None = None,
+    media_scenes: list[int] | None = None,
 ) -> InlineKeyboardMarkup:
     cur_theme = _norm_theme(theme)
     rev_suf = f":{int(rev)}" if int(rev) > 0 else ""
     is_nb_theme = cur_theme in _ACTIVE_NB_THEMES
+    active_m_prev = [int(x) for x in (media_scenes or []) if int(x) > 0]
+    show_m_btn_prev = is_nb_theme and (evidence_media is not None or bool(active_m_prev))
+    m_btn_row_prev = (
+        [[InlineKeyboardButton(text=_media_entry_button_label(active_m_prev, evidence_media), callback_data=f"vid:mmenu:{job_id}:prev")]]
+        if show_m_btn_prev
+        else []
+    )
     eff_n = max(1, int(n_shots or 4))
     n_live = max(0, eff_n - int(n_cards or 0))  # сцены с ИИ-кадрами; карточки медиа не оживляются и не перерисовываются
     eff_rhy_idxs = _compute_preset_indices_local(eff_n, "rhythm")
@@ -1354,6 +1424,7 @@ def _kb_preview_ready(
             fail_rows.extend(
                 [
                     [InlineKeyboardButton(text="⚠️ Черновик: статика ($0.00) несмотря на FAIL", callback_data=f"vid:force_render_noveo:{job_id}{rev_suf}")],
+                    *m_btn_row_prev,
                     [InlineKeyboardButton(text=f"🔄 Кадры (${n_live * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}")],
                     [
                         InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:prev"),
@@ -1397,6 +1468,7 @@ def _kb_preview_ready(
         nb_rows.extend(
             [
                 [InlineKeyboardButton(text="🖼 Черновик: статика ($0.00)", callback_data=f"vid:render_noveo:{job_id}{rev_suf}")],
+                *m_btn_row_prev,
                 [
                     InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:prev"),
                     InlineKeyboardButton(text=f"🔄 Кадры (${n_live * 0.04:.2f})", callback_data=f"vid:rscene:{job_id}{rev_suf}"),
@@ -1449,6 +1521,8 @@ def _kb_done(
     voice_key: str = "author_male",
     n_cards: int = 0,
     has_cover: bool = False,
+    evidence_media: dict[str, Any] | None = None,
+    media_scenes: list[int] | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     rev_suf = f":{int(rev)}" if int(rev) > 0 else ""
@@ -1507,23 +1581,49 @@ def _kb_done(
         rows.append([InlineKeyboardButton(text=label, callback_data=f"vid:duben:{job_id}")])
     if has_cover:
         rows.append([InlineKeyboardButton(text="🖼 Обложка", callback_data=f"vid:cover:{job_id}")])
+    active_m_done = [int(x) for x in (media_scenes or []) if int(x) > 0]
+    if evidence_media is not None or active_m_done:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=_media_entry_button_label(active_m_done, evidence_media),
+                    callback_data=f"vid:mmenu:{job_id}:done",
+                )
+            ]
+        )
     rows.append([InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:done")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _kb_scene_failed(job_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def _kb_scene_failed(
+    job_id: int,
+    *,
+    evidence_media: dict[str, Any] | None = None,
+    media_scenes: list[int] | None = None,
+) -> InlineKeyboardMarkup:
+    active_m_fail = [int(x) for x in (media_scenes or []) if int(x) > 0]
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text="🔄 Сцена ($0 TTS)", callback_data=f"vid:rebuild_scene:{job_id}"),
+            InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:fail"),
+        ]
+    ]
+    if evidence_media is not None or active_m_fail:
+        rows.append(
             [
-                InlineKeyboardButton(text="🔄 Сцена ($0 TTS)", callback_data=f"vid:rebuild_scene:{job_id}"),
-                InlineKeyboardButton(text="🎨 Стиль ($0)", callback_data=f"vid:tmenu:{job_id}:fail"),
-            ],
-            [
-                InlineKeyboardButton(text="📝 Текст", callback_data=f"vid:edit:{job_id}"),
-                InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
-            ],
+                InlineKeyboardButton(
+                    text=_media_entry_button_label(active_m_fail, evidence_media),
+                    callback_data=f"vid:mmenu:{job_id}:fail",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="📝 Текст", callback_data=f"vid:edit:{job_id}"),
+            InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}"),
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _kb_retry_step(job_id: int, step: str, *, label: str = "🔄 Повторить шаг") -> InlineKeyboardMarkup:
@@ -1667,7 +1767,8 @@ def _build_scene_voiceover_breakdown(
             dur_lbl = f"~{est_i:.1f}{sec_unit}"
             hi = int(row.get("hard_max") or (s1_hi if pos == 0 else bd_hi))
             warn_lbl = f" ⚠️ &gt;{hi}" if wc_i > hi else ""
-            mode_lbl = (("🎬 " if idx in anim_set else "🖼 ") if show_mode_icons else "")
+            is_card_row = pos < len(beats) and beats[pos].get("media_mode") == "source"
+            mode_lbl = "📎 " if is_card_row else (("🎬 " if idx in anim_set else "🖼 ") if show_mode_icons else "")
             badge_em = _SCENE_KEYCAP_BADGES[idx - 1] if 1 <= idx <= len(_SCENE_KEYCAP_BADGES) else f"{idx}."
             lines_out.append(
                 f"{badge_em} {mode_lbl}<code>[{wc_i} {w_unit} · {dur_lbl}{warn_lbl}]</code> {html.escape(seg_txt)}"
@@ -1720,6 +1821,7 @@ def _format_script_card(
     assets_count: int = 0,
     unfurl_summary: str = "",
     osint_enriched: bool = False,
+    evidence_media: dict[str, Any] | None = None,
 ) -> str:
     lang_norm = "en" if str(script.get("lang") or "ru").strip().lower() == "en" else "ru"
     lang_badge = "🇬🇧 EN" if lang_norm == "en" else "🇷🇺 RU"
@@ -1766,6 +1868,19 @@ def _format_script_card(
         unf_line += "\n⚠️ <b>Достоверность:</b> <code>author_only</code> (один автор без независимой верификации — подача с оговоркой)"
     if bool(script.get("preserve_cached_keyframes")):
         unf_line += "\n🖼 <b>Кэш кадров:</b> готовые иллюстрации Nano Banana сохранены (<b>$0.00</b>), перерисуются только кадры с новым описанием"
+    active_media_card_nums = _media_scene_numbers(script)
+    if theme_norm in _ACTIVE_NB_THEMES and (evidence_media is not None or active_media_card_nums):
+        ev_lbl_s1 = _format_evidence_label(evidence_media) if isinstance(evidence_media, dict) else "файл источника"
+        if active_media_card_nums:
+            unf_line += (
+                f"\n📎 <b>Медиа источника:</b> {ev_lbl_s1} — <b>в сцене {_scene_nums(active_media_card_nums)}</b> "
+                f"(<b>$0.00</b> · заменить/убрать кнопкой ниже или <code>ИИ {active_media_card_nums[0]}</code>)"
+            )
+        else:
+            unf_line += (
+                f"\n📎 <b>Медиа источника:</b> {ev_lbl_s1} — <i>можно вставить в любую сцену за <b>$0.00</b> "
+                f"(кнопка «📎 Вставить…» ниже или <code>Медиа 2</code>)</i>"
+            )
     cliches = [str(c) for c in (script.get("cliche_warnings") or []) if c]
     cliche_line = (
         f"\n⚠️ <i>Замечены штампы ({html.escape(', '.join(cliches[:2])[:100])}) — можно нажать «🔄 Другой угол» или поправить ответом.</i>"
@@ -1857,6 +1972,11 @@ def _format_script_card(
         else ""
     )
     vo_block_html = "\n".join(scene_vo_lines) if scene_vo_lines else f"<blockquote>{html.escape(vo)}</blockquote>"
+    media_hint_s1 = (
+        "• Реальный кадр/видео из твита ($0.00): кнопка «📎 Медиа…» ниже или <code>Медиа 2</code> / <code>ИИ 2</code>\n"
+        if (theme_norm in _ACTIVE_NB_THEMES and (evidence_media is not None or active_media_card_nums))
+        else ""
+    )
     return (
         f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · {fmt_len_badge} · Шаг 1/3 — Сценарий</b>\n"
         f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{mq_line}{unf_line}{outlier_line}{vfit_warn}{density_hint_line}{fg_line}{sync_line}{pre_line}{ret_line}\n\n"
@@ -1868,7 +1988,8 @@ def _format_script_card(
         + "\n\n<i>Как поправить прямо в чате:\n"
           "• Текст сцен ($0 кадры): <code>Сцена 1: ...\\nСцена 2: ...</code> (или <code>S1: ...</code>)\n"
           "• Перерисовать картинку (~$0.04, $0 TTS): <code>Кадр 2: Крупный план сургучной печати</code>\n"
-          "• Можно вернуть сюда блок «План кадров» или «Посценовая озвучка» со своими правками ($0).\n"
+        + media_hint_s1
+        + "• Можно вернуть сюда блок «План кадров» или «Посценовая озвучка» со своими правками ($0).\n"
           "• Дословная озвучка: <code>Текст: ...</code> · Общая правка: просто напиши текстом.</i>"
     )
 
@@ -2279,11 +2400,12 @@ class VideoFlowContext:
             job.id, ("scripting",), state="script_edit", unit_name="", script_json=json.dumps(script, ensure_ascii=False)
         ):
             return True
+        ev_osint = _load_evidence_media(job)
         sent = await bot.send_message(
             chat_id,
-            f"{head}\n\n" + _format_script_card(job.id, script, assets_count=len(job.media_paths())),
+            f"{head}\n\n" + _format_script_card(job.id, script, assets_count=len(job.media_paths()), evidence_media=ev_osint),
             parse_mode="HTML",
-            reply_markup=_kb_script_edit(job.id, script=script),
+            reply_markup=_kb_script_edit(job.id, script=script, evidence_media=ev_osint),
         )
         await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
         return True
@@ -2529,6 +2651,8 @@ class VideoFlowContext:
             unf_meta = res.get("unfurl") if isinstance(res.get("unfurl"), dict) else {}
             unf_summary = str(unf_meta.get("summary") or "") if unf_meta.get("unfurled_count") else ""
             edit_changes = res.get("edit_changes")
+            fresh_sc_job = await self.st.get_video_job(job_id) or job
+            ev_s1 = res.get("evidence_media") if isinstance(res.get("evidence_media"), dict) else _load_evidence_media(fresh_sc_job)
             sent = await bot.send_message(
                 chat_id,
                 (f"{_edit_result_note(edit_changes)}\n\n" if isinstance(edit_changes, dict) else "")
@@ -2538,9 +2662,10 @@ class VideoFlowContext:
                     assets_count=len(merged_media),
                     unfurl_summary=unf_summary,
                     osint_enriched=bool(res.get("osint_enriched")),
+                    evidence_media=ev_s1,
                 ),
                 parse_mode="HTML",
-                reply_markup=_kb_script_edit(job_id, script=script),
+                reply_markup=_kb_script_edit(job_id, script=script, evidence_media=ev_s1),
             )
             await self.st.update_video_job_if_state(job_id, ("script_edit",), card_msg_id=sent.message_id)
         except Exception as exc:
@@ -2569,14 +2694,17 @@ class VideoFlowContext:
                 if nb_cap > 0:
                     beats_p = [b for b in (pre_sc_p.get("beats") or []) if isinstance(b, dict)]
                     total_nb_frames = max(3, min(5 if pre_t_p == "cinema" else 6, len(beats_p) or 4))
-                    need_nb = total_nb_frames
+                    media_set_p = set(_media_scene_numbers(pre_sc_p))
+                    need_nb = max(0, total_nb_frames - len(media_set_p))
                     if bool(pre_sc_p.get("preserve_cached_keyframes")) and pre_job_p.work_dir:
                         preset_p = _get_image_backend().get_style_preset(pre_t_p)
                         kf_dir_p = Path(pre_job_p.work_dir) / preset_p["keyframes_subdir"]
                         cached_on_disk = sum(
-                            (kf_dir_p / f"{preset_p['frame_prefix']}_{idx_k:02d}.jpg").is_file() for idx_k in range(1, total_nb_frames + 1)
+                            (kf_dir_p / f"{preset_p['frame_prefix']}_{idx_k:02d}.jpg").is_file()
+                            for idx_k in range(1, total_nb_frames + 1)
+                            if idx_k not in media_set_p
                         )
-                        need_nb = max(0, total_nb_frames - cached_on_disk)
+                        need_nb = max(0, need_nb - cached_on_disk)
                     usage_p = await self.st.get_tester_daily_usage(pre_job_p.user_id)
                     used_nb = int(usage_p["scenes_used"])
                     if need_nb > 0 and used_nb + need_nb > nb_cap:
@@ -2631,13 +2759,16 @@ class VideoFlowContext:
         mq_cnt = len([q for q in (script.get("media_queries") or []) if str(q or "").strip()])
         pgen_voice_key = _resolve_job_voice_key(job, script, theme=job_theme)
         n_nb_kf = max(3, min(6, est_flux or 4))
-        kf_usd_est = n_nb_kf * 0.0398
+        n_media_pgen = len(_media_scene_numbers(script)) if is_nb else 0
+        n_ai_pgen = max(0, n_nb_kf - n_media_pgen)
+        kf_usd_est = n_ai_pgen * 0.0398
         if is_nb:
             icon, look_name, verb, few_w, many_w = _NB_THEME_TEXT[job_theme]
+            media_pgen_tail = f" + {n_media_pgen} медиа источника ($0)" if n_media_pgen else ""
             await bot.send_message(
                 chat_id,
                 f"{icon} Видео #{job_id} (<b>{look_name}</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'} и {verb} {n_nb_kf} {few_w if n_nb_kf in (3, 4) else many_w} 9:16 через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
+                f"{'' if live else ' [MOCK $0]'} и {verb} {n_ai_pgen} {few_w if n_ai_pgen in (3, 4) else many_w}{media_pgen_tail} 9:16 через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
                 parse_mode="HTML",
             )
         elif is_story:
@@ -2875,7 +3006,11 @@ class VideoFlowContext:
             sent = await bot.send_message(
                 chat_id,
                 f"⚠️ Не удалось запустить пересборку сцены #{job_id}: {str(exc)[:220]}",
-                reply_markup=_kb_scene_failed(job_id),
+                reply_markup=_kb_scene_failed(
+                    job_id,
+                    evidence_media=_load_evidence_media(job),
+                    media_scenes=_media_scene_numbers(job.script_dict()),
+                ),
             )
             await self.st.update_video_job_if_state(job_id, ("scene_failed",), card_msg_id=sent.message_id)
             return False
@@ -2969,7 +3104,11 @@ class VideoFlowContext:
                 chat_id,
                 msg_html,
                 parse_mode="HTML",
-                reply_markup=_kb_scene_failed(job_id),
+                reply_markup=_kb_scene_failed(
+                    job_id,
+                    evidence_media=_load_evidence_media(cur_j) if cur_j else None,
+                    media_scenes=_media_scene_numbers(cur_j.script_dict() if cur_j else None),
+                ),
             )
             await self.st.update_video_job_if_state(job_id, ("scene_failed",), card_msg_id=sent.message_id)
 
@@ -3731,6 +3870,8 @@ class VideoFlowContext:
             allow_paid_i2v=allow_i2v_cur,
             voice_key=active_vk_prev,
             n_cards=n_cards_cur,
+            evidence_media=evidence_cur,
+            media_scenes=_media_scene_numbers(job.script_dict()),
         )
         if sheet_p.is_file():
             sent = await bot.send_photo(
@@ -3969,6 +4110,8 @@ class VideoFlowContext:
                 voice_key=cur_vk,
                 n_cards=n_cards_rb,
                 has_cover=_job_cover_path(job) is not None,
+                evidence_media=_load_evidence_media(job),
+                media_scenes=_media_scene_numbers(job.script_dict()),
             )
         rv_sum_rb = _load_job_motion_plan_summary(job)
         return _kb_preview_ready(
@@ -3982,6 +4125,9 @@ class VideoFlowContext:
             rev=rev_rb,
             allow_paid_i2v=self._allow_paid_i2v_for_user(job.user_id),
             voice_key=cur_vk,
+            n_cards=int(rv_sum_rb.get("n_cards") or 0),
+            evidence_media=_load_evidence_media(job),
+            media_scenes=_media_scene_numbers(job.script_dict()),
         )
 
     @staticmethod
@@ -4319,6 +4465,9 @@ class VideoFlowContext:
                 rev=rev_rv,
                 allow_paid_i2v=self._allow_paid_i2v_for_user(cur_rv_job.user_id),
                 voice_key=_resolve_job_voice_key(cur_rv_job),
+                n_cards=int(rv_sum.get("n_cards") or 0),
+                evidence_media=_load_evidence_media(cur_rv_job),
+                media_scenes=_media_scene_numbers(cur_rv_job.script_dict()),
             )
             if mp3_p.is_file():
                 sent = await bot.send_audio(
@@ -4776,6 +4925,8 @@ class VideoFlowContext:
                     voice_key=_resolve_job_voice_key(job),
                     n_cards=n_cards_done,
                     has_cover=_job_cover_path(job) is not None,
+                    evidence_media=_load_evidence_media(job) if cur_done_theme in _ACTIVE_NB_THEMES else None,
+                    media_scenes=_media_scene_numbers(job.script_dict()),
                 ),
             )
             await self.st.update_video_job_if_state(
@@ -5360,31 +5511,42 @@ class VideoFlowContext:
         )
         await self.st.update_video_job(jid, card_msg_id=sent.message_id)
 
-    async def _apply_scene_media_commands(
-        self, message: Message, job: store.VideoJob, script: dict[str, Any], commands: list[tuple[int, str]]
-    ) -> None:
-        """`Медиа N` ставит в сцену карточку реального медиа источника, `ИИ N` возвращает кадр Nano Banana."""
+    async def _switch_job_media_modes(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job: store.VideoJob,
+        script: dict[str, Any],
+        commands: list[tuple[int, str]],
+        *,
+        notify_err_cb: Any,
+        on_noop_cb: Any = None,
+    ) -> tuple[bool, dict[str, Any], list[int], bool]:
+        """Единое ядро переключения сцен `Медиа N` / `ИИ N` (для текстовых команд и инлайн-кнопок).
+
+        Возвращает `(ok, new_script, changed_nums, started_rebuild)`.
+        """
         theme = _norm_theme(getattr(job, "theme", "") or script.get("theme") or "cartoon")
         if theme not in _ACTIVE_NB_THEMES:
-            await message.answer("ℹ️ Команды «Медиа N» и «ИИ N» работают в шаблонах " + _NB_THEME_LIST + ".")
-            return
+            await notify_err_cb("ℹ️ Команды «Медиа N» и «ИИ N» работают в шаблонах " + _NB_THEME_LIST + ".")
+            return False, script, [], False
         if any(mode == "source" for _, mode in commands) and _load_evidence_media(job) is None:
-            await message.answer(
-                f"⚠️ У задачи <b>#{job.id}</b> нет подходящего фото, скриншота или видео источника — ставить в сцену нечего.",
-                parse_mode="HTML",
+            await notify_err_cb(
+                f"⚠️ У задачи #{job.id} нет подходящего фото, скриншота или видео источника — ставить в сцену нечего."
             )
-            return
+            return False, script, [], False
         try:
             new_script, changed = _apply_scene_media_modes(script, commands)
         except IndexError as exc:
-            await message.answer(
-                f"⚠️ {html.escape(str(exc))}. Напиши, например: <code>Медиа 2</code>", parse_mode="HTML"
-            )
-            return
+            await notify_err_cb(f"⚠️ {exc}. Напиши, например: Медиа 2")
+            return False, script, [], False
         if not changed:
             nums = ", ".join(f"#{n}" for n in sorted({n for n, _ in commands}))
-            await message.answer(f"ℹ️ Сцена {nums} уже в этом режиме — менять нечего.")
-            return
+            if on_noop_cb is not None:
+                await on_noop_cb(nums)
+            else:
+                await notify_err_cb(f"ℹ️ Сцена {nums} уже в этом режиме — менять нечего.")
+            return False, script, [], False
 
         on_cards = set(_media_scene_numbers(new_script))
         rebuild_now = job.state in ("preview_ready", "scene_failed", "done") and bool(
@@ -5400,13 +5562,12 @@ class VideoFlowContext:
             to_draw = [n for n in missing if n in changed]
             lost = [n for n in missing if n not in changed]
             if lost:
-                await message.answer(
+                await notify_err_cb(
                     f"⚠️ Кадры сцен {', '.join('#' + str(n) for n in lost)} уже удалены с диска. "
                     f"Сначала нажми «🔄 Кадры» на карточке #{job.id}, потом переключи медиа. Ничего не списано."
                 )
-                return
+                return False, script, [], False
             if job.state != "scene_failed":
-                # Правленные ранее кадры уже нарисованы: метка не должна сузить следующую полную перерисовку
                 new_script.pop("last_edited_beats", None)
 
         _rev, ov_json = _bump_card_rev_overrides(job)
@@ -5414,28 +5575,48 @@ class VideoFlowContext:
         if not await self.st.update_video_job_if_state(
             job.id, edit_states, script_json=json.dumps(new_script, ensure_ascii=False), job_overrides_json=ov_json
         ):
-            await message.answer(f"⚠️ Задача #{job.id} сейчас занята — попробуй чуть позже.")
-            return
+            await notify_err_cb(f"⚠️ Задача #{job.id} сейчас занята — попробуй чуть позже.")
+            return False, script, [], False
         _write_job_script(job, new_script)
         if rebuild_now:
             if await self.start_rebuild_scene_step(
-                message.bot, message.chat.id, job.id, target_indices=to_draw, media_toggle=True
+                bot, chat_id, job.id, target_indices=to_draw, media_toggle=True
             ):
-                # EN-дубль собран на прежних кадрах; озвучка для него останется в кэше
                 for stale_en in Path(job.work_dir).glob("final_en*.mp4"):
                     stale_en.unlink(missing_ok=True)
-            elif await self.st.update_video_job_if_state(
+                return True, new_script, changed, True
+            if await self.st.update_video_job_if_state(
                 job.id, edit_states, script_json=json.dumps(script, ensure_ascii=False)
             ):
-                # Пересборка не началась: сценарий должен соответствовать кадрам на диске
                 _write_job_script(job, script)
+            return False, script, [], False
+        return True, new_script, changed, False
+
+    async def _apply_scene_media_commands(
+        self, message: Message, job: store.VideoJob, script: dict[str, Any], commands: list[tuple[int, str]]
+    ) -> None:
+        """`Медиа N` ставит в сцену карточку реального медиа источника, `ИИ N` возвращает кадр Nano Banana."""
+        async def _reply_err(txt: str) -> None:
+            await message.answer(txt)
+
+        ok, new_script, changed, started_rb = await self._switch_job_media_modes(
+            message.bot,
+            message.chat.id,
+            job,
+            script,
+            commands,
+            notify_err_cb=_reply_err,
+        )
+        if not ok or started_rb:
             return
+        on_cards = set(_media_scene_numbers(new_script))
+        ev_cur = _load_evidence_media(job)
         modes = [f"#{n} — {'медиа источника' if n in on_cards else 'ИИ-кадр'}" for n in changed]
         sent = await message.answer(
             f"✅ Сцена {', '.join(modes)} (<b>$0.00</b>, применится при сборке кадров).\n\n"
-            + _format_script_card(job.id, new_script, assets_count=len(job.media_paths())),
+            + _format_script_card(job.id, new_script, assets_count=len(job.media_paths()), evidence_media=ev_cur),
             parse_mode="HTML",
-            reply_markup=_kb_script_edit(job.id, script=new_script),
+            reply_markup=_kb_script_edit(job.id, script=new_script, evidence_media=ev_cur),
         )
         await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
 
@@ -5518,11 +5699,12 @@ class VideoFlowContext:
                     message.bot, message.chat.id, job.id, target_indices=list(edited_nums)
                 )
                 return
+            ev_fe = _load_evidence_media(job)
             sent = await message.answer(
                 f"✅ Обновил {what} (<b>$0.00</b>, озвучка не изменена).\n\n"
-                + _format_script_card(job.id, new_script, assets_count=len(job.media_paths())),
+                + _format_script_card(job.id, new_script, assets_count=len(job.media_paths()), evidence_media=ev_fe),
                 parse_mode="HTML",
-                reply_markup=_kb_script_edit(job.id, script=new_script),
+                reply_markup=_kb_script_edit(job.id, script=new_script, evidence_media=ev_fe),
             )
             await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
             return
@@ -5638,11 +5820,12 @@ class VideoFlowContext:
                 if invalidated_i2v
                 else ""
             )
+            ev_ve = _load_evidence_media(job)
             sent = await message.answer(
                 f"✅ Обновил текст озвучки сцен {nums_s} (<b>$0.00</b>).{kf_note}{i2v_note}\n\n"
-                + _format_script_card(job.id, new_script, assets_count=len(job.media_paths())),
+                + _format_script_card(job.id, new_script, assets_count=len(job.media_paths()), evidence_media=ev_ve),
                 parse_mode="HTML",
-                reply_markup=_kb_script_edit(job.id, script=new_script),
+                reply_markup=_kb_script_edit(job.id, script=new_script, evidence_media=ev_ve),
             )
             await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
             return
@@ -6039,49 +6222,160 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             )
             return
 
+        def _restore_card_kb(origin_tok: str) -> InlineKeyboardMarkup:
+            cur_sc_r = job.script_dict() or {}
+            cur_th_r = _norm_theme(getattr(job, "theme", "") or cur_sc_r.get("theme") or "cartoon")
+            ev_r = _load_evidence_media(job) if cur_th_r in _ACTIVE_NB_THEMES else None
+            ms_r = _media_scene_numbers(cur_sc_r)
+            if job.state == "script_edit" or origin_tok == "script":
+                return _kb_script_edit(job_id, script=cur_sc_r, evidence_media=ev_r)
+            cur_rev_r = _get_card_rev(job)
+            allow_i2v_r = ctx._allow_paid_i2v_for_user(job.user_id)
+            if job.state == "done" or origin_tok == "done":
+                has_en_r = bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file())
+                is_nv_r = allow_i2v_r and cur_th_r in _ACTIVE_NB_THEMES and str(getattr(job, "mp4_path", "") or "").endswith("_noveo.mp4")
+                anim_up_r = 0.0
+                if is_nv_r and job.work_dir:
+                    sd_r0 = _try_read_json(Path(job.work_dir) / "story_data.json") or {}
+                    cp_r0 = sd_r0.get("cartoon_plan") if isinstance(sd_r0.get("cartoon_plan"), dict) else {}
+                    anim_up_r = float(cp_r0.get("anim14_est_cost_usd") or _default_anim14_est_cost_usd())
+                return _kb_done(
+                    job_id,
+                    has_en=has_en_r,
+                    lang=getattr(job, "lang", "ru"),
+                    can_upgrade_anim14=is_nv_r,
+                    anim14_est_cost_usd=anim_up_r,
+                    rev=cur_rev_r,
+                    allow_paid_i2v=allow_i2v_r,
+                    voice_key=_resolve_job_voice_key(job),
+                    n_cards=len(ms_r),
+                    has_cover=_job_cover_path(job) is not None,
+                    evidence_media=ev_r,
+                    media_scenes=ms_r,
+                )
+            if job.state == "scene_failed" or origin_tok == "fail":
+                return _kb_scene_failed(job_id, evidence_media=ev_r, media_scenes=ms_r)
+            b_sum_r = _load_job_motion_plan_summary(job) if cur_th_r in _ACTIVE_NB_THEMES else {}
+            return _kb_preview_ready(
+                job_id,
+                theme=cur_th_r,
+                veo_est_cost_usd=float(b_sum_r.get("full_uncached_cost_usd") or 0.0),
+                rhythm_est_cost_usd=float(b_sum_r.get("rhythm_uncached_cost_usd") or 0.0),
+                n_shots=int(b_sum_r.get("n_shots") or 4),
+                rhythm_count=len(b_sum_r.get("rhythm_indices") or []),
+                vlm_fail=_vlm_gate_state(job)[0],
+                rev=cur_rev_r,
+                allow_paid_i2v=allow_i2v_r,
+                voice_key=_resolve_job_voice_key(job),
+                n_cards=int(b_sum_r.get("n_cards") or len(ms_r)),
+                evidence_media=ev_r,
+                media_scenes=ms_r,
+            )
+
         if action == "tback":
             origin = parts[3].strip().lower() if len(parts) >= 4 else "prev"
-            cur_sc = job.script_dict() or {}
-            cur_theme = _norm_theme(getattr(job, "theme", "") or cur_sc.get("theme") or "cartoon")
-            cur_rev_b = _get_card_rev(job)
-            allow_i2v_b = ctx._allow_paid_i2v_for_user(job.user_id)
-            if job.state == "done" or origin == "done":
-                has_en_b = bool(job.work_dir and (Path(job.work_dir) / "final_en.mp4").is_file())
-                is_nv_b = allow_i2v_b and cur_theme in _ACTIVE_NB_THEMES and str(getattr(job, "mp4_path", "") or "").endswith("_noveo.mp4")
-                anim_up_b = 0.0
-                if is_nv_b and job.work_dir:
-                    sd_b0 = _try_read_json(Path(job.work_dir) / "story_data.json") or {}
-                    cp_b0 = sd_b0.get("cartoon_plan") if isinstance(sd_b0.get("cartoon_plan"), dict) else {}
-                    anim_up_b = float(cp_b0.get("anim14_est_cost_usd") or _default_anim14_est_cost_usd())
-                kb_back = _kb_done(
-                    job_id,
-                    has_en=has_en_b,
-                    lang=getattr(job, "lang", "ru"),
-                    can_upgrade_anim14=is_nv_b,
-                    anim14_est_cost_usd=anim_up_b,
-                    rev=cur_rev_b,
-                    allow_paid_i2v=allow_i2v_b,
-                    voice_key=_resolve_job_voice_key(job),
-                    has_cover=_job_cover_path(job) is not None,
-                )
-            elif job.state == "scene_failed" or origin == "fail":
-                kb_back = _kb_scene_failed(job_id)
-            else:
-                b_sum = _load_job_motion_plan_summary(job) if cur_theme in _ACTIVE_NB_THEMES else {}
-                kb_back = _kb_preview_ready(
-                    job_id,
-                    theme=cur_theme,
-                    veo_est_cost_usd=float(b_sum.get("full_uncached_cost_usd") or 0.0),
-                    rhythm_est_cost_usd=float(b_sum.get("rhythm_uncached_cost_usd") or 0.0),
-                    n_shots=int(b_sum.get("n_shots") or 4),
-                    rhythm_count=len(b_sum.get("rhythm_indices") or []),
-                    vlm_fail=_vlm_gate_state(job)[0],
-                    rev=cur_rev_b,
-                    allow_paid_i2v=allow_i2v_b,
-                    voice_key=_resolve_job_voice_key(job),
-                )
             await cq.answer("Назад")
-            await _safe_edit_markup(cq.message, kb=kb_back)
+            await _safe_edit_markup(cq.message, kb=_restore_card_kb(origin))
+            return
+
+        if action == "mmenu":
+            origin = parts[3].strip().lower() if len(parts) >= 4 else ("script" if job.state == "script_edit" else "prev")
+            if job.state not in ("script_edit", "preview_ready", "scene_failed", "done"):
+                await cq.answer(f"Выбор сцены для медиа сейчас недоступен ({job.state})", show_alert=True)
+                return
+            cur_sc_m = job.script_dict() or {}
+            active_m = _media_scene_numbers(cur_sc_m)
+            ev_m = _load_evidence_media(job)
+            if ev_m is None and not active_m:
+                await cq.answer("У этой задачи нет фото, скриншота или видео из источника", show_alert=True)
+                return
+            beats_m = [b for b in (cur_sc_m.get("beats") or []) if isinstance(b, dict)]
+            n_sc_m = len(beats_m) or _resolve_job_target_scenes(job, cur_sc_m)
+            hint_m = (
+                f"Сейчас в {_scene_nums(active_m)} — выбери сцену для замены или нажми Убрать"
+                if active_m
+                else "Выбери сцену для реального кадра/видео источника ($0.00)"
+            )
+            await cq.answer(hint_m)
+            await _safe_edit_markup(
+                cq.message,
+                kb=_kb_media_scene_picker(job_id, n_scenes=n_sc_m, active_scenes=active_m, origin=origin),
+            )
+            return
+
+        if action == "mback":
+            origin = parts[3].strip().lower() if len(parts) >= 4 else ("script" if job.state == "script_edit" else "prev")
+            await cq.answer("Назад")
+            await _safe_edit_markup(cq.message, kb=_restore_card_kb(origin))
+            return
+
+        if action in ("mset", "mclear"):
+            if job.state not in ("script_edit", "preview_ready", "scene_failed", "done"):
+                await cq.answer(f"Переключение медиа сейчас недоступно ({job.state})", show_alert=True)
+                return
+            cur_sc_ms = job.script_dict() or {}
+            cur_active_ms = _media_scene_numbers(cur_sc_ms)
+            if action == "mclear":
+                origin = parts[3].strip().lower() if len(parts) >= 4 else ("script" if job.state == "script_edit" else "prev")
+                if not cur_active_ms:
+                    await cq.answer("Медиа уже убрано (все сцены — ИИ)")
+                    await _safe_edit_markup(cq.message, kb=_restore_card_kb(origin))
+                    return
+                cmds_ms: list[tuple[int, str]] = [(n, "ai") for n in cur_active_ms]
+            else:
+                if len(parts) < 4 or not parts[3].isdigit():
+                    await cq.answer("Неверный номер сцены", show_alert=True)
+                    return
+                tgt_ms = int(parts[3])
+                origin = parts[4].strip().lower() if len(parts) >= 5 else ("script" if job.state == "script_edit" else "prev")
+                if tgt_ms in cur_active_ms and len(cur_active_ms) == 1:
+                    cmds_ms = [(tgt_ms, "ai")]
+                else:
+                    # Атомарная замена/вставка за 1 шаг: снимаем со старой сцены и ставим в выбранную `tgt_ms`
+                    cmds_ms = [(n, "ai") for n in cur_active_ms if n != tgt_ms] + [(tgt_ms, "source")]
+
+            cb_answered = False
+
+            async def _cb_err(txt: str) -> None:
+                nonlocal cb_answered
+                cb_answered = True
+                clean_alert = re.sub(r"<[^>]+>", "", txt)[:195]
+                await cq.answer(clean_alert, show_alert=True)
+
+            ok_ms, new_sc_ms, _chg_ms, started_rb_ms = await ctx._switch_job_media_modes(
+                cq.bot,
+                chat_id,
+                job,
+                cur_sc_ms,
+                cmds_ms,
+                notify_err_cb=_cb_err,
+            )
+            if not ok_ms:
+                return
+            new_active_ms = _media_scene_numbers(new_sc_ms)
+            if started_rb_ms:
+                if not cb_answered:
+                    toast_rb = (
+                        f"📎 Ставлю медиа в сцену {_scene_nums(new_active_ms)} и пересобираю раскадровку…"
+                        if new_active_ms
+                        else "🖼 Возвращаю ИИ-кадр и пересобираю раскадровку…"
+                    )
+                    await cq.answer(toast_rb)
+                await _safe_edit_markup(cq.message, kb=None)
+                return
+            ev_ms = _load_evidence_media(job)
+            if not cb_answered:
+                toast_s1 = (
+                    f"📎 Медиа источника поставлено в сцену {_scene_nums(new_active_ms)} ($0.00)"
+                    if new_active_ms
+                    else "🖼 Медиа убрано — все сцены нарисует ИИ"
+                )
+                await cq.answer(toast_s1)
+            await _safe_edit_markup(
+                cq.message,
+                _format_script_card(job_id, new_sc_ms, assets_count=len(job.media_paths()), evidence_media=ev_ms),
+                kb=_kb_script_edit(job_id, script=new_sc_ms, evidence_media=ev_ms),
+            )
             return
 
         if action == "voice" and len(parts) >= 4:
@@ -6111,11 +6405,12 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 wd_v = Path(job.work_dir)
                 wd_v.mkdir(parents=True, exist_ok=True)
                 (wd_v / "script.json").write_text(json.dumps(cur_sc_v, ensure_ascii=False, indent=2), encoding="utf-8")
+            ev_vc = _load_evidence_media(job)
             await cq.answer(f"Голос: {vp_sel['label']}")
             await _safe_edit_markup(
                 cq.message,
-                _format_script_card(job_id, cur_sc_v, assets_count=len(job.media_paths())),
-                kb=_kb_script_edit(job_id, script=cur_sc_v),
+                _format_script_card(job_id, cur_sc_v, assets_count=len(job.media_paths()), evidence_media=ev_vc),
+                kb=_kb_script_edit(job_id, script=cur_sc_v, evidence_media=ev_vc),
             )
             return
 
@@ -6201,11 +6496,12 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 wd_t = Path(job.work_dir) if job.work_dir else ctx.make_work_dir(job_id)
                 wd_t.mkdir(parents=True, exist_ok=True)
                 (wd_t / "script.json").write_text(json.dumps(updated_sc, ensure_ascii=False, indent=2), encoding="utf-8")
+                ev_th = _load_evidence_media(job)
                 await cq.answer(f"Шаблон: {new_lbl} ($0.00)")
                 await _safe_edit_markup(
                     cq.message,
-                    _format_script_card(job_id, updated_sc, assets_count=len(job.media_paths())),
-                    kb=_kb_script_edit(job_id, script=updated_sc),
+                    _format_script_card(job_id, updated_sc, assets_count=len(job.media_paths()), evidence_media=ev_th),
+                    kb=_kb_script_edit(job_id, script=updated_sc, evidence_media=ev_th),
                 )
                 return
 
@@ -6332,11 +6628,12 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                         pass
             v_list = new_script.get("variants") or []
             v_lbl = str((v_list[var_idx] or {}).get("angle_label") or f"#{var_idx + 1}") if var_idx < len(v_list) else f"#{var_idx + 1}"
+            ev_vr = _load_evidence_media(job)
             await cq.answer(f"Вариант {var_idx + 1}: {v_lbl} ($0.00)")
             await _safe_edit_markup(
                 cq.message,
-                _format_script_card(job_id, new_script, assets_count=len(job.media_paths())),
-                kb=_kb_script_edit(job_id, script=new_script),
+                _format_script_card(job_id, new_script, assets_count=len(job.media_paths()), evidence_media=ev_vr),
+                kb=_kb_script_edit(job_id, script=new_script, evidence_media=ev_vr),
             )
             return
 
@@ -6447,11 +6744,12 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             await _safe_edit_markup(cq.message, kb=None)
             script = job.script_dict()
             if script:
+                ev_ed = _load_evidence_media(job)
                 sent = await cq.bot.send_message(
                     chat_id,
-                    _format_script_card(job_id, script, assets_count=len(job.media_paths())),
+                    _format_script_card(job_id, script, assets_count=len(job.media_paths()), evidence_media=ev_ed),
                     parse_mode="HTML",
-                    reply_markup=_kb_script_edit(job_id, script=script),
+                    reply_markup=_kb_script_edit(job_id, script=script, evidence_media=ev_ed),
                 )
                 await ctx.st.update_video_job_if_state(job_id, ("script_edit",), card_msg_id=sent.message_id)
             else:
