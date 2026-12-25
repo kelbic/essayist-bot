@@ -1081,9 +1081,11 @@ async def refresh_channel_growth_playbook(
     llm_json_fn=None,
     now_utc: datetime | None = None,
 ) -> dict:
-    """Пересчитывает `channel_playbook.json` по статистике отстоявшихся Shorts канала."""
+    """Пересчитывает двухконтурный `channel_playbook.json` (YouTube удержание + правки автора `Черновик ИИ -> Финал`)."""
     cgl = _load_growth_loop_module()
+    await st_obj.backfill_initial_scripts_from_disk()
     pubs = await st_obj.list_enriched_publications_for_loop(limit=120)
+    edit_jobs = await st_obj.list_author_edited_jobs_for_loop(limit=40)
     pb_path = cgl.resolve_playbook_path(essayist_db=st_obj.db_path) or (
         Path(st_obj.db_path).resolve().parent / "channel_playbook.json"
     )
@@ -1096,6 +1098,7 @@ async def refresh_channel_growth_playbook(
     res = await asyncio.to_thread(
         cgl.evolve_channel_playbook,
         pubs,
+        edit_jobs=edit_jobs,
         prev_playbook=prev_pb if isinstance(prev_pb, dict) else None,
         use_llm=use_llm,
         llm_json_fn=llm_json_fn,
@@ -1105,6 +1108,21 @@ async def refresh_channel_growth_playbook(
         cgl.save_playbook_atomic(pb_path, res["playbook"])
         res["playbook_path"] = str(pb_path)
     return res
+
+
+async def _on_video_job_rendered(job_id: int) -> None:
+    """Контур 2: сразу после сборки MP4 (`state='done'`), если автор правил черновик, обновляет Playbook."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        j = await st.get_video_job(job_id)
+        if j is None or not j.initial_script_json or j.initial_script_json == j.script_json:
+            return
+        res = await refresh_channel_growth_playbook(st, use_llm=False)
+        if res.get("ok"):
+            log.info("growth_loop contour2 updated after edited job #%d -> playbook v%s", job_id, res["playbook"]["version"])
+    except Exception as exc:
+        log.warning("growth_loop contour2 post-render refresh skipped for #%d: %s", job_id, exc)
 
 
 async def poll_youtube_channel_stats_once(
@@ -1259,16 +1277,20 @@ async def _format_vloop_dashboard(poll_note: str = "") -> tuple[str, InlineKeybo
     cid = youtube_rss.resolve_configured_youtube_channel_id("", saved_cid) or DEFAULT_KELBIC_YOUTUBE_CHANNEL_ID
     conn_info = youtube_analytics.describe_connection_mode()
     pubs = await st.list_enriched_publications_for_loop(limit=120)
+    edit_jobs = await st.list_author_edited_jobs_for_loop(limit=40)
     cgl = _load_growth_loop_module()
     cohort = cgl.evaluate_channel_cohorts(pubs)
+    edit_rep = cgl.extract_author_edit_diffs(edit_jobs, median_views=float(cohort.get("median_views") or 0.0))
     pb = _read_saved_playbook()
     enabled = bool((pb or {}).get("enabled", True))
 
     head = [
-        "🔁 <b>Граф автоулучшения канала (Loop &amp; Playbook)</b>",
+        "🔁 <b>Двухконтурный граф автоулучшения (YouTube + Твои правки)</b>",
         *( [poll_note.strip()] if poll_note.strip() else [] ),
-        f"• Канал: <code>{html.escape(cid)}</code> · источник: <i>{html.escape(conn_info['label'])}</i>",
-        f"• Сматчено Shorts ⇄ сборки: <b>{len(pubs)}</b> (отстоялось ≥16ч: <b>{cohort['settled_count']}</b>, свежих в посеве: {cohort['pending_fresh_count']})",
+        f"• Канал: <code>{html.escape(cid)}</code> · <i>{html.escape(conn_info['label'])}</i>",
+        f"• <b>Контур 1 (YouTube):</b> Shorts ⇄ сборки: <b>{len(pubs)}</b> (отстоялось ≥16ч: <b>{cohort['settled_count']}</b>, в посеве: {cohort['pending_fresh_count']})",
+        f"• <b>Контур 2 (Твои правки Черновик → Финал):</b> <b>{edit_rep['edited_jobs_count']}</b> рол. "
+        f"(хуки: <b>{edit_rep['hook_edits_count']}</b>, кадры: <b>{edit_rep['frame_edits_count']}</b>, подтверждено хитами YouTube: <b>{edit_rep['validated_winner_edits']}</b>)",
     ]
     if cohort["settled_count"] > 0:
         head.append(
@@ -1282,24 +1304,30 @@ async def _format_vloop_dashboard(poll_note: str = "") -> tuple[str, InlineKeybo
         )
         return "\n".join(head), _kb_vloop(enabled)
 
-    st_badge = "✅ АКТИВЕН (подмешивается в Сценарист + Критик хука + Режиссёр)" if enabled else "⏸ НА ПАУЗЕ"
+    st_badge = "✅ АКТИВЕН" if enabled else "⏸ НА ПАУЗЕ"
     rec = pb.get("recommended_defaults") or {}
     dur_w = rec.get("duration_window_s") or [24, 34]
     head.extend(
         [
             f"• Playbook: <b>v{int(pb.get('version') or 1)}</b> ({html.escape(str(pb.get('evolved_by') or 'stats'))}) — {st_badge}",
-            f"• Лучший коридор по данным: <b>{rec.get('scenes', 6)} сцен · {dur_w[0]}–{dur_w[1]}с · {html.escape(', '.join(rec.get('top_styles') or ['cartoon_35mm']))} · {html.escape(str(rec.get('motion_mode') or 'i2v_rhythm'))}</b>",
+            f"• Лучший коридор: <b>{rec.get('scenes', 6)} сцен · {dur_w[0]}–{dur_w[1]}с · {html.escape(', '.join(rec.get('top_styles') or ['cartoon_35mm']))} · {html.escape(str(rec.get('motion_mode') or 'i2v_rhythm'))}</b>",
         ]
     )
     wins = pb.get("winning_hook_rules") or []
     if wins:
-        head.append("\n🏆 <b>Рабочие приёмы хука (Node 4 → Writer):</b>\n" + "\n".join(f"• {html.escape(str(w))}" for w in wins[:3]))
+        head.append("\n🏆 <b>Контур 1 — Хуки лидеров YouTube:</b>\n" + "\n".join(f"• {html.escape(str(w))}" for w in wins[:3]))
     antis = pb.get("anti_patterns") or []
     if antis:
-        head.append("\n🚫 <b>Анти-паттерны &lt;400 просм. (Node 4 → Self-Correction Loop):</b>\n" + "\n".join(f"• {html.escape(str(a))}" for a in antis[:3]))
-    dirs = pb.get("scene_director_rules") or []
-    if dirs:
-        head.append("\n🎬 <b>Правила раскадровки (Node 4 → Director):</b>\n" + "\n".join(f"• {html.escape(str(d))}" for d in dirs[:2]))
+        head.append("\n🚫 <b>Контур 1 — Анти-паттерны свайпов:</b>\n" + "\n".join(f"• {html.escape(str(a))}" for a in antis[:3]))
+    at_rules = pb.get("author_text_rules") or []
+    if at_rules:
+        head.append("\n✍️ <b>Контур 2 — Почерк автора (текст):</b>\n" + "\n".join(f"• {html.escape(str(r))}" for r in at_rules[:3]))
+    av_rules = pb.get("author_visual_rules") or []
+    if av_rules:
+        head.append("\n🎨 <b>Контур 2 — Почерк автора (промпты кадров):</b>\n" + "\n".join(f"• {html.escape(str(r))}" for r in av_rules[:3]))
+    elif pb.get("scene_director_rules"):
+        dirs = pb.get("scene_director_rules") or []
+        head.append("\n🎬 <b>Правила раскадровки:</b>\n" + "\n".join(f"• {html.escape(str(d))}" for d in dirs[:2]))
     return "\n".join(head)[:4050], _kb_vloop(enabled)
 
 
@@ -2368,6 +2396,7 @@ def _ensure_video_router() -> video_flow.VideoFlowContext | None:
         essayist_db=str(Path(ESSBOT_DB).resolve()),
         enrich_short_cb=_enrich_short_video_source,
         unfurl_text_cb=_unfurl_video_text_only,
+        on_job_rendered_cb=_on_video_job_rendered,
     )
     dp.include_router(video_flow.create_video_router(_video_ctx))
     return _video_ctx
@@ -2380,6 +2409,7 @@ async def main() -> None:
     if not token:
         raise SystemExit("TELEGRAM_BOT_TOKEN не задан в .env")
     await st.init()
+    await st.backfill_initial_scripts_from_disk()
     if not await st.get_setting("youtube_channel_id", ""):
         await st.set_setting("youtube_channel_id", DEFAULT_KELBIC_YOUTUBE_CHANNEL_ID)
     await st.seed_default_video_testers(

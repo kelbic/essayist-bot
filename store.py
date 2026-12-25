@@ -155,6 +155,7 @@ class VideoJob:
     lang: str = "ru"
     theme: str = "dark"
     prompt_version: str = ""
+    initial_script_json: str = ""
 
     def media_paths(self) -> list[str]:
         try:
@@ -166,6 +167,13 @@ class VideoJob:
     def script_dict(self) -> dict | None:
         try:
             v = json.loads(self.script_json or "")
+            return v if isinstance(v, dict) else None
+        except Exception:
+            return None
+
+    def initial_script_dict(self) -> dict | None:
+        try:
+            v = json.loads(self.initial_script_json or "")
             return v if isinstance(v, dict) else None
         except Exception:
             return None
@@ -203,6 +211,7 @@ _VIDEO_JOB_UPDATABLE_COLS = frozenset(
         "lang",
         "theme",
         "prompt_version",
+        "initial_script_json",
     }
 )
 
@@ -320,7 +329,8 @@ CREATE TABLE IF NOT EXISTS video_jobs (
     tts_model          TEXT NOT NULL DEFAULT 'eleven_multilingual_v2',
     lang               TEXT NOT NULL DEFAULT 'ru',
     theme              TEXT NOT NULL DEFAULT 'dark',
-    prompt_version     TEXT NOT NULL DEFAULT ''
+    prompt_version     TEXT NOT NULL DEFAULT '',
+    initial_script_json TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_video_jobs_user_state ON video_jobs(user_id, state, updated_at);
 CREATE INDEX IF NOT EXISTS idx_video_jobs_card ON video_jobs(user_id, card_msg_id);
@@ -479,6 +489,7 @@ class Store:
             ("lang", "TEXT NOT NULL DEFAULT 'ru'"),
             ("theme", "TEXT NOT NULL DEFAULT 'dark'"),
             ("prompt_version", "TEXT NOT NULL DEFAULT ''"),
+            ("initial_script_json", "TEXT NOT NULL DEFAULT ''"),
         )
         for col, ctype in extra:
             if col not in vcols:
@@ -1020,6 +1031,7 @@ class Store:
             lang=("en" if str(d.get("lang") or "ru").strip().lower() == "en" else "ru"),
             theme=(str(d.get("theme") or "dark").strip().lower() if str(d.get("theme") or "dark").strip().lower() in _ALLOWED_VIDEO_THEMES else "dark"),
             prompt_version=str(d.get("prompt_version") or ""),
+            initial_script_json=str(d.get("initial_script_json") or ""),
         )
 
     async def create_video_job(
@@ -2110,6 +2122,105 @@ class Store:
             d["has_source_card"] = has_source_card
             d["beat_titles"] = [str(b.get("title") or "")[:40] for b in beats[:6]]
             out.append(d)
+        return out
+
+    async def backfill_initial_scripts_from_disk(self) -> int:
+        """Ретроспективно заполняет `initial_script_json` из `res_script_*.json` на диске (до очистки GC)."""
+        updated = 0
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                "SELECT id, script_json, work_dir FROM video_jobs "
+                "WHERE initial_script_json = '' AND script_json != '' AND work_dir != ''"
+            )).fetchall()
+            for r in rows:
+                wd = Path(str(r["work_dir"] or ""))
+                if not wd.is_dir():
+                    continue
+                try:
+                    final_sc = json.loads(str(r["script_json"] or "")) or {}
+                except Exception:
+                    final_sc = {}
+                final_n = len([b for b in (final_sc.get("beats") or []) if isinstance(b, dict)])
+
+                def _att_num(p: Path) -> int:
+                    m = re.search(r"res_script_(\d+)\.json$", p.name)
+                    return int(m.group(1)) if m else 999999
+
+                res_files = sorted(wd.glob("res_script_*.json"), key=_att_num)
+                if not res_files:
+                    continue
+                picked: dict[str, Any] | None = None
+                fallback_first: dict[str, Any] | None = None
+                for rf in res_files:
+                    try:
+                        doc = json.loads(rf.read_text("utf-8")) or {}
+                    except Exception:
+                        continue
+                    sc_cand = doc.get("script")
+                    if not isinstance(sc_cand, dict) or not (sc_cand.get("voiceover_ru") or sc_cand.get("voiceover_en")):
+                        continue
+                    if fallback_first is None:
+                        fallback_first = sc_cand
+                    is_raw_llm = not bool(sc_cand.get("author_edited_text")) and str(sc_cand.get("source") or "") != "literal"
+                    cand_n = len([b for b in (sc_cand.get("beats") or []) if isinstance(b, dict)])
+                    if is_raw_llm and (final_n == 0 or cand_n == final_n):
+                        picked = sc_cand
+                        break
+                chosen = picked or fallback_first
+                if isinstance(chosen, dict):
+                    await db.execute(
+                        "UPDATE video_jobs SET initial_script_json=? WHERE id=? AND initial_script_json=''",
+                        (json.dumps(chosen, ensure_ascii=False), int(r["id"])),
+                    )
+                    updated += 1
+            if updated:
+                await db.commit()
+        return updated
+
+    async def list_author_edited_jobs_for_loop(self, limit: int = 40) -> list[dict[str, Any]]:
+        """Возвращает завершённые задачи (`state='done'`) с парой `initial_script` (ИИ) и `final_script` (автор) + метриками YouTube."""
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                "SELECT j.id AS job_id, j.theme, j.prompt_version, j.created_at, j.updated_at, "
+                "j.source_text, j.initial_script_json, j.script_json, "
+                "p.youtube_video_id, p.published_at_utc, p.views, p.likes, p.hold_3s_pct, p.avg_view_pct "
+                "FROM video_jobs j "
+                "LEFT JOIN video_publications p ON p.job_id = j.id AND p.platform = 'shorts' "
+                "WHERE j.state = 'done' AND j.initial_script_json != '' AND j.script_json != '' "
+                "ORDER BY j.id DESC LIMIT ?",
+                (int(limit),),
+            )).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                init_sc = json.loads(str(r["initial_script_json"] or ""))
+                fin_sc = json.loads(str(r["script_json"] or ""))
+            except Exception:
+                continue
+            if not isinstance(init_sc, dict) or not isinstance(fin_sc, dict):
+                continue
+            out.append(
+                {
+                    "job_id": int(r["job_id"]),
+                    "theme": str(r["theme"] or ""),
+                    "prompt_version": str(r["prompt_version"] or ""),
+                    "created_at": str(r["created_at"] or ""),
+                    "updated_at": str(r["updated_at"] or ""),
+                    "source_text": str(r["source_text"] or "")[:500],
+                    "initial_script": init_sc,
+                    "final_script": fin_sc,
+                    "youtube_video_id": str(r["youtube_video_id"] or ""),
+                    "published_at_utc": str(r["published_at_utc"] or ""),
+                    "views": int(r["views"]) if r["views"] is not None else None,
+                    "likes": int(r["likes"]) if r["likes"] is not None else None,
+                    "hold_3s_pct": float(r["hold_3s_pct"]) if r["hold_3s_pct"] is not None else None,
+                    "avg_view_pct": float(r["avg_view_pct"]) if r["avg_view_pct"] is not None else None,
+                }
+            )
         return out
 
     async def list_youtube_video_metrics(self, limit: int = 15) -> list[dict]:

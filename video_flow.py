@@ -2068,6 +2068,7 @@ class VideoFlowContext:
     essayist_db: str = ""
     enrich_short_cb: Callable[[str], Awaitable[tuple[str, float, int, int]]] | None = None
     unfurl_text_cb: Callable[[str], Awaitable[str]] | None = None
+    on_job_rendered_cb: Callable[[int], Awaitable[None]] | None = None
     allowed_user_ids: set[int] = field(default_factory=set)
     allowed_usernames: set[str] = field(default_factory=lambda: set(DEFAULT_VIDEO_TESTER_USERNAMES))
     _mg_buffers: dict[str, _MediaGroupBuffer] = field(default_factory=dict)
@@ -2502,6 +2503,10 @@ class VideoFlowContext:
         await bot.send_message(chat_id, f"✍️ Видео #{job_id} ({lang_tag} · {theme_tag}): {mode_lbl}…")
 
         cur_sc_for_step = {} if fresh_format_regen else (job.script_dict() or {})
+        if fresh_format_regen:
+            ov_regen = job.job_overrides()
+            ov_regen["__reset_initial_script"] = "1"
+            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_regen, ensure_ascii=False))
         step_prompt_ver = _resolve_job_prompt_version(
             job_id,
             existing="" if fresh_format_regen else str(getattr(job, "prompt_version", "") or cur_sc_for_step.get("prompt_version") or ""),
@@ -2636,15 +2641,20 @@ class VideoFlowContext:
             eff_claim_saved = str(script.get("topic_claim_status") or ov_sc.get("topic_claim_status") or "confirmed").strip().lower()
             script["topic_claim_status"] = eff_claim_saved
             ov_sc["topic_claim_status"] = eff_claim_saved
+            reset_init_flag = ov_sc.pop("__reset_initial_script", "") == "1"
+            serialized_script = json.dumps(script, ensure_ascii=False)
             update_fields: dict[str, Any] = {
                 "state": "script_edit",
                 "theme": eff_sc_theme,
                 "prompt_version": eff_pver_saved,
-                "script_json": json.dumps(script, ensure_ascii=False),
+                "script_json": serialized_script,
                 "job_overrides_json": json.dumps(ov_sc, ensure_ascii=False),
                 "unit_name": "",
                 "error_text": "",
             }
+            is_raw_llm_draft = not bool(script.get("author_edited_text")) and str(script.get("source") or "") != "literal" and res.get("edit_changes") is None
+            if is_raw_llm_draft and (reset_init_flag or not str(getattr(job, "initial_script_json", "") or "").strip()):
+                update_fields["initial_script_json"] = serialized_script
             if merged_media != job.media_paths():
                 update_fields["media_json"] = json.dumps(merged_media, ensure_ascii=False)
 
@@ -4974,6 +4984,8 @@ class VideoFlowContext:
                 )
             except Exception as attr_exc:
                 log.warning("sync_job_export_attribution skipped for #%d: %s", job_id, attr_exc)
+            if self.on_job_rendered_cb is not None:
+                _track_task(self.on_job_rendered_cb(job_id))
         except Exception as exc:
             log.exception("_await_render failed for job #%d", job_id)
             await self.st.update_video_job_if_state(

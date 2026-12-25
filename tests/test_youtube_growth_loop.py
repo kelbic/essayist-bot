@@ -211,3 +211,59 @@ async def test_auto_match_youtube_shorts_to_jobs_and_vloop_playbook(tmp_path: Pa
 
     await bot_mod.cmd_vloop(fake_msg, CommandObject(prefix="/", command="vloop", args="off"))
     assert "НА ПАУЗЕ" in answers[-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_backfill_initial_scripts_from_disk_survives_gc_and_feeds_contour2(tmp_path: Path, monkeypatch) -> None:
+    """Ретроспективный бэкфилл `initial_script_json` из `res_script_1.json` сохраняет первый черновик ИИ в SQLite навсегда
+    (даже после удаления временных файлов из `work_dir`) и выводит Контур 2 в `/vloop`.
+    """
+    st = store.Store(str(tmp_path / "contour2.db"))
+    await st.init()
+    for idx in (1, 2):
+        wd = tmp_path / f"job_c2_{idx}"
+        wd.mkdir()
+        init_sc = {
+            "theme": "cartoon_35mm",
+            "voiceover_ru": f"Модель утверждает: эксперимент номер {idx} якобы завершился сбоем системы.",
+            "beats": [
+                {"index": 1, "title": "СБОЙ", "visual": "Штекер кабеля входит в серверный порт"},
+                {"index": 2, "title": "ИТОГ", "visual": "Пустой монитор в темноте"},
+            ],
+        }
+        final_sc = {
+            "theme": "cartoon_35mm",
+            "voiceover_ru": f"Двум роботам в опыте номер {idx} отключили свет в лабиринте. Первый нашёл выход на ощупь.",
+            "beats": [
+                {"index": 1, "title": "ЛАБИРИНТ", "visual": "Лабиринт в разрезе сверху: маленький робот идёт с вытянутыми руками"},
+                {"index": 2, "title": "ВЫХОД", "visual": "Распахнутая дверь в конце коридора"},
+            ],
+        }
+        (wd / "res_script_1.json").write_text(json.dumps({"ok": True, "script": init_sc}, ensure_ascii=False), encoding="utf-8")
+        jid = await st.create_video_job(user_id=265715923, source_text="Опыт в лабиринте", work_dir=str(wd), state="done")
+        await st.update_video_job(jid, state="done", theme="cartoon_35mm", script_json=json.dumps(final_sc, ensure_ascii=False))
+
+    backfilled = await st.backfill_initial_scripts_from_disk()
+    assert backfilled == 2
+
+    # Симулируем очистку `res_script_1.json` сборщиком мусора — пара `initial_script` + `final_script` остаётся в БД!
+    for idx in (1, 2):
+        (tmp_path / f"job_c2_{idx}" / "res_script_1.json").unlink()
+
+    edited_rows = await st.list_author_edited_jobs_for_loop()
+    assert len(edited_rows) == 2
+    assert "Штекер кабеля" in edited_rows[0]["initial_script"]["beats"][0]["visual"]
+    assert "Лабиринт в разрезе" in edited_rows[0]["final_script"]["beats"][0]["visual"]
+
+    monkeypatch.setattr(bot_mod, "st", st)
+    monkeypatch.setattr(bot_mod, "ADMIN", 265715923)
+    pb_p = tmp_path / "channel_playbook.json"
+    monkeypatch.setenv("CHANNEL_PLAYBOOK_PATH", str(pb_p))
+    ev = await bot_mod.refresh_channel_growth_playbook(st, use_llm=False)
+    assert ev["ok"] is True
+
+    txt, _kb = await bot_mod._format_vloop_dashboard()
+    assert "Контур 2 (Твои правки Черновик → Финал)" in txt
+    assert "Почерк автора (текст)" in txt
+    assert "Почерк автора (промпты кадров)" in txt
+
