@@ -1120,37 +1120,97 @@ async def refresh_channel_growth_playbook(
 def _should_auto_evolve_with_llm(
     prev_pb: dict | None,
     *,
-    min_interval_sec: int = 1800,
+    min_interval_sec: int | None = None,
+    min_new_settled: int | None = None,
+    min_new_edits: int | None = None,
+    current_settled: int | None = None,
+    current_edited: int | None = None,
     now_utc: datetime | None = None,
 ) -> bool:
-    """Автопилот Playbook: разрешает фоновый LLM-синтез правил не чаще 1 раза за `min_interval_sec`."""
+    """Автопилот Playbook: разрешает фоновый LLM-синтез правил не чаще 1 раза за cooldown (по умолчанию 72ч)
+    и только после накопления достаточной новой выборки (+5 зрелых роликов или +5 новых правок автора),
+    чтобы Playbook не переписывался на единичных сырых роликах (P2-06).
+    """
     if not isinstance(prev_pb, dict) or prev_pb.get("evolved_by") != "llm_dual_loop_evolver":
         return True
+    eff_interval = (
+        min_interval_sec
+        if min_interval_sec is not None
+        else int(os.environ.get("PLAYBOOK_AUTO_LLM_COOLDOWN_SEC", str(72 * 3600)))
+    )
+    eff_min_settled = (
+        min_new_settled
+        if min_new_settled is not None
+        else int(os.environ.get("PLAYBOOK_AUTO_LLM_MIN_NEW_SETTLED", "5"))
+    )
+    eff_min_edits = (
+        min_new_edits
+        if min_new_edits is not None
+        else int(os.environ.get("PLAYBOOK_AUTO_LLM_MIN_NEW_EDITS", "5"))
+    )
     raw_ts = str(prev_pb.get("last_llm_evolved_at_utc") or prev_pb.get("updated_at_utc") or "").strip()
-    if not raw_ts:
-        return True
-    try:
-        dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        ref = now_utc or datetime.now(timezone.utc)
-        if ref.tzinfo is None:
-            ref = ref.replace(tzinfo=timezone.utc)
-        return (ref - dt).total_seconds() >= min_interval_sec
-    except ValueError:
-        return True
+    if raw_ts:
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ref = now_utc or datetime.now(timezone.utc)
+            if ref.tzinfo is None:
+                ref = ref.replace(tzinfo=timezone.utc)
+            if (ref - dt).total_seconds() < eff_interval:
+                return False
+        except ValueError:
+            pass
+
+    if current_settled is not None or current_edited is not None:
+        base_settled = int(
+            prev_pb.get("last_llm_settled_count")
+            if prev_pb.get("last_llm_settled_count") is not None
+            else (prev_pb.get("settled_count") or 0)
+        )
+        prev_ed = prev_pb.get("author_edit_stats") if isinstance(prev_pb.get("author_edit_stats"), dict) else {}
+        base_edited = int(
+            prev_pb.get("last_llm_edited_count")
+            if prev_pb.get("last_llm_edited_count") is not None
+            else (prev_ed.get("edited_jobs_count") or 0)
+        )
+        settled_delta = (int(current_settled) - base_settled) if current_settled is not None else 0
+        edited_delta = (int(current_edited) - base_edited) if current_edited is not None else 0
+        if settled_delta < eff_min_settled and edited_delta < eff_min_edits:
+            return False
+    return True
 
 
 async def _on_video_job_rendered(job_id: int) -> None:
-    """Контур 2: сразу после сборки MP4 (`state='done'`), если автор правил черновик, обновляет Playbook."""
+    """Контур 2: после сборки MP4 (`state='done'`), если автор правил черновик, обновляет счётчики
+    (без повторного триггера на том же `job_id`, а LLM-пересборку запускает только после cooldown и +5 новых сигналов).
+    """
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return
     try:
         j = await st.get_video_job(job_id)
         if j is None or not j.initial_script_json or j.initial_script_json == j.script_json:
             return
-        prev_pb = load_active_channel_playbook()
-        auto_llm = _should_auto_evolve_with_llm(prev_pb, min_interval_sec=1800)
+        prev_pb = _read_saved_playbook()
+        if isinstance(prev_pb, dict):
+            prev_ed = prev_pb.get("author_edit_stats") if isinstance(prev_pb.get("author_edit_stats"), dict) else {}
+            prev_ids = {int(x) for x in (prev_ed.get("edited_job_ids") or []) if str(x).isdigit()}
+            if int(job_id) in prev_ids:
+                return
+        cgl = _load_growth_loop_module()
+        pubs = await st.list_enriched_publications_for_loop(limit=120)
+        edit_jobs = await st.list_author_edited_jobs_for_loop(limit=40)
+        cohort = await asyncio.to_thread(cgl.evaluate_channel_cohorts, pubs)
+        edit_rep = await asyncio.to_thread(
+            cgl.extract_author_edit_diffs,
+            edit_jobs,
+            median_views=float(cohort.get("median_views") or 0.0),
+        )
+        auto_llm = _should_auto_evolve_with_llm(
+            prev_pb,
+            current_settled=int(cohort.get("settled_count") or 0),
+            current_edited=int(edit_rep.get("edited_jobs_count") or 0),
+        )
         res = await refresh_channel_growth_playbook(st, use_llm=auto_llm)
         if res.get("ok"):
             log.info(
@@ -1203,8 +1263,8 @@ async def poll_youtube_channel_stats_once(
     playbook_refreshed = False
     if auto_refresh_playbook and not os.environ.get("PYTEST_CURRENT_TEST"):
         pb_p = (Path(st_obj.db_path).resolve().parent / "channel_playbook.json")
-        has_settled_cp = any(c.get("checkpoint") in ("24h", "48h", "7d") for c in (snap.get("checkpoints_saved") or []))
-        if not pb_p.is_file() or has_settled_cp or bool(snap.get("auto_matched_jobs")):
+        has_settled_cp = any(c.get("checkpoint") in ("48h", "7d") for c in (snap.get("checkpoints_saved") or []))
+        if not pb_p.is_file() or has_settled_cp:
             try:
                 prev_pb = None
                 if pb_p.is_file():
@@ -1212,7 +1272,22 @@ async def poll_youtube_channel_stats_once(
                         prev_pb = json.loads(pb_p.read_text("utf-8"))
                     except (OSError, ValueError):
                         prev_pb = None
-                auto_llm = _should_auto_evolve_with_llm(prev_pb, min_interval_sec=3600, now_utc=now_utc)
+                cgl = _load_growth_loop_module()
+                pubs_now = await st_obj.list_enriched_publications_for_loop(limit=120)
+                edits_now = await st_obj.list_author_edited_jobs_for_loop(limit=40)
+                cohort_now = await asyncio.to_thread(cgl.evaluate_channel_cohorts, pubs_now, now_utc=now_utc)
+                edit_rep_now = await asyncio.to_thread(
+                    cgl.extract_author_edit_diffs,
+                    edits_now,
+                    median_views=float(cohort_now.get("median_views") or 0.0),
+                    now_utc=now_utc,
+                )
+                auto_llm = _should_auto_evolve_with_llm(
+                    prev_pb,
+                    current_settled=int(cohort_now.get("settled_count") or 0),
+                    current_edited=int(edit_rep_now.get("edited_jobs_count") or 0),
+                    now_utc=now_utc,
+                )
                 pb_res = await refresh_channel_growth_playbook(st_obj, use_llm=auto_llm, now_utc=now_utc)
                 playbook_refreshed = bool(pb_res.get("ok"))
             except Exception as pb_exc:

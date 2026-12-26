@@ -311,3 +311,47 @@ async def test_backfill_initial_scripts_from_disk_survives_gc_and_feeds_contour2
     assert "Почерк автора (текст)" in txt
     assert "Почерк автора (промпты кадров)" in txt
 
+
+def test_should_auto_evolve_with_llm_requires_cooldown_and_batch_delta() -> None:
+    """Автопилот Playbook не должен переписывать LLM-правила чаще 72ч и пока не наберётся +5 новых сигналов."""
+    pb = {
+        "version": 12,
+        "evolved_by": "llm_dual_loop_evolver",
+        "last_llm_evolved_at_utc": "2026-12-26T14:50:00Z",
+        "last_llm_settled_count": 15,
+        "last_llm_edited_count": 19,
+        "settled_count": 15,
+        "author_edit_stats": {"edited_jobs_count": 19},
+    }
+    # 1) Слишком рано (через 2 часа), даже если пришли новые сигналы -> False
+    assert (
+        bot_mod._should_auto_evolve_with_llm(
+            pb,
+            current_settled=25,
+            current_edited=30,
+            now_utc=datetime(2026, 12, 26, 16, 50, 0, tzinfo=timezone.utc),
+        )
+        is False
+    )
+    # 2) Прошло 4 дня (> 72ч), но новых зрелых роликов < 5 и правок < 5 -> False
+    assert (
+        bot_mod._should_auto_evolve_with_llm(
+            pb,
+            current_settled=17,
+            current_edited=21,
+            now_utc=datetime(2026, 12, 30, 15, 0, 0, tzinfo=timezone.utc),
+        )
+        is False
+    )
+    # 3) Прошло > 72ч И накопилось +5 новых зрелых роликов -> True
+    assert (
+        bot_mod._should_auto_evolve_with_llm(
+            pb,
+            current_settled=20,
+            current_edited=20,
+            now_utc=datetime(2026, 12, 30, 15, 0, 0, tzinfo=timezone.utc),
+        )
+        is True
+    )
+
+
