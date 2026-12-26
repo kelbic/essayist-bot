@@ -232,3 +232,33 @@ async def test_vpitch_auto_osint_disputed_guard_switch_and_reject_memory(tmp_pat
     vpd = bot_mod._load_video_pitch_module()
     pool_next = vpd.collect_video_pitch_pool(tw_db, essayist_db=es_db, channel_id=6, now_utc="2026-12-25T11:30:00Z")
     assert all(c["tweet_id"] != "2003" for c in pool_next)
+
+
+def test_video_pitch_fixed_msk_slots_0900_and_1830() -> None:
+    from datetime import datetime, timezone
+
+    # 08:50 МСК (05:50 UTC) -> ещё рано до слота 09:00 МСК
+    assert bot_mod._due_video_pitch_slot_msk(datetime(2026, 12, 26, 5, 50, tzinfo=timezone.utc), "09:00,18:30") is None
+    # 09:05 МСК (06:05 UTC) -> слот 09:00 МСК созрел!
+    slot1 = bot_mod._due_video_pitch_slot_msk(datetime(2026, 12, 26, 6, 5, tzinfo=timezone.utc), "09:00,18:30")
+    assert slot1 == "2026-12-26 09:00"
+    # Повторный тик в 09:15 МСК при сохранённом last_slot_key не дублирует
+    assert bot_mod._due_video_pitch_slot_msk(
+        datetime(2026, 12, 26, 6, 15, tzinfo=timezone.utc), "09:00,18:30", last_slot_key=slot1
+    ) is None
+    # 18:32 МСК (15:32 UTC) -> созрел вечерний слот 18:30 МСК
+    slot2 = bot_mod._due_video_pitch_slot_msk(
+        datetime(2026, 12, 26, 15, 32, tzinfo=timezone.utc),
+        "09:00,18:30",
+        last_slot_key=slot1,
+        last_at_raw="2026-12-26T06:05:00+00:00",
+    )
+    assert slot2 == "2026-12-26 18:30"
+    # Ночью в 02:30 МСК (23:30 UTC) — тишина
+    assert bot_mod._due_video_pitch_slot_msk(datetime(2026, 12, 25, 23, 30, tzinfo=timezone.utc), "09:00,18:30") is None
+    # Если ручной питч был 30 мин назад (08:35 МСК), слот 09:00 МСК не дублируется
+    assert bot_mod._due_video_pitch_slot_msk(
+        datetime(2026, 12, 26, 6, 5, tzinfo=timezone.utc),
+        "09:00,18:30",
+        last_at_raw="2026-12-26T05:35:00+00:00",
+    ) is None

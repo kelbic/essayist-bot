@@ -1142,6 +1142,22 @@ class Store:
             )).fetchall()
         return [self._row_to_video_job(r) for r in rows]
 
+    async def list_recent_video_jobs(self, user_id: int | None = None, limit: int = 25) -> list[VideoJob]:
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            if user_id is not None:
+                rows = await (await db.execute(
+                    "SELECT * FROM video_jobs WHERE user_id=? ORDER BY id DESC LIMIT ?",
+                    (int(user_id), int(limit)),
+                )).fetchall()
+            else:
+                rows = await (await db.execute(
+                    "SELECT * FROM video_jobs ORDER BY id DESC LIMIT ?",
+                    (int(limit),),
+                )).fetchall()
+        return [self._row_to_video_job(r) for r in rows]
+
     async def claim_video_job_transition(
         self,
         job_id: int,

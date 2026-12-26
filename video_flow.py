@@ -51,6 +51,7 @@ from aiogram.types import (
 )
 
 import store
+import youtube_upload
 
 log = logging.getLogger("essayist-video-flow")
 
@@ -1521,6 +1522,7 @@ def _kb_done(
     voice_key: str = "author_male",
     n_cards: int = 0,
     has_cover: bool = False,
+    allow_youtube_upload: bool = False,
     evidence_media: dict[str, Any] | None = None,
     media_scenes: list[int] | None = None,
 ) -> InlineKeyboardMarkup:
@@ -1579,6 +1581,8 @@ def _kb_done(
     if str(lang or "ru").strip().lower() != "en":
         label = "🇬🇧 Отправить EN-дубль ($0.00 кэш)" if has_en else "🇬🇧 EN-дубль (~$0.04 TTS, $0.00 кадры)"
         rows.append([InlineKeyboardButton(text=label, callback_data=f"vid:duben:{job_id}")])
+    if allow_youtube_upload:
+        rows.append([InlineKeyboardButton(text="📤 Залить в YouTube Shorts", callback_data=f"vid:ytmenu:{job_id}")])
     if has_cover:
         rows.append([InlineKeyboardButton(text="🖼 Обложка", callback_data=f"vid:cover:{job_id}")])
     active_m_done = [int(x) for x in (media_scenes or []) if int(x) > 0]
@@ -1593,6 +1597,57 @@ def _kb_done(
         )
     rows.append([InlineKeyboardButton(text="🎨 Другой шаблон ($0 TTS)", callback_data=f"vid:tmenu:{job_id}:done")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _kb_youtube_upload_preview(job_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🚀 Залить в YouTube (Private)", callback_data=f"vid:ytgo:{job_id}:private")],
+            [InlineKeyboardButton(text="🌍 Попробовать сразу Public", callback_data=f"vid:ytgo:{job_id}:public")],
+            [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:ytcancel:{job_id}")],
+        ]
+    )
+
+
+def _resolve_job_yt_meta(job: store.VideoJob) -> dict[str, Any]:
+    meta = youtube_upload.build_shorts_metadata(
+        job.script_dict(),
+        source_text=job.source_text,
+        lang=getattr(job, "lang", "ru"),
+    )
+    ov = job.job_overrides()
+    if str(ov.get("__yt_title") or "").strip():
+        meta["title"] = str(ov["__yt_title"]).strip()[:100]
+    if str(ov.get("__yt_desc") or "").strip():
+        meta["description"] = str(ov["__yt_desc"]).strip()[:4500]
+    return meta
+
+
+def _format_youtube_upload_preview(job_id: int, title: str, description: str, *, note: str = "") -> str:
+    note_blk = f"\n\n{note}" if note else ""
+    return (
+        f"📤 <b>Загрузка Видео #{job_id} в YouTube Shorts</b>\n\n"
+        f"📌 <b>Название:</b>\n<code>{html.escape(title)}</code>\n\n"
+        f"📝 <b>Описание:</b>\n<code>{html.escape(description[:1500])}</code>\n\n"
+        "✏️ <i>Чтобы поправить, ответь (Reply) на это сообщение:\n"
+        "• 1-я строка — новое название, с новой строки — описание\n"
+        "• или просто <code>Название: ...</code> / <code>Описание: ...</code></i>"
+        f"{note_blk}"
+    )[:4050]
+
+
+def _job_mp4_path(job: store.VideoJob | None) -> Path | None:
+    if job is None:
+        return None
+    if job.mp4_path:
+        p = Path(job.mp4_path)
+        if p.is_file():
+            return p
+    if job.work_dir:
+        cand = Path(job.work_dir) / "final.mp4"
+        if cand.is_file():
+            return cand
+    return None
 
 
 def _kb_scene_failed(
@@ -4122,6 +4177,7 @@ class VideoFlowContext:
                 voice_key=cur_vk,
                 n_cards=n_cards_rb,
                 has_cover=_job_cover_path(job) is not None,
+                allow_youtube_upload=self._is_superadmin(job.user_id),
                 evidence_media=_load_evidence_media(job),
                 media_scenes=_media_scene_numbers(job.script_dict()),
             )
@@ -4937,6 +4993,7 @@ class VideoFlowContext:
                     voice_key=_resolve_job_voice_key(job),
                     n_cards=n_cards_done,
                     has_cover=_job_cover_path(job) is not None,
+                    allow_youtube_upload=self._is_superadmin(job.user_id),
                     evidence_media=_load_evidence_media(job) if cur_done_theme in _ACTIVE_NB_THEMES else None,
                     media_scenes=_media_scene_numbers(job.script_dict()),
                 ),
@@ -5384,6 +5441,21 @@ class VideoFlowContext:
         # 3. Reply на карточку задачи -> правка ИМЕННО этой задачи (фильтруя пустые «ок»/«👍»)
         reply_to = primary.reply_to_message
         if reply_to is not None:
+            yt_job = await self._find_job_by_yt_card_msg(uid, reply_to.message_id)
+            if yt_job is not None and raw_text and not has_photos:
+                meta_cur = _resolve_job_yt_meta(yt_job)
+                new_t, new_d = youtube_upload.parse_yt_meta_edit(raw_text, meta_cur["title"], meta_cur["description"])
+                ov_yt = yt_job.job_overrides()
+                ov_yt["__yt_title"] = new_t
+                ov_yt["__yt_desc"] = new_d
+                sent_yt = await primary.answer(
+                    _format_youtube_upload_preview(yt_job.id, new_t, new_d, note="✅ Название и описание обновлены."),
+                    parse_mode="HTML",
+                    reply_markup=_kb_youtube_upload_preview(yt_job.id),
+                )
+                ov_yt["__yt_card_msg_id"] = str(sent_yt.message_id)
+                await self.st.update_video_job(yt_job.id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
+                return
             replied_job = await self.st.get_video_job_by_card_msg(uid, reply_to.message_id)
             if replied_job is not None and replied_job.state == "needs_source_text":
                 if raw_text and not has_photos and _ACK_NOISE_RE.match(raw_text):
@@ -5447,6 +5519,22 @@ class VideoFlowContext:
 
         # 5. Иначе новая задача -> выбор формата ($0.00)
         await self._create_choose_format_job(primary, messages, uid, raw_text, has_photos)
+
+    async def _find_job_by_yt_card_msg(self, user_id: int, msg_id: int) -> store.VideoJob | None:
+        if not msg_id:
+            return None
+        try:
+            recent = await self.st.list_recent_video_jobs(limit=25)
+        except Exception:
+            return None
+        mid_s = str(int(msg_id))
+        for j in recent:
+            if j.user_id != user_id:
+                continue
+            ov = j.job_overrides()
+            if str(ov.get("__yt_card_msg_id") or "") == mid_s:
+                return j
+        return None
 
     async def _supply_missing_source_and_retry(
         self,
@@ -6003,6 +6091,7 @@ class VideoFlowContext:
                         allow_paid_i2v=self._allow_paid_i2v_for_user(job.user_id),
                         voice_key=_resolve_job_voice_key(job),
                         has_cover=_job_cover_path(job) is not None,
+                        allow_youtube_upload=self._is_superadmin(job.user_id),
                     )
                 else:
                     kb = None
@@ -6279,6 +6368,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     voice_key=_resolve_job_voice_key(job),
                     n_cards=len(ms_r),
                     has_cover=_job_cover_path(job) is not None,
+                    allow_youtube_upload=ctx._is_superadmin(job.user_id),
                     evidence_media=ev_r,
                     media_scenes=ms_r,
                 )
@@ -6857,6 +6947,116 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             await cq.answer("Запускаю финальный рендер MP4…")
             if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True):
                 await _safe_edit_markup(cq.message, kb=None)
+            return
+
+        if action == "ytmenu":
+            if not ctx._is_superadmin(cq.from_user.id):
+                await cq.answer("Загрузка на YouTube доступна только владельцу канала", show_alert=True)
+                return
+            mp4_p = _job_mp4_path(job)
+            if mp4_p is None:
+                await cq.answer("Готовый MP4 не найден на диске", show_alert=True)
+                return
+            meta_yt = _resolve_job_yt_meta(job)
+            await cq.answer("Подготовил название и описание")
+            sent_yt = await cq.bot.send_message(
+                chat_id,
+                _format_youtube_upload_preview(job_id, meta_yt["title"], meta_yt["description"]),
+                parse_mode="HTML",
+                reply_markup=_kb_youtube_upload_preview(job_id),
+            )
+            ov_yt = job.job_overrides()
+            ov_yt["__yt_title"] = meta_yt["title"]
+            ov_yt["__yt_desc"] = meta_yt["description"]
+            ov_yt["__yt_card_msg_id"] = str(sent_yt.message_id)
+            await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
+            return
+
+        if action == "ytcancel":
+            ov_yt = job.job_overrides()
+            ov_yt.pop("__yt_card_msg_id", None)
+            await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
+            await cq.answer("Отменено")
+            await _safe_edit_markup(cq.message, f"✖ Загрузка Видео #{job_id} в YouTube отменена.", kb=None)
+            return
+
+        if action == "ytgo":
+            if not ctx._is_superadmin(cq.from_user.id):
+                await cq.answer("Загрузка на YouTube доступна только владельцу канала", show_alert=True)
+                return
+            privacy_req = parts[3].strip().lower() if len(parts) >= 4 else "private"
+            if privacy_req not in ("private", "public", "unlisted"):
+                privacy_req = "private"
+            mp4_p = _job_mp4_path(job)
+            if mp4_p is None:
+                await cq.answer("Готовый MP4 не найден на диске", show_alert=True)
+                return
+            meta_yt = _resolve_job_yt_meta(job)
+            await cq.answer("Заливаю ролик в YouTube Shorts…")
+            await _safe_edit_markup(
+                cq.message,
+                f"⏳ Заливаю <b>Видео #{job_id}</b> в YouTube Shorts (<code>{html.escape(privacy_req)}</code>)…\n"
+                f"📌 {html.escape(meta_yt['title'])}",
+                kb=None,
+            )
+            try:
+                up_res = await asyncio.to_thread(
+                    youtube_upload.upload_video_to_youtube,
+                    mp4_p,
+                    title=meta_yt["title"],
+                    description=meta_yt["description"],
+                    tags=meta_yt["tags"],
+                    privacy_status=privacy_req,
+                    category_id=meta_yt["category_id"],
+                    default_language=meta_yt["default_language"],
+                )
+            except youtube_upload.YouTubeUploadPermissionError as exc:
+                await _safe_edit_markup(
+                    cq.message,
+                    f"🔑 <b>Нет прав на загрузку в YouTube</b>\n\n"
+                    f"{html.escape(str(exc))}\n\n"
+                    "После обновления токена перезапусти <code>essayist-bot.service</code> и нажми кнопку снова.",
+                    kb=_kb_youtube_upload_preview(job_id),
+                )
+                return
+            except Exception as exc:
+                log.warning("YouTube upload failed for job #%s: %s", job_id, exc)
+                await _safe_edit_markup(
+                    cq.message,
+                    f"❌ <b>Не удалось залить Видео #{job_id} в YouTube:</b>\n<code>{html.escape(str(exc)[:350])}</code>",
+                    kb=_kb_youtube_upload_preview(job_id),
+                )
+                return
+
+            try:
+                await ctx.st.upsert_video_publication(
+                    job_id,
+                    "shorts",
+                    url=str(up_res["url"]),
+                )
+            except Exception as pub_exc:
+                log.warning("upsert_video_publication after YT upload failed for #%s: %s", job_id, pub_exc)
+
+            ov_yt = job.job_overrides()
+            ov_yt["__yt_video_id"] = str(up_res["video_id"])
+            ov_yt.pop("__yt_card_msg_id", None)
+            await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
+            audit_note = (
+                "\nℹ️ <i>Google принудительно поставил статус <b>private</b> (приложение ещё не проходило YouTube API Audit) — "
+                "просто открой ссылку в YouTube Studio ниже и поставь отложку за 2 тапа.</i>"
+                if up_res.get("locked_private_by_audit")
+                else ""
+            )
+            await _safe_edit_markup(
+                cq.message,
+                f"✅ <b>Видео #{job_id} загружено в YouTube Shorts!</b>\n\n"
+                f"📌 <b>{html.escape(str(up_res['title']))}</b>\n"
+                f"🔒 Статус: <code>{html.escape(str(up_res['privacy_status']))}</code>\n"
+                f"▶️ <a href=\"{html.escape(str(up_res['url']))}\">Открыть Shorts</a> · "
+                f"🛠 <a href=\"{html.escape(str(up_res['studio_url']))}\">YouTube Studio (отложка / обложка)</a>\n"
+                f"🔁 Связано с <code>/vloop</code> автоматически.{audit_note}",
+                kb=None,
+            )
             return
 
         if action == "cover":

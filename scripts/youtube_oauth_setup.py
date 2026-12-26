@@ -11,7 +11,7 @@
   3) Через флаги:
      /root/twidgest-bot/venv/bin/python /root/essayist-bot/scripts/youtube_oauth_setup.py --client-id '...' --client-secret '...' --save
 
-Запрашивает СТРОГО read-only скоупы (`yt-analytics.readonly` и `youtube.readonly`).
+Запрашивает скоупы для аналитики и загрузки Shorts (`yt-analytics.readonly`, `youtube.readonly`, `youtube.upload`).
 """
 from __future__ import annotations
 
@@ -25,7 +25,8 @@ import urllib.request
 
 SCOPES = (
     "https://www.googleapis.com/auth/yt-analytics.readonly "
-    "https://www.googleapis.com/auth/youtube.readonly"
+    "https://www.googleapis.com/auth/youtube.readonly "
+    "https://www.googleapis.com/auth/youtube.upload"
 )
 REDIRECT_URI = "http://localhost:8765"
 DEFAULT_ENV_FILE = Path("/etc/essayist-video.env")

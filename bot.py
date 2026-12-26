@@ -19,7 +19,7 @@ import math
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -1497,10 +1497,65 @@ async def cb_vloop(cq: CallbackQuery) -> None:
 # ---------------------------------------------------------------------------
 
 DEFAULT_VIDEO_PITCH_HOURS = 12
+DEFAULT_VIDEO_PITCH_SLOTS_MSK = ("09:00", "18:30")
 DEFAULT_VIDEO_PITCH_CHANNEL_ID = 6
-VIDEO_PITCH_TICK_SECONDS = 600
+VIDEO_PITCH_TICK_SECONDS = 300
 VIDEO_PITCH_FREQ_CHOICES = (8, 12, 24)
+_MSK_TZ = timezone(timedelta(hours=3))
 _CLAIM_STATUS_LINE_RE = re.compile(r"CLAIM_STATUS\s*:\s*(confirmed|author_only|disputed)", re.I)
+
+
+def _parse_pitch_slots_msk(raw: str | None) -> list[tuple[int, int]]:
+    s = str(raw or "").strip().lower()
+    if s in ("off", "interval", "none", "0"):
+        return []
+    tokens = re.findall(r"\b(\d{1,2}):(\d{2})\b", s or ",".join(DEFAULT_VIDEO_PITCH_SLOTS_MSK))
+    out: list[tuple[int, int]] = []
+    for h_s, m_s in tokens:
+        hh, mm = int(h_s), int(m_s)
+        if 0 <= hh <= 23 and 0 <= mm <= 59 and (hh, mm) not in out:
+            out.append((hh, mm))
+    out.sort()
+    return out
+
+
+def _format_pitch_slots_label(slots: list[tuple[int, int]]) -> str:
+    return " и ".join(f"{hh:02d}:{mm:02d}" for hh, mm in slots) + " МСК" if slots else ""
+
+
+def _due_video_pitch_slot_msk(
+    now_utc: datetime,
+    slots_raw: str | None,
+    *,
+    last_slot_key: str = "",
+    last_at_raw: str = "",
+    catchup_minutes: int = 150,
+    min_gap_minutes: int = 180,
+) -> str | None:
+    """Возвращает `YYYY-MM-DD HH:MM` (МСК), если один из фиксированных слотов созрел и ещё не отработал."""
+    slots = _parse_pitch_slots_msk(slots_raw)
+    if not slots:
+        return None
+    ref_utc = now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc)
+    if last_at_raw:
+        try:
+            prev_dt = datetime.fromisoformat(str(last_at_raw).replace("Z", "+00:00"))
+            if prev_dt.tzinfo is None:
+                prev_dt = prev_dt.replace(tzinfo=timezone.utc)
+            if (ref_utc - prev_dt).total_seconds() < min_gap_minutes * 60:
+                return None
+        except ValueError:
+            pass
+    now_msk = ref_utc.astimezone(_MSK_TZ)
+    day_s = now_msk.strftime("%Y-%m-%d")
+    for hh, mm in slots:
+        slot_dt = now_msk.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        delta_min = (now_msk - slot_dt).total_seconds() / 60.0
+        if 0.0 <= delta_min <= float(catchup_minutes):
+            slot_key = f"{day_s} {hh:02d}:{mm:02d}"
+            if slot_key != str(last_slot_key or "").strip():
+                return slot_key
+    return None
 
 
 def _load_video_pitch_module():
@@ -1864,15 +1919,18 @@ async def _format_vpitch_panel(note: str = "") -> tuple[str, InlineKeyboardMarku
     enabled = str(en_raw).strip() != "0"
     hrs_raw = await st.get_setting("video_pitch_hours", str(DEFAULT_VIDEO_PITCH_HOURS))
     hrs = int(hrs_raw) if str(hrs_raw).isdigit() else DEFAULT_VIDEO_PITCH_HOURS
+    slots_raw = await st.get_setting("video_pitch_slots_msk", ",".join(DEFAULT_VIDEO_PITCH_SLOTS_MSK))
+    slots = _parse_pitch_slots_msk(slots_raw)
     ch_raw = await st.get_setting("video_pitch_channel_id", str(DEFAULT_VIDEO_PITCH_CHANNEL_ID))
     ch_id = int(ch_raw) if str(ch_raw).isdigit() else DEFAULT_VIDEO_PITCH_CHANNEL_ID
     last_at = await st.get_setting("video_pitch_last_at", "")
     stats = await st.get_video_pitch_stats()
     dec = stats["decisions"]
 
+    sched_lbl = f"слоты: <b>{html.escape(_format_pitch_slots_label(slots))}</b>" if slots else f"интервал: <b>каждые {hrs}ч</b>"
     lines = [
-        f"🎬 <b>12ч Видео-Питчер (Дайджест БД → Авто-OSINT → Шаг 1)</b>",
-        f"• Статус: {'✅ <b>АКТИВЕН</b>' if enabled else '⏸ <b>НА ПАУЗЕ</b>'} · интервал: <b>каждые {hrs}ч</b> · Канал <b>#{ch_id}</b>",
+        "🎬 <b>Видео-Питчер (Дайджест БД → Авто-OSINT → Шаг 1)</b>",
+        f"• Статус: {'✅ <b>АКТИВЕН</b>' if enabled else '⏸ <b>НА ПАУЗЕ</b>'} · {sched_lbl} · Канал <b>#{ch_id}</b>",
         f"• Последний питч: <code>{html.escape(last_at[:19].replace('T', ' ') + ' UTC') if last_at else 'ещё не запускался'}</code>",
         f"• Собрано дайджестов: <b>{stats['batches_count']}</b> · Golden Set решений: "
         f"✅ в работу <b>{dec['accepted']}</b> · 🔄 смена сюжета <b>{dec['switched']}</b> · ✖ отклонено <b>{dec['rejected']}</b>",
@@ -1916,10 +1974,16 @@ async def _format_vpitch_panel(note: str = "") -> tuple[str, InlineKeyboardMarku
 
     freq_row = [
         InlineKeyboardButton(
-            text=("• " if h == hrs else "") + f"{h}ч",
-            callback_data=f"vpitch:freq:{h}",
-        )
-        for h in VIDEO_PITCH_FREQ_CHOICES
+            text=("• " if bool(slots) else "") + "09:00 + 18:30 МСК",
+            callback_data="vpitch:slots:default",
+        ),
+        *[
+            InlineKeyboardButton(
+                text=("• " if (not slots and h == hrs) else "") + f"{h}ч",
+                callback_data=f"vpitch:freq:{h}",
+            )
+            for h in (12, 24)
+        ],
     ]
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -1987,10 +2051,19 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
             await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
         return
 
+    if act == "slots":
+        await st.set_setting("video_pitch_slots_msk", ",".join(DEFAULT_VIDEO_PITCH_SLOTS_MSK))
+        await cq.answer("Слоты: 09:00 и 18:30 МСК")
+        txt, kb = await _format_vpitch_panel()
+        if cq.message:
+            await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
+        return
+
     if act == "freq" and len(parts) >= 3 and parts[2].isdigit():
         h = int(parts[2])
         if h in VIDEO_PITCH_FREQ_CHOICES:
             await st.set_setting("video_pitch_hours", str(h))
+            await st.set_setting("video_pitch_slots_msk", "interval")
             await cq.answer(f"Интервал: {h}ч")
             txt, kb = await _format_vpitch_panel()
             if cq.message:
@@ -2113,24 +2186,44 @@ async def video_pitch_loop(bot: Bot) -> None:
                 enabled = (await st.get_setting("video_pitch_enabled", "1")).strip() != "0"
                 if enabled:
                     now_utc = datetime.now(timezone.utc)
-                    # Дневное окно 08:30–22:30 МСК (05:30–19:30 UTC), чтобы не будить ночью
-                    utc_hour_frac = now_utc.hour + now_utc.minute / 60.0
-                    in_daytime_msk = 5.5 <= utc_hour_frac <= 19.5
-                    hrs_raw = await st.get_setting("video_pitch_hours", str(DEFAULT_VIDEO_PITCH_HOURS))
-                    freq_h = int(hrs_raw) if str(hrs_raw).isdigit() else DEFAULT_VIDEO_PITCH_HOURS
+                    slots_raw = await st.get_setting("video_pitch_slots_msk", ",".join(DEFAULT_VIDEO_PITCH_SLOTS_MSK))
                     last_raw = await st.get_setting("video_pitch_last_at", "")
-                    due = _is_due(last_raw or None, freq_h, now_utc)
-                    if in_daytime_msk and due:
+                    last_slot = await st.get_setting("video_pitch_last_slot_msk", "")
+                    slots = _parse_pitch_slots_msk(slots_raw)
+                    due_slot_key: str | None = None
+                    if slots:
+                        due_slot_key = _due_video_pitch_slot_msk(
+                            now_utc,
+                            slots_raw,
+                            last_slot_key=last_slot,
+                            last_at_raw=last_raw,
+                        )
+                        should_fire = due_slot_key is not None
+                    else:
+                        # Резервный интервальный режим: дневное окно 08:30–22:30 МСК (05:30–19:30 UTC)
+                        utc_hour_frac = now_utc.hour + now_utc.minute / 60.0
+                        in_daytime_msk = 5.5 <= utc_hour_frac <= 19.5
+                        hrs_raw = await st.get_setting("video_pitch_hours", str(DEFAULT_VIDEO_PITCH_HOURS))
+                        freq_h = int(hrs_raw) if str(hrs_raw).isdigit() else DEFAULT_VIDEO_PITCH_HOURS
+                        should_fire = in_daytime_msk and _is_due(last_raw or None, freq_h, now_utc)
+                    if should_fire:
                         # Не перебиваем активную редактуру или идущий рендер
                         busy = await st.list_busy_video_jobs()
                         active_edit = await st.get_latest_active_video_job(ADMIN, max_age_minutes=30)
                         if not busy and active_edit is None:
-                            res = await run_video_pitch_once(bot, chat_id=ADMIN, trigger_source="auto_12h")
+                            res = await run_video_pitch_once(
+                                bot,
+                                chat_id=ADMIN,
+                                trigger_source=f"auto_slot_{due_slot_key}" if due_slot_key else "auto_12h",
+                            )
                             if res.get("ok"):
+                                if due_slot_key:
+                                    await st.set_setting("video_pitch_last_slot_msk", due_slot_key)
                                 log.info(
-                                    "video_pitch_loop: pitched batch #%s -> job #%s (pool=%s, osint=%s)",
+                                    "video_pitch_loop: pitched batch #%s -> job #%s (slot=%s, pool=%s, osint=%s)",
                                     res.get("batch_id"),
                                     res.get("job_id"),
+                                    due_slot_key or "interval",
                                     res.get("pool_size"),
                                     res.get("osint_status"),
                                 )
