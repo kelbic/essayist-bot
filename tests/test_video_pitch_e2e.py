@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -73,7 +74,7 @@ def _seed_twidgest_db(path: Path) -> None:
         );
         """
     )
-    now_sql = "2026-12-25 10:30:00"
+    now_sql = (datetime.now(timezone.utc) - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
     # Сюжет 1: вирусный слух (@dummerspast39) с приложенным роликом, по которому OSINT вернёт disputed -> автопереход на Сюжет 2!
     rumor_mp4 = json.dumps([{"type": "video", "best_mp4_url": "https://video.twimg.com/rumor.mp4", "duration_ms": 8000}])
     conn.execute(
