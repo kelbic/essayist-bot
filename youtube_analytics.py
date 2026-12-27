@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
 YT_DATA_VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
+YT_DATA_PLAYLIST_ITEMS_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
 YT_ANALYTICS_REPORTS_URL = "https://youtubeanalytics.googleapis.com/v2/reports"
 MAX_API_BYTES = 2 * 1024 * 1024
 
@@ -294,3 +295,118 @@ def fetch_optional_api_enrichment(
             "comments": best_comments,
         }
     return merged
+
+
+def fetch_channel_uploads_via_data_api(
+    channel_id: str,
+    *,
+    max_results: int = 25,
+    creds: dict[str, str] | None = None,
+    http_json: Callable[..., dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Читает список последних роликов канала через YouTube Data API v3 (`playlistItems` `UU...` + `videos.list`)
+    плюс удержание из Analytics API v2 за один обмен OAuth-токена.
+
+    Полностью избавляет сборщик от частых `HTTP 503` на публичном Atom RSS и видит до 25+ роликов вместо 15.
+    """
+    cid = str(channel_id or "").strip()
+    if not cid.startswith("UC") or len(cid) < 10:
+        raise ValueError(f"Invalid YouTube channel_id={channel_id!r} (expected UC...)")
+    c = creds if creds is not None else get_youtube_api_credentials()
+    info = describe_connection_mode(c)
+    if info["mode"] == "rss_public":
+        raise RuntimeError("YouTube Data API credentials are not configured")
+
+    caller = http_json or _https_json_request
+    access_tok = ""
+    if info["has_oauth"]:
+        access_tok = exchange_refresh_token(
+            c["client_id"], c["client_secret"], c["refresh_token"], http_json=caller
+        )
+    uploads_pid = "UU" + cid[2:]
+    params: dict[str, str] = {
+        "part": "snippet,contentDetails",
+        "playlistId": uploads_pid,
+        "maxResults": str(max(1, min(50, int(max_results)))),
+    }
+    headers: dict[str, str] = {}
+    if access_tok:
+        headers["Authorization"] = f"Bearer {access_tok}"
+    else:
+        params["key"] = c.get("api_key", "")
+    url = f"{YT_DATA_PLAYLIST_ITEMS_URL}?{urllib.parse.urlencode(params)}"
+    doc = caller(url, headers=headers)
+
+    vids: list[str] = []
+    ch_title = ""
+    raw_meta: dict[str, dict[str, str]] = {}
+    for item in doc.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        snip = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+        cdet = item.get("contentDetails") if isinstance(item.get("contentDetails"), dict) else {}
+        rid = snip.get("resourceId") if isinstance(snip.get("resourceId"), dict) else {}
+        vid = str(cdet.get("videoId") or rid.get("videoId") or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or vid in raw_meta:
+            continue
+        if not ch_title and snip.get("channelTitle"):
+            ch_title = str(snip.get("channelTitle") or "").strip()
+        raw_meta[vid] = {
+            "title": str(snip.get("title") or "")[:200],
+            "description": str(snip.get("description") or "")[:800],
+            "published_at_utc": str(cdet.get("videoPublishedAt") or snip.get("publishedAt") or ""),
+        }
+        vids.append(vid)
+
+    data_map = fetch_data_api_video_stats(
+        vids, access_token=access_tok, api_key=c.get("api_key", ""), http_json=caller
+    )
+    analytics_map = (
+        fetch_analytics_api_retention(vids, access_token=access_tok, http_json=caller)
+        if access_tok
+        else {}
+    )
+
+    entries: list[dict[str, Any]] = []
+    enrichment: dict[str, dict[str, Any]] = {}
+    for vid in vids:
+        d = dict(data_map.get(vid) or {})
+        a = dict(analytics_map.get(vid) or {})
+        rm = raw_meta.get(vid) or {}
+        best_views = max(int(d.get("views") or 0), int(a.get("views") or 0))
+        best_likes = max(int(d.get("likes") or 0), int(a.get("likes") or 0))
+        best_comments = max(int(d.get("comments") or 0), int(a.get("comments") or 0))
+        pub_utc = str(d.get("published_at_utc") or rm.get("published_at_utc") or "")
+        title = str(d.get("title") or rm.get("title") or "")[:200]
+        desc = str(d.get("description") or rm.get("description") or "")[:800]
+        entries.append(
+            {
+                "video_id": vid,
+                "channel_id": cid,
+                "title": title,
+                "description": desc,
+                "url": f"https://www.youtube.com/shorts/{vid}",
+                "published_at_utc": pub_utc,
+                "updated_at_utc": pub_utc,
+                "views": best_views,
+                "likes": best_likes,
+            }
+        )
+        enrichment[vid] = {
+            **d,
+            **a,
+            "video_id": vid,
+            "title": title,
+            "description": desc,
+            "published_at_utc": pub_utc,
+            "views": best_views,
+            "likes": best_likes,
+            "comments": best_comments,
+        }
+    feed = {
+        "channel_id": cid,
+        "channel_title": ch_title,
+        "entries": entries,
+        "source": "data_api",
+    }
+    return feed, enrichment

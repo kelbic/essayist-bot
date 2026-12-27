@@ -355,3 +355,68 @@ def test_should_auto_evolve_with_llm_requires_cooldown_and_batch_delta() -> None
     )
 
 
+@pytest.mark.asyncio
+async def test_poll_youtube_falls_back_to_data_api_when_rss_returns_503(tmp_path: Path, monkeypatch) -> None:
+    """Если публичный YouTube Atom RSS отвечает HTTP 503, сборщик автоматически
+    переходит на стабильный YouTube Data API v3 (`playlistItems` `UU...` + `videos.list`) + Analytics API v2.
+    """
+    st = store.Store(str(tmp_path / "yt_503.db"))
+    await st.init()
+    await st.set_setting("youtube_channel_id", "UCYR9k55YiuTW6PkQBINCekg")
+    monkeypatch.setenv("YOUTUBE_OAUTH_CLIENT_ID", "cid")
+    monkeypatch.setenv("YOUTUBE_OAUTH_CLIENT_SECRET", "sec")
+    monkeypatch.setenv("YOUTUBE_OAUTH_REFRESH_TOKEN", "rtok")
+
+    def _failing_rss(_u: str, _t: float) -> bytes:
+        raise RuntimeError("HTTP Error 503: Service Unavailable")
+
+    def _mock_data_api(url: str, **_kw):
+        if "oauth2.googleapis.com/token" in url:
+            return {"access_token": "tok"}
+        if "youtube/v3/playlistItems" in url:
+            assert "playlistId=UUYR9k55YiuTW6PkQBINCekg" in url
+            return {
+                "items": [
+                    {
+                        "snippet": {"channelTitle": "Kelbic", "title": "Шестой палец", "description": "desc"},
+                        "contentDetails": {"videoId": "emLIM0J06hw", "videoPublishedAt": "2026-12-26T05:27:45Z"},
+                    }
+                ]
+            }
+        if "youtube/v3/videos" in url:
+            return {
+                "items": [
+                    {
+                        "id": "emLIM0J06hw",
+                        "snippet": {"title": "Шестой палец", "description": "desc", "publishedAt": "2026-12-26T05:27:45Z"},
+                        "contentDetails": {"duration": "PT27S"},
+                        "statistics": {"viewCount": "2767", "likeCount": "41", "commentCount": "2"},
+                    }
+                ]
+            }
+        if "youtubeanalytics.googleapis.com" in url:
+            return {
+                "columnHeaders": [
+                    {"name": "video"}, {"name": "views"}, {"name": "engagedViews"},
+                    {"name": "likes"}, {"name": "comments"}, {"name": "shares"},
+                    {"name": "subscribersGained"}, {"name": "subscribersLost"},
+                    {"name": "averageViewDuration"}, {"name": "averageViewPercentage"},
+                ],
+                "rows": [["emLIM0J06hw", 2700, 1512, 41, 2, 5, 3, 0, 21.5, 79.6]],
+            }
+        raise AssertionError(url)
+
+    res = await bot_mod.poll_youtube_channel_stats_once(
+        st,
+        http_get=_failing_rss,
+        api_http_json=_mock_data_api,
+        now_utc=datetime(2026, 12, 27, 8, 30, 0, tzinfo=timezone.utc),
+        auto_refresh_playbook=False,
+    )
+    assert res["ok"] is True
+    assert res["feed_source"] == "data_api_fallback"
+    assert res["videos_upserted"] == 1
+    assert res["api_enriched_count"] == 1
+
+
+

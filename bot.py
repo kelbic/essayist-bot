@@ -1239,11 +1239,49 @@ async def poll_youtube_channel_stats_once(
     cid = youtube_rss.resolve_configured_youtube_channel_id(channel_id, saved_cid)
     if not cid:
         return {"ok": False, "reason": "no_channel_id", "channel_id": ""}
-    feed = await asyncio.to_thread(youtube_rss.fetch_youtube_channel_feed, cid, http_get=http_get)
-    entries = list(feed.get("entries") or [])
-    api_enrichment: dict = {}
     api_mode = youtube_analytics.describe_connection_mode()
-    if entries and (api_http_json is not None or (api_mode["mode"] != "rss_public" and not os.environ.get("PYTEST_CURRENT_TEST"))):
+    feed: dict = {}
+    api_enrichment: dict = {}
+    feed_source = "rss"
+
+    # В проде при подключённом OAuth2 / Data API читаем список роликов напрямую через
+    # стабильный Data API v3 (`playlistItems` + `videos.list`, 2 квоты/час), минуя частые `HTTP 503` у Atom RSS.
+    prefer_data_api = (
+        http_get is None
+        and api_mode["mode"] != "rss_public"
+        and (api_http_json is not None or not os.environ.get("PYTEST_CURRENT_TEST"))
+    )
+    if prefer_data_api:
+        try:
+            feed, api_enrichment = await asyncio.to_thread(
+                youtube_analytics.fetch_channel_uploads_via_data_api,
+                cid,
+                max_results=25,
+                http_json=api_http_json,
+            )
+            feed_source = "data_api"
+        except Exception as data_exc:
+            log.warning("youtube Data API feed failed (%s) — falling back to public RSS", data_exc)
+
+    if not feed:
+        try:
+            feed = await asyncio.to_thread(youtube_rss.fetch_youtube_channel_feed, cid, http_get=http_get)
+            feed_source = "rss"
+        except Exception as rss_exc:
+            if not prefer_data_api and (api_http_json is not None or (api_mode["mode"] != "rss_public" and not os.environ.get("PYTEST_CURRENT_TEST"))):
+                log.warning("youtube_rss failed (%s) — falling back to Data API v3", rss_exc)
+                feed, api_enrichment = await asyncio.to_thread(
+                    youtube_analytics.fetch_channel_uploads_via_data_api,
+                    cid,
+                    max_results=25,
+                    http_json=api_http_json,
+                )
+                feed_source = "data_api_fallback"
+            else:
+                raise
+
+    entries = list(feed.get("entries") or [])
+    if entries and not api_enrichment and (api_http_json is not None or (api_mode["mode"] != "rss_public" and not os.environ.get("PYTEST_CURRENT_TEST"))):
         try:
             vids = [str(e.get("video_id") or "") for e in entries if e.get("video_id")]
             api_enrichment = await asyncio.to_thread(
@@ -1296,6 +1334,7 @@ async def poll_youtube_channel_stats_once(
         "ok": True,
         "channel_id": str(feed.get("channel_id") or cid),
         "channel_title": str(feed.get("channel_title") or ""),
+        "feed_source": feed_source,
         "api_mode": api_mode["mode"],
         "api_enriched_count": len(api_enrichment),
         "playbook_refreshed": playbook_refreshed,
@@ -1304,23 +1343,27 @@ async def poll_youtube_channel_stats_once(
 
 
 async def youtube_stats_loop() -> None:
-    """Часовой фоновый `$0`-сборщик метрик YouTube RSS (6ч / 24ч / 48ч / 7д)."""
+    """Часовой фоновый сборщик метрик YouTube (Data API v3 + Analytics v2 / RSS fallback; 6ч / 24ч / 48ч / 7д)."""
     await asyncio.sleep(15)
     while True:
+        sleep_s = YOUTUBE_STATS_POLL_SECONDS
         try:
             if not os.environ.get("PYTEST_CURRENT_TEST"):
                 res = await poll_youtube_channel_stats_once(st)
                 if res.get("ok"):
                     log.info(
-                        "youtube_rss: channel=%s videos=%d checkpoints_new=%d pubs_synced=%d",
+                        "youtube_stats(%s): channel=%s videos=%d enriched=%d checkpoints_new=%d pubs_synced=%d",
+                        res.get("feed_source") or "rss",
                         res.get("channel_id"),
                         res.get("videos_upserted", 0),
+                        res.get("api_enriched_count", 0),
                         len(res.get("checkpoints_saved") or []),
                         res.get("linked_publications_updated", 0),
                     )
         except Exception as exc:
             log.warning("youtube_stats_loop tick error: %s", exc)
-        await asyncio.sleep(YOUTUBE_STATS_POLL_SECONDS)
+            sleep_s = min(sleep_s, 600)
+        await asyncio.sleep(sleep_s)
 
 
 @dp.message(Command("vstats"))
