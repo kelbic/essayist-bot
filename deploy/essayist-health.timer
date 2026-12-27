@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic media pipeline healthcheck (every 30 min)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+RandomizedDelaySec=60s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

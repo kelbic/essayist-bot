@@ -1,0 +1,11 @@
+[Unit]
+Description=Media pipeline outcome healthcheck (essayist-bot + twidgest-bot)
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/root/essayist-bot
+EnvironmentFile=-/root/essayist-bot/.env
+Nice=15
+TimeoutStartSec=45
+ExecStart=/usr/bin/flock -n /run/essayist-health.lock /usr/bin/python3 /root/essayist-bot/scripts/pipeline_healthcheck.py

@@ -51,3 +51,4 @@ publish_log.jsonl
 video_jobs/
 assets/characters/
 channel_playbook.json
+healthcheck_state.json
