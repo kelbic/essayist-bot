@@ -1599,6 +1599,35 @@ def _kb_done(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+_YT_UPLOADING_JOBS: set[int] = set()
+
+
+async def _find_existing_yt_upload(st_obj: store.Store, job: store.VideoJob) -> dict[str, str] | None:
+    """Возвращает `{video_id, url, studio_url}`, если ролик уже загружен в YouTube (защита от дублей)."""
+    ov = job.job_overrides()
+    vid = str(ov.get("__yt_video_id") or "").strip()
+    url = ""
+    if not vid:
+        try:
+            pub = await st_obj.get_video_publication_for_job(job.id, "shorts")
+        except Exception:
+            pub = None
+        if isinstance(pub, dict):
+            vid = str(pub.get("youtube_video_id") or "").strip()
+            url = str(pub.get("url") or "").strip()
+            if not vid and url:
+                import youtube_rss as _ytrss
+
+                vid = _ytrss.extract_youtube_video_id(url)
+    if not vid:
+        return None
+    return {
+        "video_id": vid,
+        "url": url or f"https://www.youtube.com/shorts/{vid}",
+        "studio_url": f"https://studio.youtube.com/video/{vid}/edit",
+    }
+
+
 def _kb_youtube_upload_preview(job_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -2623,6 +2652,25 @@ class VideoFlowContext:
             job = await self.st.get_video_job(job_id)
             if not job or job.state != "scripting":
                 return
+            script_cost = float(res.get("cost_usd") or 0.0)
+            script_llm_calls = int(res.get("llm_calls") or 0)
+            if script_cost > 0.0 or script_llm_calls > 0:
+                try:
+                    await self.st.record_cost(
+                        job.channel_id or 0,
+                        job.user_id,
+                        bool(res.get("ok")),
+                        max(1, script_llm_calls),
+                        int(res.get("llm_tokens_in") or 0),
+                        int(res.get("llm_tokens_out") or 0),
+                        cost_usd=round(script_cost, 6),
+                        kind="video_script",
+                        chars=0,
+                    )
+                    if script_cost > 0.0:
+                        await self.st.add_video_job_cost(job_id, script_cost)
+                except Exception as cost_exc:
+                    log.warning("Failed to record script LLM cost for job #%d: %s", job_id, cost_exc)
             if res.get("status") == "needs_source_text":
                 unf = res.get("unfurl") or {}
                 failed = unf.get("failed_urls") or []
@@ -2693,6 +2741,17 @@ class VideoFlowContext:
                 )
             ).strip()[:64]
             script["prompt_version"] = eff_pver_saved
+            prev_sc_saved = job.script_dict() or {}
+            init_sc_saved = job.initial_script_dict() or {} if hasattr(job, "initial_script_dict") else {}
+            eff_pb_ver = (
+                script.get("playbook_version")
+                or prev_sc_saved.get("playbook_version")
+                or init_sc_saved.get("playbook_version")
+                or ov_sc.get("playbook_version")
+            )
+            if str(eff_pb_ver or "").isdigit() and int(eff_pb_ver) > 0:
+                script["playbook_version"] = int(eff_pb_ver)
+                ov_sc["playbook_version"] = str(int(eff_pb_ver))
             eff_claim_saved = str(script.get("topic_claim_status") or ov_sc.get("topic_claim_status") or "confirmed").strip().lower()
             script["topic_claim_status"] = eff_claim_saved
             ov_sc["topic_claim_status"] = eff_claim_saved
@@ -6953,6 +7012,20 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if not ctx._is_superadmin(cq.from_user.id):
                 await cq.answer("Загрузка на YouTube доступна только владельцу канала", show_alert=True)
                 return
+            if job_id in _YT_UPLOADING_JOBS:
+                await cq.answer("⏳ Этот ролик уже заливается в YouTube, подожди окончания.", show_alert=True)
+                return
+            existing_yt = await _find_existing_yt_upload(ctx.st, job)
+            if existing_yt is not None:
+                await cq.answer("Уже загружено в YouTube Shorts", show_alert=False)
+                await cq.bot.send_message(
+                    chat_id,
+                    f"✅ <b>Видео #{job_id} уже загружено в YouTube Shorts</b> (дубль предотвращён).\n"
+                    f"▶️ <a href=\"{html.escape(existing_yt['url'])}\">Открыть Shorts</a> · "
+                    f"🛠 <a href=\"{html.escape(existing_yt['studio_url'])}\">YouTube Studio</a>",
+                    parse_mode="HTML",
+                )
+                return
             mp4_p = _job_mp4_path(job)
             if mp4_p is None:
                 await cq.answer("Готовый MP4 не найден на диске", show_alert=True)
@@ -6984,79 +7057,100 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if not ctx._is_superadmin(cq.from_user.id):
                 await cq.answer("Загрузка на YouTube доступна только владельцу канала", show_alert=True)
                 return
+            if job_id in _YT_UPLOADING_JOBS:
+                await cq.answer("⏳ Загрузка этого ролика в YouTube уже идёт…", show_alert=True)
+                return
+            fresh_yt_job = await ctx.st.get_video_job(job_id) or job
+            existing_yt = await _find_existing_yt_upload(ctx.st, fresh_yt_job)
+            if existing_yt is not None:
+                await cq.answer("Уже загружено — повторная загрузка отменена", show_alert=True)
+                await _safe_edit_markup(
+                    cq.message,
+                    f"✅ <b>Видео #{job_id} уже загружено в YouTube Shorts</b> (дубль предотвращён).\n"
+                    f"▶️ <a href=\"{html.escape(existing_yt['url'])}\">Открыть Shorts</a> · "
+                    f"🛠 <a href=\"{html.escape(existing_yt['studio_url'])}\">YouTube Studio</a>",
+                    kb=None,
+                )
+                return
             privacy_req = parts[3].strip().lower() if len(parts) >= 4 else "private"
             if privacy_req not in ("private", "public", "unlisted"):
                 privacy_req = "private"
-            mp4_p = _job_mp4_path(job)
+            mp4_p = _job_mp4_path(fresh_yt_job)
             if mp4_p is None:
                 await cq.answer("Готовый MP4 не найден на диске", show_alert=True)
                 return
-            meta_yt = _resolve_job_yt_meta(job)
-            await cq.answer("Заливаю ролик в YouTube Shorts…")
-            await _safe_edit_markup(
-                cq.message,
-                f"⏳ Заливаю <b>Видео #{job_id}</b> в YouTube Shorts (<code>{html.escape(privacy_req)}</code>)…\n"
-                f"📌 {html.escape(meta_yt['title'])}",
-                kb=None,
-            )
+            meta_yt = _resolve_job_yt_meta(fresh_yt_job)
+            _YT_UPLOADING_JOBS.add(job_id)
             try:
-                up_res = await asyncio.to_thread(
-                    youtube_upload.upload_video_to_youtube,
-                    mp4_p,
-                    title=meta_yt["title"],
-                    description=meta_yt["description"],
-                    tags=meta_yt["tags"],
-                    privacy_status=privacy_req,
-                    category_id=meta_yt["category_id"],
-                    default_language=meta_yt["default_language"],
-                )
-            except youtube_upload.YouTubeUploadPermissionError as exc:
+                await cq.answer("Заливаю ролик в YouTube Shorts…")
                 await _safe_edit_markup(
                     cq.message,
-                    f"🔑 <b>Нет прав на загрузку в YouTube</b>\n\n"
-                    f"{html.escape(str(exc))}\n\n"
-                    "После обновления токена перезапусти <code>essayist-bot.service</code> и нажми кнопку снова.",
-                    kb=_kb_youtube_upload_preview(job_id),
+                    f"⏳ Заливаю <b>Видео #{job_id}</b> в YouTube Shorts (<code>{html.escape(privacy_req)}</code>)…\n"
+                    f"📌 {html.escape(meta_yt['title'])}",
+                    kb=None,
                 )
-                return
-            except Exception as exc:
-                log.warning("YouTube upload failed for job #%s: %s", job_id, exc)
+                try:
+                    up_res = await asyncio.to_thread(
+                        youtube_upload.upload_video_to_youtube,
+                        mp4_p,
+                        title=meta_yt["title"],
+                        description=meta_yt["description"],
+                        tags=meta_yt["tags"],
+                        privacy_status=privacy_req,
+                        category_id=meta_yt["category_id"],
+                        default_language=meta_yt["default_language"],
+                    )
+                except youtube_upload.YouTubeUploadPermissionError as exc:
+                    await _safe_edit_markup(
+                        cq.message,
+                        f"🔑 <b>Нет прав на загрузку в YouTube</b>\n\n"
+                        f"{html.escape(str(exc))}\n\n"
+                        "После обновления токена перезапусти <code>essayist-bot.service</code> и нажми кнопку снова.",
+                        kb=_kb_youtube_upload_preview(job_id),
+                    )
+                    return
+                except Exception as exc:
+                    log.warning("YouTube upload failed for job #%s: %s", job_id, exc)
+                    await _safe_edit_markup(
+                        cq.message,
+                        f"❌ <b>Не удалось залить Видео #{job_id} в YouTube:</b>\n<code>{html.escape(str(exc)[:350])}</code>",
+                        kb=_kb_youtube_upload_preview(job_id),
+                    )
+                    return
+
+                # Сначала фиксируем video_id в БД, чтобы даже при сетевом обрыве Telegram не допустить дубль.
+                latest_yt_job = await ctx.st.get_video_job(job_id) or fresh_yt_job
+                ov_yt = latest_yt_job.job_overrides()
+                ov_yt["__yt_video_id"] = str(up_res["video_id"])
+                ov_yt.pop("__yt_card_msg_id", None)
+                await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
+                try:
+                    await ctx.st.upsert_video_publication(
+                        job_id,
+                        "shorts",
+                        url=str(up_res["url"]),
+                    )
+                except Exception as pub_exc:
+                    log.warning("upsert_video_publication after YT upload failed for #%s: %s", job_id, pub_exc)
+
+                audit_note = (
+                    "\nℹ️ <i>Google принудительно поставил статус <b>private</b> (приложение ещё не проходило YouTube API Audit) — "
+                    "просто открой ссылку в YouTube Studio ниже и поставь отложку за 2 тапа.</i>"
+                    if up_res.get("locked_private_by_audit")
+                    else ""
+                )
                 await _safe_edit_markup(
                     cq.message,
-                    f"❌ <b>Не удалось залить Видео #{job_id} в YouTube:</b>\n<code>{html.escape(str(exc)[:350])}</code>",
-                    kb=_kb_youtube_upload_preview(job_id),
+                    f"✅ <b>Видео #{job_id} загружено в YouTube Shorts!</b>\n\n"
+                    f"📌 <b>{html.escape(str(up_res['title']))}</b>\n"
+                    f"🔒 Статус: <code>{html.escape(str(up_res['privacy_status']))}</code>\n"
+                    f"▶️ <a href=\"{html.escape(str(up_res['url']))}\">Открыть Shorts</a> · "
+                    f"🛠 <a href=\"{html.escape(str(up_res['studio_url']))}\">YouTube Studio (отложка / обложка)</a>\n"
+                    f"🔁 Связано с <code>/vloop</code> автоматически.{audit_note}",
+                    kb=None,
                 )
-                return
-
-            try:
-                await ctx.st.upsert_video_publication(
-                    job_id,
-                    "shorts",
-                    url=str(up_res["url"]),
-                )
-            except Exception as pub_exc:
-                log.warning("upsert_video_publication after YT upload failed for #%s: %s", job_id, pub_exc)
-
-            ov_yt = job.job_overrides()
-            ov_yt["__yt_video_id"] = str(up_res["video_id"])
-            ov_yt.pop("__yt_card_msg_id", None)
-            await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
-            audit_note = (
-                "\nℹ️ <i>Google принудительно поставил статус <b>private</b> (приложение ещё не проходило YouTube API Audit) — "
-                "просто открой ссылку в YouTube Studio ниже и поставь отложку за 2 тапа.</i>"
-                if up_res.get("locked_private_by_audit")
-                else ""
-            )
-            await _safe_edit_markup(
-                cq.message,
-                f"✅ <b>Видео #{job_id} загружено в YouTube Shorts!</b>\n\n"
-                f"📌 <b>{html.escape(str(up_res['title']))}</b>\n"
-                f"🔒 Статус: <code>{html.escape(str(up_res['privacy_status']))}</code>\n"
-                f"▶️ <a href=\"{html.escape(str(up_res['url']))}\">Открыть Shorts</a> · "
-                f"🛠 <a href=\"{html.escape(str(up_res['studio_url']))}\">YouTube Studio (отложка / обложка)</a>\n"
-                f"🔁 Связано с <code>/vloop</code> автоматически.{audit_note}",
-                kb=None,
-            )
+            finally:
+                _YT_UPLOADING_JOBS.discard(job_id)
             return
 
         if action == "cover":

@@ -1807,6 +1807,18 @@ class Store:
             "proven_formats": proven_formats,
         }
 
+    async def get_video_publication_for_job(self, job_id: int, platform: str = "shorts") -> dict | None:
+        plat = str(platform or "shorts").strip().lower()
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            row = await (await db.execute(
+                "SELECT * FROM video_publications WHERE job_id = ? AND platform = ? "
+                "ORDER BY updated_at DESC LIMIT 1",
+                (int(job_id), plat),
+            )).fetchone()
+        return dict(row) if row is not None else None
+
     async def list_video_publications(self, limit: int = 30) -> list[dict]:
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")

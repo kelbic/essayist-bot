@@ -133,3 +133,19 @@ async def test_kb_done_has_youtube_upload_button_and_links_publication(tmp_path:
     meta = video_flow._resolve_job_yt_meta(job)
     assert meta["title"] == "Шестой палец"
     assert "#Shorts" in meta["description"]
+
+    # Идемпотентная защита от двойной загрузки на YouTube:
+    # 1) Пока видео не загружено — `_find_existing_yt_upload` возвращает None
+    assert await video_flow._find_existing_yt_upload(st, job) is None
+
+    # 2) Если уже есть запись в `video_publications` (даже без `__yt_video_id` в overrides) — дубль блокируется!
+    await st.upsert_video_publication(jid, "shorts", url="https://www.youtube.com/shorts/DupeGuard11")
+    found_pub = await video_flow._find_existing_yt_upload(st, job)
+    assert found_pub is not None and found_pub["video_id"] == "DupeGuard11"
+
+    # 3) Если `__yt_video_id` сохранён в overrides — также распознаётся мгновенно
+    await st.update_video_job(jid, job_overrides_json=json.dumps({"__yt_video_id": "OverrideId9"}))
+    job2 = await st.get_video_job(jid)
+    found_ov = await video_flow._find_existing_yt_upload(st, job2)
+    assert found_ov is not None and found_ov["video_id"] == "OverrideId9"
+
