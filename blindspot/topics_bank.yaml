@@ -1,0 +1,124 @@
+# Стартовый банк проверенных научных экспериментов для канала «Слепое пятно» (Antigravity)
+# Принцип: 100% реальные рецензируемые исследования (0 выдумок), 18–25с, 4–5 сцен.
+# Экономика под бюджет $50/мес:
+#   - Формат A (Поведенческий эксперимент, 1 живой I2V в Сцене 1 + 3–4 Nano Banana): ~$0.55/ролик
+#   - Формат B (Интерактивный тест/иллюзия на экране, процедурная 2D-графика + Nano Banana): ~$0.20–$0.35/ролик
+#   - Формат C (Бытовая ловушка / экономика решений, 1 живой I2V в Сцене 1 + 3–4 Nano Banana): ~$0.55/ролик
+# Калибровка (7 дней): 14 роликов (~$6–$7), далее 2 ролика/день в боевой месяц (~$32–$44 < $50 hard cap).
+
+channel:
+  name: "Слепое пятно"
+  preferred_handles: ["slepoye_pyatno", "lovushka_mozga", "sboy_mozga"]
+  monthly_budget_cap_usd: 50.0
+  calibration_days: 7
+  target_duration_sec: [18, 25]
+  visual_style: "cream_graphite_vermilion_editorial"
+
+topics:
+  # === ФОРМАТ A: Поведенческие эксперименты (высокие shares + comments) ===
+  - id: bs_01
+    format: A_experiment
+    title: "Подмена собеседника на улице"
+    hook_idea: "Прохожий объяснял дорогу студенту — и не заметил, что собеседника подменили прямо перед ним."
+    source: "Simons & Levin (1998), Psychonomic Bulletin & Review — Door Study (50% не заметили подмену)"
+    ending_hook: "Вы уверены, что заметили бы подмену человека перед собой?"
+
+  - id: bs_02
+    format: A_experiment
+    title: "Одно слово в очереди к ксероксу"
+    hook_idea: "Одно бессмысленное слово в очереди подняло число согласий с 60% до 93%."
+    source: "Ellen Langer, Blank & Chanowitz (1978), Harvard — Xerox Machine Study («потому что мне надо сделать копии»)"
+    ending_hook: "Мозг реагирует на само слово «потому что», даже не слушая причину."
+
+  - id: bs_03
+    format: A_experiment
+    title: "Слепота выбора с фотографиями"
+    hook_idea: "Участники выбрали красивое лицо — а потом горячо защищали чужое фото, которое им подсунули."
+    source: "Johansson et al. (2005), Science — Choice Blindness (74% не заметили подмену и придумали объяснение)"
+    ending_hook: "Сколько наших убеждений — просто оправдание случайного выбора?"
+
+  - id: bs_04
+    format: A_experiment
+    title: "Водительский тест с невидимой гориллой"
+    hook_idea: "Половина людей, считая пасы баскетболистов, не заметила человека в костюме гориллы в центре экрана."
+    source: "Simons & Chabris (1999), Perception — Invisible Gorilla (~50% пропустили)"
+    ending_hook: "Именно так водители смотрят прямо на мотоциклиста — и не видят его."
+
+  - id: bs_05
+    format: A_experiment
+    title: "Эксперимент Аша с тремя линиями"
+    hook_idea: "Трое из четырёх взрослых назвали короткую линию длинной — просто чтобы не спорить с комнатой."
+    source: "Solomon Asch (1951), Swarthmore — Conformity Experiments (75% поддались минимум раз)"
+    ending_hook: "Легко думать, что вы были бы тем четвёртым — пока не окажетесь в комнате."
+
+  # === ФОРМАТ B: Интерактивные тесты прямо на зрителе (ставка на APV > 100% + комменты) ===
+  - id: bs_06
+    format: B_interactive_test
+    title: "Иллюзия пропавшей буквы «Ф»"
+    hook_idea: "Посчитай все буквы «О» в этой короткой фразе за 5 секунд — почти каждый ошибается."
+    source: "Healy (1976), Journal of Experimental Psychology — Letter Detection / Missing-Letter Effect (мозг пропускает предлоги)"
+    ending_hook: "Сколько насчитал с первого раза? Пересмотри и проверь предлоги."
+
+  - id: bs_07
+    format: B_interactive_test
+    title: "Эффект МакГурка / Звук глазами"
+    hook_idea: "Закрой глаза — ты услышишь одно слово. Открой глаза — и мозг подменит звук прямо в ушах."
+    source: "McGurk & MacDonald (1976), Nature — Hearing lips and seeing voices (зрение перебивает слух)"
+    ending_hook: "Твой слух подделывает реальность, чтобы она совпала с картинкой."
+
+  - id: bs_08
+    format: B_interactive_test
+    title: "Иллюзия Эббингауза (два алых круга)"
+    hook_idea: "Какой красный круг больше — левый или правый? Твой глаз соврёт, даже когда узнает правду."
+    source: "Hermann Ebbinghaus (1901) / Titchener — Ebbinghaus size-contrast illusion (одинаковые круги; используется в размерах тарелок)"
+    ending_hook: "Так же работает маленькая тарелка: порция та же, а мозг наедается быстрее."
+
+  - id: bs_09
+    format: B_interactive_test
+    title: "Парадокс биты и мяча Канемана"
+    hook_idea: "Бита и мяч вместе стоят 110 рублей, бита на 100 рублей дороже мяча — сколько стоит мяч?"
+    source: "Shane Frederick (2005), Journal of Economic Perspectives — CRT (~50% студентов Гарварда ответили 10 вместо 5)"
+    ending_hook: "Если ты подумал «10 рублей» — поздравляю, ты попал в ту же ловушку, что и Гарвард."
+
+  - id: bs_10
+    format: B_interactive_test
+    title: "Эффект Трокслера (исчезающие пятна)"
+    hook_idea: "Смотри строго в чёрную точку в центре 10 секунд — цветные круги вокруг начнут исчезать."
+    source: "Ignaz Troxler (1804) — Troxler's fading (нейроны сетчатки отключают неподвижный фон)"
+    ending_hook: "Мозг экономит энергию и стирает всё, что не движется — даже прямо перед глазами."
+
+  # === ФОРМАТ C: Скрытые бытовые ловушки и поведенческая экономика (высокие пересылки) ===
+  - id: bs_11
+    format: C_everyday_trap
+    title: "Третий лишний в цене попкорна"
+    hook_idea: "Зачем в кинотеатре продают средний попкорн почти по цене большого, если его никто не берёт?"
+    source: "Dan Ariely (2008), Predictably Irrational / Huber, Payne & Puto (1982) — Decoy Effect (поднимает продажи дорогого до 84%)"
+    ending_hook: "Средний размер нужен не для продаж — а чтобы ты сам выбрал самый дорогой."
+
+  - id: bs_12
+    format: C_everyday_trap
+    title: "Ловушка бесплатной доставки за 1 рубль"
+    hook_idea: "Люди готовы переплатить 300 рублей за ненужный товар — лишь бы не платить 100 рублей за доставку."
+    source: "Shampanier, Mazar & Ariely (2007), Marketing Science — Zero Price Effect"
+    ending_hook: "Слово «бесплатно» выключает калькулятор в голове — на этом держатся все маркетплейсы."
+
+  - id: bs_13
+    format: C_everyday_trap
+    title: "Музыка в магазине меняет чек"
+    hook_idea: "Когда в супермаркете замедлили музыку на 20 ударов в минуту, выручка выросла на 38%."
+    source: "Ronald Milliman (1982), Journal of Marketing — Using Background Music to Affect the Behavior of Supermarket Shoppers (+38.2%)"
+    ending_hook: "В следующий раз прислушайся к темпу колонок — они управляют скоростью твоей тележки."
+
+  - id: bs_14
+    format: C_everyday_trap
+    title: "Почему в ресторане не пишут знак рубля"
+    hook_idea: "Убрав из меню один значок валюты, ресторан заставил гостей тратить заметно больше."
+    source: "Yang, Kimes & Sessarego (2009), Cornell Center for Hospitality Research — «pain of paying»"
+    ending_hook: "Один символ рядом с ценой напоминает мозгу о боли потери денег."
+
+  - id: bs_15
+    format: C_everyday_trap
+    title: "Фантомные вибрации телефона"
+    hook_idea: "9 из 10 человек регулярно чувствуют, как вибрирует телефон в кармане — когда он молчит."
+    source: "Robert Rosenberger (2015), Computers in Human Behavior / Drouin et al. (2012) — 89% студентов испытывали"
+    ending_hook: "Мозг так ждёт уведомление, что принимает за него складку джинсов."

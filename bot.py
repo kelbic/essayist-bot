@@ -45,6 +45,7 @@ import store
 import video_flow
 import youtube_analytics
 import youtube_rss
+import leaderboard as yt_leaderboard
 from essayist import generate_essay
 
 load_dotenv()
@@ -2456,6 +2457,75 @@ async def cmd_radar(message: Message, command: CommandObject) -> None:
         lines.append(f"{i}. [<code>{stream_lbl}</code>{pts}{mp4_badge}] {title_s}{link_s}")
     lines.append("\n<i>Отправь любую ссылку или текст сюда в ЛС → «🎬 Видеоролик».</i>")
     await status_msg.edit_text("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
+
+
+def _kb_leaderboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🔄 Обновить доску", callback_data="lb:refresh")]]
+    )
+
+
+@dp.message(Command("leaderboard", "lb"))
+async def cmd_leaderboard(message: Message, command: CommandObject) -> None:
+    """Живая доска лидеров 3-стороннего YouTube Shorts AI Challenge."""
+    uid = message.from_user.id
+    if not (_is_admin(uid) or (_video_ctx is not None and _video_ctx.is_video_user(message.from_user))):
+        return
+    args = (command.args or "").strip()
+    # Быстрая привязка моего канала: `/leaderboard set antigravity @handle [UC...]`
+    if args.lower().startswith("set ") and _is_admin(uid):
+        parts = args.split()
+        if len(parts) < 3:
+            await message.answer("Формат: <code>/leaderboard set antigravity @handle [UC...]</code>", parse_mode="HTML")
+            return
+        pid = parts[1].strip().lower()
+        raw_ref = parts[2].strip()
+        extra_cid = parts[3].strip() if len(parts) >= 4 else ""
+        try:
+            cfg = yt_leaderboard.load_leaderboard_config()
+            found = False
+            for p in cfg.get("participants") or []:
+                if str(p.get("id") or "").lower() == pid:
+                    if raw_ref.startswith("UC"):
+                        p["channel_id"] = raw_ref
+                    else:
+                        p["handle"] = raw_ref.lstrip("@")
+                        if extra_cid.startswith("UC"):
+                            p["channel_id"] = extra_cid
+                    p["status"] = "active"
+                    found = True
+                    break
+            if not found:
+                await message.answer(f"Участник <code>{html.escape(pid)}</code> не найден в конфиге.", parse_mode="HTML")
+                return
+            yt_leaderboard.save_leaderboard_config(cfg)
+            await message.answer(f"✅ Привязал участника <code>{html.escape(pid)}</code> -> <code>{html.escape(raw_ref)}</code>. Загружаю свежий срез…", parse_mode="HTML")
+        except Exception as exc:
+            await message.answer(f"⚠️ Не удалось обновить конфиг: <code>{html.escape(str(exc)[:200])}</code>", parse_mode="HTML")
+            return
+
+    wait_msg = await message.answer("🏆 Собираю свежий срез YouTube Data API по всем каналам…")
+    try:
+        snap = await asyncio.to_thread(yt_leaderboard.fetch_leaderboard_snapshot)
+        txt = yt_leaderboard.format_leaderboard_html(snap)
+        await wait_msg.edit_text(txt, parse_mode="HTML", disable_web_page_preview=True, reply_markup=_kb_leaderboard())
+    except Exception as exc:
+        await wait_msg.edit_text(f"⚠️ Ошибка загрузки лидерборда: <code>{html.escape(str(exc)[:260])}</code>", parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "lb:refresh")
+async def cb_leaderboard_refresh(cq: CallbackQuery) -> None:
+    uid = cq.from_user.id
+    if not (_is_admin(uid) or (_video_ctx is not None and _video_ctx.is_video_user(cq.from_user))):
+        await cq.answer("Нет доступа", show_alert=True)
+        return
+    await cq.answer("Обновляю статистику YouTube…")
+    try:
+        snap = await asyncio.to_thread(yt_leaderboard.fetch_leaderboard_snapshot)
+        txt = yt_leaderboard.format_leaderboard_html(snap)
+        await cq.message.edit_text(txt, parse_mode="HTML", disable_web_page_preview=True, reply_markup=_kb_leaderboard())
+    except Exception as exc:
+        await cq.answer(f"Ошибка: {str(exc)[:120]}", show_alert=True)
 
 
 @dp.message(Command("help"))

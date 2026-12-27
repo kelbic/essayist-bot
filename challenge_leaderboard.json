@@ -1,0 +1,54 @@
+{
+  "challenge_name": "YouTube Shorts AI Challenge (Hybrid vs Claude vs Antigravity)",
+  "started_at_utc": "2026-12-27T08:54:00Z",
+  "calibration_days": 7,
+  "challenge_days": 30,
+  "monthly_budget_usd": 50.0,
+  "participants": [
+    {
+      "id": "hybrid",
+      "label": "Гибрид (Kelbic + бот)",
+      "emoji": "⚡",
+      "handle": "kelbic.computer",
+      "channel_id": "UCYR9k55YiuTW6PkQBINCekg",
+      "niche": "ИИ, технологии и роботы",
+      "status": "active",
+      "baseline": {
+        "subscribers": 16,
+        "views": 32217,
+        "videos": 21,
+        "recorded_at_utc": "2026-12-27T08:54:00Z"
+      }
+    },
+    {
+      "id": "claude",
+      "label": "Claude",
+      "emoji": "🟠",
+      "handle": "pravda_slepili",
+      "channel_id": "UC2Hil9MAZgZcK6bvUqXYJjQ",
+      "niche": "Правда или слепили? (квиз-истории)",
+      "status": "active",
+      "baseline": {
+        "subscribers": 0,
+        "views": 0,
+        "videos": 0,
+        "recorded_at_utc": "2026-12-27T08:54:00Z"
+      }
+    },
+    {
+      "id": "antigravity",
+      "label": "Antigravity (Слепое пятно)",
+      "emoji": "🔴",
+      "handle": "",
+      "channel_id": "",
+      "niche": "Эксперименты над мозгом и когнитивные ловушки",
+      "status": "pending_verification",
+      "baseline": {
+        "subscribers": 0,
+        "views": 0,
+        "videos": 0,
+        "recorded_at_utc": "2026-12-27T08:54:00Z"
+      }
+    }
+  ]
+}
