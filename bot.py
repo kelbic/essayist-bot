@@ -1707,9 +1707,11 @@ def _format_video_pitch_digest_card(
     pool_sz = int(batch.get("pool_size") or len(items))
     active_jid = batch.get("active_job_id")
     osint_st = str(batch.get("osint_status") or "").strip()
+    ranked_by = str(batch.get("ranked_by") or "heuristic").strip().lower()
+    rank_chip = " · 🤖 LLM" if ranked_by == "llm_producer" else " · ⚠️ эвристика"
 
     head_lines = [
-        f"🎬 <b>12ч Видео-Дайджест БД #{bid}</b> (Канал #{ch_id} · оценено тем: <b>{pool_sz}</b>)",
+        f"🎬 <b>12ч Видео-Дайджест БД #{bid}</b> (Канал #{ch_id} · тем: <b>{pool_sz}</b>{rank_chip})",
     ]
     if note:
         head_lines.append(note)
