@@ -2577,7 +2577,11 @@ class VideoFlowContext:
         elif angle_hint:
             mode_lbl = "подбираю другой угол"
         elif edit_instruction:
-            mode_lbl = "правлю сценарий"
+            mode_lbl = (
+                "распаковываю ссылку и обновляю сценарий"
+                if re.search(r"https?://", edit_instruction)
+                else "правлю сценарий"
+            )
         elif has_url:
             mode_lbl = f"распаковываю ссылку и пишу сценарий ({step_target_scenes} {sc_word})"
         else:
@@ -2694,6 +2698,33 @@ class VideoFlowContext:
                     )
                 return
 
+            if res.get("status") == "edit_unfurl_failed":
+                eunf = res.get("edit_unfurl") or {}
+                failed = eunf.get("failed_urls") or []
+                reason_hint = ""
+                if failed and isinstance(failed[0], dict) and failed[0].get("reason"):
+                    reason_hint = f"\n<i>Причина: {html.escape(str(failed[0]['reason'])[:140])}</i>"
+                err = str(res.get("error") or "Не удалось вытащить текст по ссылке из правки")[:350]
+                fallback_state = "script_edit" if job.script_dict() else "choose_format"
+                if await self.st.update_video_job_if_state(
+                    job_id, ("scripting",), state=fallback_state, unit_name="", error_text=err
+                ):
+                    cur_sc_keep = job.script_dict() or {}
+                    ev_keep = _load_evidence_media(job)
+                    sent = await bot.send_message(
+                        chat_id,
+                        f"🔒 <b>Видео #{job_id}: не удалось раскрыть ссылку из правки</b> "
+                        f"(пост удалён, закрыт или недоступен). Черновик сохранён — пришли текст поста прямо сообщением.{reason_hint}",
+                        parse_mode="HTML",
+                        reply_markup=_kb_script_edit(job_id, script=cur_sc_keep, evidence_media=ev_keep)
+                        if cur_sc_keep
+                        else _kb_retry_step(job_id, "script"),
+                    )
+                    await self.st.update_video_job_if_state(
+                        job_id, (fallback_state,), card_msg_id=sent.message_id
+                    )
+                return
+
             if not res.get("ok") or not isinstance(res.get("script"), dict):
                 err = str(res.get("error") or "Неизвестная ошибка генерации сценария")[:350]
                 fallback_state = "script_edit" if job.script_dict() else "choose_format"
@@ -2711,10 +2742,13 @@ class VideoFlowContext:
                 return
 
             script = res["script"]
-            merged_media = job.media_paths()
+            merged_media = list(job.media_paths())
             auto_assets = [str(p) for p in (res.get("downloaded_assets") or []) if p]
-            if not merged_media and auto_assets:
-                merged_media = auto_assets[:MAX_ASSETS_PER_JOB]
+            for ap in auto_assets:
+                if len(merged_media) >= MAX_ASSETS_PER_JOB:
+                    break
+                if ap not in merged_media:
+                    merged_media.append(ap)
 
             ov_sc = job.job_overrides()
             ov_sc["script_profile"] = str(script.get("script_profile") or "hook_first")
@@ -2776,12 +2810,20 @@ class VideoFlowContext:
                 return
             unf_meta = res.get("unfurl") if isinstance(res.get("unfurl"), dict) else {}
             unf_summary = str(unf_meta.get("summary") or "") if unf_meta.get("unfurled_count") else ""
+            edit_unf_meta = res.get("edit_unfurl") if isinstance(res.get("edit_unfurl"), dict) else {}
+            edit_unf_summary = str(edit_unf_meta.get("summary") or "") if edit_unf_meta.get("unfurled_count") else ""
             edit_changes = res.get("edit_changes")
             fresh_sc_job = await self.st.get_video_job(job_id) or job
             ev_s1 = res.get("evidence_media") if isinstance(res.get("evidence_media"), dict) else _load_evidence_media(fresh_sc_job)
+            prefix_parts: list[str] = []
+            if edit_unf_summary:
+                prefix_parts.append(f"🔗 Добавил контекст по ссылке: <i>{html.escape(edit_unf_summary[:140])}</i>")
+            if isinstance(edit_changes, dict):
+                prefix_parts.append(_edit_result_note(edit_changes))
+            prefix_blk = ("\n".join(prefix_parts) + "\n\n") if prefix_parts else ""
             sent = await bot.send_message(
                 chat_id,
-                (f"{_edit_result_note(edit_changes)}\n\n" if isinstance(edit_changes, dict) else "")
+                prefix_blk
                 + _format_script_card(
                     job_id,
                     script,
