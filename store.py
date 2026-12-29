@@ -1956,6 +1956,9 @@ class Store:
             done_jobs_by_id: dict[int, VideoJob] = {}
             for dr in done_rows:
                 vj = self._row_to_video_job(dr)
+                if str(vj.job_overrides().get("__exclude_from_autoloop") or "") == "1":
+                    claimed_job_ids.add(vj.id)
+                    continue
                 done_jobs_by_id[vj.id] = vj
                 sc_d = vj.script_dict() or {}
                 vo_s = str(sc_d.get("voiceover_ru") or sc_d.get("voiceover_en") or "")

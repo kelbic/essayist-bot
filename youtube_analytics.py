@@ -325,7 +325,7 @@ def fetch_channel_uploads_via_data_api(
         )
     uploads_pid = "UU" + cid[2:]
     params: dict[str, str] = {
-        "part": "snippet,contentDetails",
+        "part": "snippet,contentDetails,status",
         "playlistId": uploads_pid,
         "maxResults": str(max(1, min(50, int(max_results)))),
     }
@@ -345,6 +345,9 @@ def fetch_channel_uploads_via_data_api(
             continue
         snip = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
         cdet = item.get("contentDetails") if isinstance(item.get("contentDetails"), dict) else {}
+        stat = item.get("status") if isinstance(item.get("status"), dict) else {}
+        if str(stat.get("privacyStatus") or "").strip().lower() == "private":
+            continue
         rid = snip.get("resourceId") if isinstance(snip.get("resourceId"), dict) else {}
         vid = str(cdet.get("videoId") or rid.get("videoId") or "").strip()
         if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or vid in raw_meta:
