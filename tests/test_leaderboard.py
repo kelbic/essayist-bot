@@ -8,11 +8,13 @@ from pathlib import Path
 import leaderboard as lb
 
 
-def test_leaderboard_ranks_by_delta_and_handles_pending_and_zero_videos(tmp_path: Path) -> None:
-    cfg_path = tmp_path / "challenge.json"
-    cfg = {
+def _base_cfg() -> dict:
+    return {
         "challenge_name": "Test Challenge",
         "started_at_utc": "2026-12-27T08:54:00Z",
+        "challenge_start_utc": "2027-01-02T21:00:00Z",
+        "challenge_end_utc": "2027-02-01T21:00:00Z",
+        "challenge_baseline_captured_at_utc": "",
         "calibration_days": 7,
         "challenge_days": 30,
         "monthly_budget_usd": 50.0,
@@ -49,7 +51,11 @@ def test_leaderboard_ranks_by_delta_and_handles_pending_and_zero_videos(tmp_path
             },
         ],
     }
-    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+
+def test_leaderboard_combined_rank_during_calibration(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "challenge.json"
+    cfg_path.write_text(json.dumps(_base_cfg()), encoding="utf-8")
 
     def _fake_http(url: str, **_kw):
         if "oauth2.googleapis.com/token" in url:
@@ -73,15 +79,9 @@ def test_leaderboard_ranks_by_delta_and_handles_pending_and_zero_videos(tmp_path
                 }]
             }
         if "playlistItems" in url and "UU_HYBRID" in url:
-            return {"items": [
-                {"contentDetails": {"videoId": "VidOld00001"}},
-                {"contentDetails": {"videoId": "VidNew00002"}},
-            ]}
+            return {"items": [{"contentDetails": {"videoId": "VidOld00001"}}, {"contentDetails": {"videoId": "VidNew00002"}}]}
         if "playlistItems" in url and "UU_CLAUDE" in url:
-            return {"items": [
-                {"contentDetails": {"videoId": "VidCld00001"}},
-                {"contentDetails": {"videoId": "VidCld00002"}},
-            ]}
+            return {"items": [{"contentDetails": {"videoId": "VidCld00001"}}, {"contentDetails": {"videoId": "VidCld00002"}}]}
         if "youtube/v3/videos" in url and "VidNew00002" in url:
             return {"items": [
                 {"id": "VidOld00001", "snippet": {"title": "Старый", "publishedAt": "2026-12-26T05:00:00Z"}, "contentDetails": {"duration": "PT25S"}, "statistics": {"viewCount": "9999", "likeCount": "100", "commentCount": "5"}},
@@ -101,14 +101,99 @@ def test_leaderboard_ranks_by_delta_and_handles_pending_and_zero_videos(tmp_path
         http_json=_fake_http,
         now_utc=datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc),
     )
-    # Claude (+12 subs) должен обогнать Гибрид (+5 subs, старый ролик от 26.12 не засчитан!), Antigravity — в ожидании
+    assert snap["in_challenge"] is False
     assert [r["id"] for r in snap["rows"]] == ["claude", "hybrid", "antigravity"]
-    claude_r, hyb_r, ag_r = snap["rows"]
-    assert claude_r["subscribers_delta"] == 12 and claude_r["challenge_videos"] == 2 and claude_r["breaks_1k"] == 2
-    assert hyb_r["subscribers_delta"] == 5 and hyb_r["challenge_videos"] == 1 and hyb_r["challenge_views"] == 2400
-    assert ag_r["status"] == "pending_verification"
-
+    assert snap["rows"][0]["rank_subs"] == 1 and snap["rows"][0]["rank_views"] == 1
     txt = lb.format_leaderboard_html(snap)
-    assert "🥇 🟠 <b>Claude</b>" in txt
-    assert "Ждёт видео-верификацию YouTube" in txt
-    assert (tmp_path / "hist.jsonl").is_file()
+    assert "Лидеры: 👥" in txt
+    assert "03.01 в 00:00 МСК" in txt
+
+
+def test_leaderboard_auto_captures_jan3_baseline_and_ranks_by_both_metrics(tmp_path: Path) -> None:
+    cfg = _base_cfg()
+    cfg["participants"][2].update({
+        "handle": "slepoe_pyatno_lab",
+        "channel_id": "UC_AG_111111111111111",
+        "status": "active",
+    })
+    cfg_path = tmp_path / "challenge.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    # 1) Момент старта боевого месяца: 03.01 00:05 МСК (= 2027-01-02T21:05:00Z)
+    state = {
+        "UC_HYBRID_111111111111": (30, 50000, 28, []),
+        "UC_CLAUDE_111111111111": (20, 25000, 12, []),
+        "UC_AG_111111111111111": (15, 18000, 8, []),
+    }
+
+    def _fake_http(url: str, **_kw):
+        if "oauth2.googleapis.com/token" in url:
+            return {"access_token": "tok"}
+        if "youtube/v3/channels" in url:
+            for cid, (s, v, vc, _) in state.items():
+                if cid in url:
+                    return {"items": [{
+                        "id": cid,
+                        "snippet": {"customUrl": f"@{cid}"},
+                        "statistics": {"subscriberCount": str(s), "viewCount": str(v), "videoCount": str(vc)},
+                        "contentDetails": {"relatedPlaylists": {"uploads": f"UU_{cid}"}},
+                    }]}
+        if "playlistItems" in url:
+            for cid, (_, _, _, vids) in state.items():
+                if f"UU_{cid}" in url:
+                    return {"items": [{"contentDetails": {"videoId": x["id"]}} for x in vids]}
+        if "youtube/v3/videos" in url:
+            out = []
+            for _, _, _, vids in state.values():
+                for x in vids:
+                    if x["id"] in url:
+                        out.append(x)
+            return {"items": out}
+        raise AssertionError(url)
+
+    snap_start = lb.fetch_leaderboard_snapshot(
+        config_path=cfg_path,
+        history_path=None,
+        creds={"client_id": "c", "client_secret": "s", "refresh_token": "r", "api_key": ""},
+        http_json=_fake_http,
+        now_utc=datetime(2027, 1, 2, 21, 5, 0, tzinfo=timezone.utc),
+    )
+    assert snap_start["in_challenge"] is True
+    assert snap_start["challenge_baseline_captured_at_utc"] == "2027-01-02T21:05:00Z"
+    # На старте дельты у всех ровно 0!
+    assert all(r["subscribers_delta"] == 0 and r["views_delta"] == 0 for r in snap_start["rows"])
+
+    # 2) Через 5 дней (08.01):
+    #    - Claude: +10 subs (rank 1), +5 000 views (rank 2), median 2 500 -> sum=3
+    #    - Antigravity: +9 subs (rank 2), +40 000 views (rank 1), median 20 000 -> sum=3 (wins tie-break on median!)
+    #    - Hybrid: +4 subs (rank 3), +4 000 views (rank 3) -> sum=6
+    state["UC_CLAUDE_111111111111"] = (30, 30000, 14, [
+        {"id": "CldOldVid01", "snippet": {"title": "Калибровка", "publishedAt": "2026-12-30T10:00:00Z"}, "contentDetails": {"duration": "PT25S"}, "statistics": {"viewCount": "9000", "likeCount": "90", "commentCount": "5"}},
+        {"id": "CldNewVid01", "snippet": {"title": "Боевой 1", "publishedAt": "2027-01-04T10:00:00Z"}, "contentDetails": {"duration": "PT25S"}, "statistics": {"viewCount": "2500", "likeCount": "50", "commentCount": "2"}},
+        {"id": "CldNewVid02", "snippet": {"title": "Боевой 2", "publishedAt": "2027-01-06T10:00:00Z"}, "contentDetails": {"duration": "PT25S"}, "statistics": {"viewCount": "2500", "likeCount": "50", "commentCount": "2"}},
+    ])
+    state["UC_AG_111111111111111"] = (24, 58000, 10, [
+        {"id": "AgNewVid001", "snippet": {"title": "Иллюзия 1", "publishedAt": "2027-01-04T10:00:00Z"}, "contentDetails": {"duration": "PT22S"}, "statistics": {"viewCount": "20000", "likeCount": "600", "commentCount": "90"}},
+        {"id": "AgNewVid002", "snippet": {"title": "Иллюзия 2", "publishedAt": "2027-01-06T10:00:00Z"}, "contentDetails": {"duration": "PT22S"}, "statistics": {"viewCount": "20000", "likeCount": "500", "commentCount": "80"}},
+    ])
+    state["UC_HYBRID_111111111111"] = (34, 54000, 30, [
+        {"id": "HybNewVid01", "snippet": {"title": "Гибрид 1", "publishedAt": "2027-01-05T10:00:00Z"}, "contentDetails": {"duration": "PT30S"}, "statistics": {"viewCount": "4000", "likeCount": "80", "commentCount": "4"}},
+    ])
+
+    snap_day5 = lb.fetch_leaderboard_snapshot(
+        config_path=cfg_path,
+        history_path=None,
+        creds={"client_id": "c", "client_secret": "s", "refresh_token": "r", "api_key": ""},
+        http_json=_fake_http,
+        now_utc=datetime(2027, 1, 7, 21, 5, 0, tzinfo=timezone.utc),
+    )
+    # Antigravity (rank_sum=3, median 20k) обходит Claude (rank_sum=3, median 2.5k), несмотря на 9 vs 10 подписчиков!
+    assert [r["id"] for r in snap_day5["rows"]] == ["antigravity", "claude", "hybrid"]
+    ag_r, cl_r, _ = snap_day5["rows"]
+    assert ag_r["subscribers_delta"] == 9 and ag_r["challenge_views"] == 40000
+    # Старый калибровочный ролик C_OLD от 30.12 НЕ попал в 30-дневный зачёт Claude!
+    assert cl_r["challenge_videos"] == 2 and cl_r["challenge_views"] == 5000
+    assert cl_r["subscribers_since_dec27"] == 30
+    txt = lb.format_leaderboard_html(snap_day5)
+    assert "Боевой зачёт 30 дней с 03.01 00:00 МСК" in txt
+    assert "За всё время с 27.12" in txt

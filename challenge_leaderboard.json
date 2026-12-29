@@ -1,6 +1,9 @@
 {
   "challenge_name": "YouTube Shorts AI Challenge (Hybrid vs Claude vs Antigravity)",
   "started_at_utc": "2026-12-27T08:54:00Z",
+  "challenge_start_utc": "2027-01-02T21:00:00Z",
+  "challenge_end_utc": "2027-02-01T21:00:00Z",
+  "challenge_baseline_captured_at_utc": "",
   "calibration_days": 7,
   "challenge_days": 30,
   "monthly_budget_usd": 50.0,
