@@ -197,3 +197,105 @@ def test_leaderboard_auto_captures_jan3_baseline_and_ranks_by_both_metrics(tmp_p
     txt = lb.format_leaderboard_html(snap_day5)
     assert "Боевой зачёт 30 дней с 03.01 00:00 МСК" in txt
     assert "За всё время с 27.12" in txt
+
+
+def test_leaderboard_paginates_over_50_videos_and_freezes_on_feb2(tmp_path: Path) -> None:
+    cfg = _base_cfg()
+    cfg["participants"] = [cfg["participants"][1]]  # 1 активный канал для чистоты теста пагинации + заморозки
+    cfg["challenge_baseline_captured_at_utc"] = "2027-01-02T21:00:00Z"
+    cfg["participants"][0]["challenge_baseline"] = {"subscribers": 10, "views": 1000, "videos": 5}
+    cfg_path = tmp_path / "challenge.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    # 55 роликов в боевом окне (страница 1 = 50 шт, страница 2 = 5 шт + 1 старый до 03.01)
+    page1_vids = [f"VidChg000{i:02d}" for i in range(50)]
+    page2_vids = [f"VidChg000{i:02d}" for i in range(50, 55)] + ["VidCalOld01"]
+    all_vid_objs = {}
+    for i, vid in enumerate(page1_vids + page2_vids[:-1]):
+        all_vid_objs[vid] = {
+            "id": vid,
+            "snippet": {"title": f"Short {i}", "publishedAt": "2027-01-15T10:00:00Z"},
+            "contentDetails": {"duration": "PT24S"},
+            "statistics": {"viewCount": "2000", "likeCount": "40", "commentCount": "2"},
+        }
+    all_vid_objs["VidCalOld01"] = {
+        "id": "VidCalOld01",
+        "snippet": {"title": "Old Cal", "publishedAt": "2026-12-30T10:00:00Z"},
+        "contentDetails": {"duration": "PT24S"},
+        "statistics": {"viewCount": "99999", "likeCount": "999", "commentCount": "99"},
+    }
+
+    api_calls = 0
+
+    def _fake_http(url: str, **_kw):
+        nonlocal api_calls
+        api_calls += 1
+        if "oauth2.googleapis.com/token" in url:
+            return {"access_token": "tok"}
+        if "youtube/v3/channels" in url:
+            return {"items": [{
+                "id": "UC_CLAUDE_111111111111",
+                "snippet": {"customUrl": "@pravda_slepili"},
+                "statistics": {"subscriberCount": "85", "viewCount": "111000", "videoCount": "61"},
+                "contentDetails": {"relatedPlaylists": {"uploads": "UU_CLAUDE"}},
+            }]}
+        if "playlistItems" in url:
+            if "pageToken=PAGE2" in url:
+                return {
+                    "items": [
+                        {
+                            "contentDetails": {
+                                "videoId": v,
+                                "videoPublishedAt": all_vid_objs[v]["snippet"]["publishedAt"],
+                            }
+                        }
+                        for v in page2_vids
+                    ],
+                    "nextPageToken": "PAGE3_SHOULD_NOT_BE_CALLED",
+                }
+            return {
+                "items": [
+                    {
+                        "contentDetails": {
+                            "videoId": v,
+                            "videoPublishedAt": all_vid_objs[v]["snippet"]["publishedAt"],
+                        }
+                    }
+                    for v in page1_vids
+                ],
+                "nextPageToken": "PAGE2",
+            }
+        if "youtube/v3/videos" in url:
+            return {"items": [obj for vid, obj in all_vid_objs.items() if vid in url]}
+        raise AssertionError(url)
+
+    # 1) Вызов ровно в 02.02 00:05 МСК (2027-02-01T21:05:00Z): должен собрать ВСЕ 55 роликов и заморозить итог!
+    snap_end = lb.fetch_leaderboard_snapshot(
+        config_path=cfg_path,
+        history_path=None,
+        creds={"client_id": "c", "client_secret": "s", "refresh_token": "r", "api_key": ""},
+        http_json=_fake_http,
+        now_utc=datetime(2027, 2, 1, 21, 5, 0, tzinfo=timezone.utc),
+    )
+    assert snap_end["frozen"] is True
+    assert snap_end["challenge_final_captured_at_utc"] == "2027-02-01T21:05:00Z"
+    r = snap_end["rows"][0]
+    assert r["challenge_videos"] == 55
+    assert r["challenge_views"] == 55 * 2000
+    assert r["subscribers_delta"] == 75
+    assert "🏁 Итоги 30-дневного зачёта заморожены" in lb.format_leaderboard_html(snap_end)
+
+    # 2) Вызов через 3 дня (05.02): должен вернуть замороженный срез БЕЗ единого нового запроса к API!
+    calls_before = api_calls
+    snap_after = lb.fetch_leaderboard_snapshot(
+        config_path=cfg_path,
+        history_path=None,
+        creds={"client_id": "c", "client_secret": "s", "refresh_token": "r", "api_key": ""},
+        http_json=_fake_http,
+        now_utc=datetime(2027, 2, 5, 12, 0, 0, tzinfo=timezone.utc),
+    )
+    assert api_calls == calls_before
+    assert snap_after["frozen"] is True
+    assert snap_after["rows"][0]["subscribers_delta"] == 75
+    assert snap_after["rows"][0]["challenge_videos"] == 55
+

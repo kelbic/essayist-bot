@@ -4,6 +4,8 @@
   "challenge_start_utc": "2027-01-02T21:00:00Z",
   "challenge_end_utc": "2027-02-01T21:00:00Z",
   "challenge_baseline_captured_at_utc": "",
+  "challenge_final_captured_at_utc": "",
+  "final_snapshot": null,
   "calibration_days": 7,
   "challenge_days": 30,
   "monthly_budget_usd": 50.0,

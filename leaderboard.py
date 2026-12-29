@@ -70,37 +70,62 @@ def _fetch_channel_info(
 def _fetch_recent_videos(
     uploads_playlist_id: str,
     *,
-    max_results: int = 50,
+    since_utc: datetime | None = None,
+    max_pages: int = 8,
     access_token: str = "",
     api_key: str = "",
     http_json: Callable[..., dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
+    """Листает uploads-плейлист по `nextPageToken` до `since_utc` (поддерживает >50 роликов за челлендж)."""
     if not uploads_playlist_id:
         return []
     caller = http_json or ya._https_json_request
-    params: dict[str, str] = {
-        "part": "contentDetails",
-        "playlistId": uploads_playlist_id,
-        "maxResults": str(max(1, min(50, int(max_results)))),
-    }
     headers: dict[str, str] = {}
     if access_token:
         headers["Authorization"] = f"Bearer {access_token}"
-    elif api_key:
-        params["key"] = api_key
-    url = f"{ya.YT_DATA_PLAYLIST_ITEMS_URL}?{urllib.parse.urlencode(params)}"
-    try:
-        doc = caller(url, headers=headers)
-    except urllib.error.HTTPError as exc:
-        if exc.code == 404:
-            return []
-        raise
-    vids = [
-        str((it.get("contentDetails") or {}).get("videoId") or "").strip()
-        for it in (doc.get("items") or [])
-        if isinstance(it, dict)
-    ]
-    vids = [v for v in vids if v]
+
+    vids: list[str] = []
+    seen: set[str] = set()
+    page_token = ""
+    for _page in range(max(1, int(max_pages))):
+        params: dict[str, str] = {
+            "part": "contentDetails",
+            "playlistId": uploads_playlist_id,
+            "maxResults": "50",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        if not access_token and api_key:
+            params["key"] = api_key
+        url = f"{ya.YT_DATA_PLAYLIST_ITEMS_URL}?{urllib.parse.urlencode(params)}"
+        try:
+            doc = caller(url, headers=headers)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                break
+            raise
+
+        items = doc.get("items") or []
+        reached_before_since = False
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            cd = it.get("contentDetails") or {}
+            vid = str(cd.get("videoId") or "").strip()
+            pub_raw = cd.get("videoPublishedAt")
+            if since_utc is not None and pub_raw:
+                pdt = youtube_rss.parse_utc_datetime(pub_raw)
+                if pdt is not None and pdt < since_utc:
+                    reached_before_since = True
+                    continue
+            if vid and vid not in seen:
+                seen.add(vid)
+                vids.append(vid)
+
+        page_token = str(doc.get("nextPageToken") or "").strip()
+        if not page_token or reached_before_since:
+            break
+
     if not vids:
         return []
     stats_map = ya.fetch_data_api_video_stats(
@@ -162,6 +187,12 @@ def fetch_leaderboard_snapshot(
         chg_start_dt + timedelta(days=chg_days)
     )
     in_challenge = now >= chg_start_dt
+    is_finished = now >= chg_end_dt
+
+    # Если зачёт завершён (>= 02.02 00:00 МСК) и финальный срез уже заморожен — отдаём его без дрейфа цифр!
+    frozen_final = cfg.get("final_snapshot")
+    if is_finished and isinstance(frozen_final, dict) and frozen_final.get("rows"):
+        return dict(frozen_final)
 
     c = creds if creds is not None else ya.get_youtube_api_credentials()
     info = ya.describe_connection_mode(c)
@@ -303,7 +334,8 @@ def fetch_leaderboard_snapshot(
             if tot_vids > 0 and up_pid:
                 all_vids = _fetch_recent_videos(
                     up_pid,
-                    max_results=50,
+                    since_utc=window_start,
+                    max_pages=8,
                     access_token=access_tok,
                     api_key=api_key,
                     http_json=http_json,
@@ -353,11 +385,32 @@ def fetch_leaderboard_snapshot(
         "challenge_start_utc": chg_start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "challenge_end_utc": chg_end_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "challenge_baseline_captured_at_utc": str(cfg.get("challenge_baseline_captured_at_utc") or ""),
+        "challenge_final_captured_at_utc": str(cfg.get("challenge_final_captured_at_utc") or ""),
         "in_challenge": in_challenge,
+        "frozen": False,
         "phase": phase_lbl,
         "monthly_budget_usd": float(cfg.get("monthly_budget_usd") or 50.0),
         "rows": rows,
     }
+
+    # Авто-заморозка финального среза при достижении challenge_end_utc (02.02 00:00 МСК)
+    if is_finished and not str(cfg.get("challenge_final_captured_at_utc") or "").strip():
+        active_no_errors = all(
+            not r.get("error")
+            for r in rows
+            if r.get("status") == "active" and (r.get("channel_id") or r.get("handle"))
+        )
+        if active_no_errors:
+            fin_iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+            snap["frozen"] = True
+            snap["challenge_final_captured_at_utc"] = fin_iso
+            snap["phase"] = f"Финал 30-дневного зачёта (заморожено {fin_iso})"
+            cfg["challenge_final_captured_at_utc"] = fin_iso
+            cfg["final_snapshot"] = snap
+            try:
+                save_leaderboard_config(cfg, config_path)
+            except OSError:
+                pass
     if history_path is not None:
         try:
             hp = Path(history_path)
@@ -431,10 +484,17 @@ def format_leaderboard_html(snap: dict[str, Any]) -> str:
             lines.append("   🎬 Роликов за период: <b>0</b> (ждём первый выпуск)")
         lines.append("")
 
-    if in_chg:
+    if snap.get("frozen"):
+        cap_start = snap.get("challenge_baseline_captured_at_utc") or snap.get("challenge_start_utc")
+        cap_end = snap.get("challenge_final_captured_at_utc") or snap.get("challenge_end_utc")
+        lines.append(
+            f"<i>🏁 Итоги 30-дневного зачёта заморожены ({html.escape(str(cap_start))} → {html.escape(str(cap_end))}). "
+            "Места: сумма рангов (👥 + 👁), тай-брейкер — медиана.</i>"
+        )
+    elif in_chg:
         cap = snap.get("challenge_baseline_captured_at_utc") or snap.get("challenge_start_utc")
         lines.append(
-            f"<i>Боевой зачёт 30 дней с 03.01 00:00 МСК (срез: {html.escape(str(cap))}). "
+            f"<i>Боевой зачёт 30 дней с 03.01 00:00 МСК (срез: {html.escape(str(cap))}; заморозка 02.02 00:00 МСК). "
             "Места: сумма рангов (👥 + 👁), тай-брейкер — медиана. Обновить: /leaderboard</i>"
         )
     else:
