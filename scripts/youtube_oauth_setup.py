@@ -78,16 +78,69 @@ def _upsert_env_vars(env_path: Path, updates: dict[str, str]) -> None:
     os.replace(tmp, env_path)
 
 
+def _read_env_vars(env_path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not env_path.is_file():
+        return out
+    for ln in env_path.read_text("utf-8").splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        out[k.strip()] = _clean_cred(v)
+    return out
+
+
+def _verify_channel_for_token(access_token: str) -> tuple[str, str]:
+    if not access_token:
+        return "", ""
+    req = urllib.request.Request(
+        "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true",
+        headers={"Authorization": f"Bearer {access_token}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+        items = doc.get("items") or []
+        if items and isinstance(items[0], dict):
+            cid = str(items[0].get("id") or "")
+            title = str((items[0].get("snippet") or {}).get("title") or "")
+            return cid, title
+    except Exception:
+        pass
+    return "", ""
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Obtain read-only YouTube Analytics OAuth2 refresh token")
+    ap = argparse.ArgumentParser(description="Obtain YouTube Analytics/Upload OAuth2 refresh token")
     ap.add_argument("--client-id", default="", help="Google Cloud OAuth 2.0 Client ID (.apps.googleusercontent.com)")
     ap.add_argument("--client-secret", default="", help="Google Cloud OAuth 2.0 Client Secret (обычно начинается с GOCSPX-)")
     ap.add_argument("--client-json", default="", help="Путь к скачанному client_secret_*.json (или сама JSON-строка)")
-    ap.add_argument("--save", action="store_true", help="Сразу прописать YOUTUBE_OAUTH_* в /etc/essayist-video.env")
+    ap.add_argument(
+        "--use-existing-client",
+        action="store_true",
+        help="Взять YOUTUBE_OAUTH_CLIENT_ID / SECRET из /etc/essayist-video.env",
+    )
+    ap.add_argument(
+        "--token-var",
+        default="YOUTUBE_OAUTH_REFRESH_TOKEN",
+        help="Имя переменной для сохранения refresh_token (по умолчанию YOUTUBE_OAUTH_REFRESH_TOKEN)",
+    )
+    ap.add_argument(
+        "--expect-channel-id",
+        default="",
+        help="Опциональная проверка channel_id (UC...) после авторизации, чтобы не перепутать бренд-канал",
+    )
+    ap.add_argument("--save", action="store_true", help="Сразу прописать токен в /etc/essayist-video.env")
     args = ap.parse_args()
 
     cid = _clean_cred(args.client_id)
     sec = _clean_cred(args.client_secret)
+
+    if args.use_existing_client:
+        env_map = _read_env_vars(DEFAULT_ENV_FILE)
+        cid = cid or env_map.get("YOUTUBE_OAUTH_CLIENT_ID", "")
+        sec = sec or env_map.get("YOUTUBE_OAUTH_CLIENT_SECRET", "")
 
     if args.client_json:
         cid, sec = _load_from_json_text_or_path(args.client_json)
@@ -119,10 +172,10 @@ def main() -> None:
         "response_type": "code",
         "scope": SCOPES,
         "access_type": "offline",
-        "prompt": "consent",
+        "prompt": "select_account consent",
     }
     auth_url = f"https://accounts.google.com/o/oauth2/v2/auth?{urllib.parse.urlencode(auth_params)}"
-    print("\n1. Открой эту НОВУЮ ссылку в браузере под аккаунтом канала @kelbic.computer:\n")
+    print("\n1. Открой эту НОВУЮ ссылку в браузере и выбери нужный бренд-аккаунт YouTube:\n")
     print(auth_url)
     print(
         "\n2. Нажми «Continue / Разрешить», дождись перехода на http://localhost:8765/?... "
@@ -175,18 +228,32 @@ def main() -> None:
     if not rt:
         raise SystemExit(f"❌ Google не вернул refresh_token: {doc}")
 
-    updates = {
-        "YOUTUBE_OAUTH_CLIENT_ID": cid,
-        "YOUTUBE_OAUTH_CLIENT_SECRET": sec,
-        "YOUTUBE_OAUTH_REFRESH_TOKEN": rt,
-    }
+    at = str(doc.get("access_token") or "").strip()
+    got_cid, got_title = _verify_channel_for_token(at)
+    if got_cid:
+        print(f"\n🔎 Авторизован YouTube-канал: «{got_title}» ({got_cid})")
+    if args.expect_channel_id and got_cid and got_cid != args.expect_channel_id.strip():
+        raise SystemExit(
+            f"❌ Выбран не тот канал! Ожидался {args.expect_channel_id}, а авторизован «{got_title}» ({got_cid}).\n"
+            "Запусти скрипт ещё раз и в списке бренд-аккаунтов Google выбери нужный канал."
+        )
+
+    token_var = args.token_var.strip() or "YOUTUBE_OAUTH_REFRESH_TOKEN"
+    if token_var == "YOUTUBE_OAUTH_REFRESH_TOKEN":
+        updates = {
+            "YOUTUBE_OAUTH_CLIENT_ID": cid,
+            "YOUTUBE_OAUTH_CLIENT_SECRET": sec,
+            token_var: rt,
+        }
+    else:
+        updates = {token_var: rt}
+
     if args.save:
         _upsert_env_vars(DEFAULT_ENV_FILE, updates)
-        print(f"\n✅ Сохранено прямо в {DEFAULT_ENV_FILE}!")
-        print("Теперь перезапусти бота и проверь `/vloop`:")
-        print("  systemctl restart essayist-bot.service")
+        print(f"\n✅ Сохранено прямо в {DEFAULT_ENV_FILE} ({', '.join(updates.keys())})!")
+        print("Kelbic (`YOUTUBE_OAUTH_REFRESH_TOKEN`) не затронут.")
     else:
-        print("\n✅ Готово! Добавь эти 3 строки в /etc/essayist-video.env и перезапусти essayist-bot.service:\n")
+        print(f"\n✅ Готово! Добавь в {DEFAULT_ENV_FILE}:\n")
         for k, v in updates.items():
             print(f"{k}={v}")
         print()

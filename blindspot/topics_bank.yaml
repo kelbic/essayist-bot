@@ -8,7 +8,9 @@
 
 channel:
   name: "Слепое пятно"
-  preferred_handles: ["slepoye_pyatno", "lovushka_mozga", "sboy_mozga"]
+  handle: "slepoe_pyatno_lab"
+  channel_id: "UClIUQgwNwRIhajRp4dELlCQ"
+  preferred_handles: ["slepoe_pyatno_lab"]
   monthly_budget_cap_usd: 50.0
   calibration_days: 7
   target_duration_sec: [18, 25]

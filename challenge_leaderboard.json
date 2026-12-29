@@ -39,15 +39,15 @@
       "id": "antigravity",
       "label": "Antigravity (Слепое пятно)",
       "emoji": "🔴",
-      "handle": "",
-      "channel_id": "",
+      "handle": "slepoe_pyatno_lab",
+      "channel_id": "UClIUQgwNwRIhajRp4dELlCQ",
       "niche": "Эксперименты над мозгом и когнитивные ловушки",
-      "status": "pending_verification",
+      "status": "active",
       "baseline": {
         "subscribers": 0,
         "views": 0,
         "videos": 0,
-        "recorded_at_utc": "2026-12-27T08:54:00Z"
+        "recorded_at_utc": "2026-12-29T11:32:00Z"
       }
     }
   ]
