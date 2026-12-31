@@ -36,6 +36,7 @@ import shutil
 import sys
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -1259,6 +1260,7 @@ def _kb_script_edit(
     voice_key: str | None = None,
     target_scenes: int | None = None,
     evidence_media: dict[str, Any] | None = None,
+    job_overrides: dict[str, Any] | None = None,
 ) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
     cur_theme = _norm_theme((script or {}).get("theme") or "cartoon")
@@ -1340,17 +1342,31 @@ def _kb_script_edit(
         and script.get("source") != "literal"
         and (script.get("visual_fit") == "low" or bool(script.get("teaser_without_outcome")))
     )
-    rows.extend(
-        [
-            [InlineKeyboardButton(text=prev_btn_txt, callback_data=f"vid:prev:{job_id}")],
-            *([[InlineKeyboardButton(text="🔎 Добрать OSINT (~$0.003)", callback_data=f"vid:osint:{job_id}")]] if needs_osint else []),
+    auto_info = _extract_pitch_auto_info(script, job_overrides)
+    if auto_info["active"]:
+        rows.extend(
             [
-                InlineKeyboardButton(text="🔄 Другой угол", callback_data=f"vid:angle:{job_id}"),
-                InlineKeyboardButton(text="📝 Конвертировать в эссе", callback_data=f"vid:essay:{job_id}"),
-            ],
-            [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
-        ]
-    )
+                [InlineKeyboardButton(text="🛑 Отмена (остановить автосборку)", callback_data=f"vid:cancel:{job_id}")],
+                [InlineKeyboardButton(text=prev_btn_txt, callback_data=f"vid:prev:{job_id}")],
+                *([[InlineKeyboardButton(text="🔎 Добрать OSINT (~$0.003)", callback_data=f"vid:osint:{job_id}")]] if needs_osint else []),
+                [
+                    InlineKeyboardButton(text="🔄 Другой угол", callback_data=f"vid:angle:{job_id}"),
+                    InlineKeyboardButton(text="📝 Конвертировать в эссе", callback_data=f"vid:essay:{job_id}"),
+                ],
+            ]
+        )
+    else:
+        rows.extend(
+            [
+                [InlineKeyboardButton(text=prev_btn_txt, callback_data=f"vid:prev:{job_id}")],
+                *([[InlineKeyboardButton(text="🔎 Добрать OSINT (~$0.003)", callback_data=f"vid:osint:{job_id}")]] if needs_osint else []),
+                [
+                    InlineKeyboardButton(text="🔄 Другой угол", callback_data=f"vid:angle:{job_id}"),
+                    InlineKeyboardButton(text="📝 Конвертировать в эссе", callback_data=f"vid:essay:{job_id}"),
+                ],
+                [InlineKeyboardButton(text="✖ Отмена", callback_data=f"vid:cancel:{job_id}")],
+            ]
+        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1946,6 +1962,50 @@ async def _upsert_overflow_breakdown_message(
     return int(sent.message_id)
 
 
+DEFAULT_PITCH_AUTO_VETO_MINUTES: int = 90
+_PITCH_MSK_TZ = timezone(timedelta(hours=3))
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _extract_pitch_auto_info(
+    script: dict[str, Any] | None = None,
+    job_overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    ov = job_overrides if isinstance(job_overrides, dict) else {}
+    sc_auto = (script or {}).get("__pitch_auto") if isinstance(script, dict) else None
+    sc_map = sc_auto if isinstance(sc_auto, dict) else {}
+
+    mode = str(ov.get("__pitch_auto_mode") or sc_map.get("mode") or "").strip()
+    status = str(ov.get("__pitch_auto_status") or sc_map.get("status") or "").strip()
+    deadline_raw = str(ov.get("__pitch_auto_deadline_utc") or sc_map.get("deadline_utc") or "").strip()
+    raw_min = ov.get("__pitch_auto_veto_min") or sc_map.get("veto_min") or DEFAULT_PITCH_AUTO_VETO_MINUTES
+    veto_min = int(raw_min) if str(raw_min).isdigit() else DEFAULT_PITCH_AUTO_VETO_MINUTES
+    deadline_dt = _parse_iso_utc(deadline_raw)
+    active = mode == "rhythm_yt" and status == "armed" and deadline_dt is not None
+    return {
+        "active": active,
+        "mode": mode,
+        "status": status,
+        "deadline_utc": deadline_raw,
+        "deadline_dt": deadline_dt,
+        "veto_min": max(1, veto_min),
+    }
+
+
 def _format_script_card(
     job_id: int,
     script: dict[str, Any],
@@ -1955,6 +2015,7 @@ def _format_script_card(
     osint_enriched: bool = False,
     evidence_media: dict[str, Any] | None = None,
     initial_script: dict[str, Any] | None = None,
+    job_overrides: dict[str, Any] | None = None,
 ) -> str:
     lang_norm = "en" if str(script.get("lang") or "ru").strip().lower() == "en" else "ru"
     lang_badge = "🇬🇧 EN" if lang_norm == "en" else "🇷🇺 RU"
@@ -2130,9 +2191,19 @@ def _format_script_card(
         if (theme_norm in _ACTIVE_NB_THEMES and (evidence_media is not None or active_media_card_nums))
         else ""
     )
+    auto_info_card = _extract_pitch_auto_info(script, job_overrides)
+    if auto_info_card["active"] and auto_info_card["deadline_dt"] is not None:
+        msk_lbl = auto_info_card["deadline_dt"].astimezone(_PITCH_MSK_TZ).strftime("%H:%M МСК")
+        auto_veto_line = (
+            f"\n⏱ <b>Zero-HIL автосборка:</b> старт в <b>{msk_lbl}</b> "
+            f"(окно <b>{auto_info_card['veto_min']} мин</b>) → ✨ Живой ритм + YouTube Shorts, "
+            f"если не нажать <b>«🛑 Отмена»</b>"
+        )
+    else:
+        auto_veto_line = ""
     return (
         f"🎬 <b>Видео #{job_id} · {lang_badge} · {theme_badge} · {fmt_len_badge} · Шаг 1/3 — Сценарий</b>\n"
-        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{loop_note}{mq_line}{unf_line}{outlier_line}{vfit_warn}{density_hint_line}{fg_line}{sync_line}{stale_line}{pre_line}{ret_line}\n\n"
+        f"<code>{html.escape(hud)}</code> · {wc} слов{dur_note}{assets_note}{arch_note}{vfit_badge}{osint_note}{loop_note}{auto_veto_line}{mq_line}{unf_line}{outlier_line}{vfit_warn}{density_hint_line}{fg_line}{sync_line}{stale_line}{pre_line}{ret_line}\n\n"
         f"<b>Посценовая озвучка (<code>{html.escape(voice_card_lbl)}</code>):</b>\n"
         f"{vo_block_html}\n\n"
         f"<b>План кадров ({len(beat_lines)}):</b>\n"
@@ -2893,6 +2964,21 @@ class VideoFlowContext:
             eff_claim_saved = str(script.get("topic_claim_status") or ov_sc.get("topic_claim_status") or "confirmed").strip().lower()
             script["topic_claim_status"] = eff_claim_saved
             ov_sc["topic_claim_status"] = eff_claim_saved
+            if str(ov_sc.get("__pitch_auto_mode") or "") == "rhythm_yt":
+                cur_auto_st = str(ov_sc.get("__pitch_auto_status") or "waiting_script").strip()
+                raw_vmin = ov_sc.get("__pitch_auto_veto_min") or DEFAULT_PITCH_AUTO_VETO_MINUTES
+                eff_vmin = max(1, int(raw_vmin) if str(raw_vmin).isdigit() else DEFAULT_PITCH_AUTO_VETO_MINUTES)
+                if cur_auto_st in ("", "waiting_script"):
+                    dl_iso = (datetime.now(timezone.utc) + timedelta(minutes=eff_vmin)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    ov_sc["__pitch_auto_status"] = "armed"
+                    ov_sc["__pitch_auto_deadline_utc"] = dl_iso
+                if ov_sc.get("__pitch_auto_status") == "armed" and ov_sc.get("__pitch_auto_deadline_utc"):
+                    script["__pitch_auto"] = {
+                        "mode": "rhythm_yt",
+                        "status": "armed",
+                        "deadline_utc": str(ov_sc["__pitch_auto_deadline_utc"]),
+                        "veto_min": eff_vmin,
+                    }
             reset_init_flag = ov_sc.pop("__reset_initial_script", "") == "1"
             serialized_script = json.dumps(script, ensure_ascii=False)
             update_fields: dict[str, Any] = {
@@ -2936,9 +3022,10 @@ class VideoFlowContext:
                     osint_enriched=bool(res.get("osint_enriched")),
                     evidence_media=ev_s1,
                     initial_script=fresh_sc_job.initial_script_dict() if hasattr(fresh_sc_job, "initial_script_dict") else None,
+                    job_overrides=ov_sc,
                 ),
                 parse_mode="HTML",
-                reply_markup=_kb_script_edit(job_id, script=script, evidence_media=ev_s1),
+                reply_markup=_kb_script_edit(job_id, script=script, evidence_media=ev_s1, job_overrides=ov_sc),
             )
             await self.st.update_video_job_if_state(job_id, ("script_edit",), card_msg_id=sent.message_id)
         except Exception as exc:
@@ -3935,6 +4022,7 @@ class VideoFlowContext:
                 ):
                     return
                 await self._deliver_preview_bundle(bot, chat_id, job_id, meta=meta, pf=pf_obj)
+                await self._continue_pitch_auto_after_preview(bot, chat_id, job_id)
         except Exception as exc:
             log.exception("_await_preview_pipeline failed for job #%d", job_id)
             cur_job = await self.st.get_video_job(job_id)
@@ -5256,6 +5344,7 @@ class VideoFlowContext:
                 log.warning("sync_job_export_attribution skipped for #%d: %s", job_id, attr_exc)
             if self.on_job_rendered_cb is not None:
                 _track_task(self.on_job_rendered_cb(job_id))
+            await self._continue_pitch_auto_after_render(bot, chat_id, job_id)
         except Exception as exc:
             log.exception("_await_render failed for job #%d", job_id)
             await self.st.update_video_job_if_state(
@@ -5269,6 +5358,309 @@ class VideoFlowContext:
                 )
             except Exception:
                 pass
+
+    async def _continue_pitch_auto_after_preview(self, bot: Bot, chat_id: int, job_id: int) -> bool:
+        """После авто-превью по истечении 90 мин автоматически запускает рендер «✨ Живой ритм» (оживление части кадров)."""
+        job = await self.st.get_video_job(job_id)
+        if not job or job.state != "preview_ready":
+            return False
+        ov = job.job_overrides()
+        if str(ov.get("__pitch_auto_mode") or "") != "rhythm_yt":
+            return False
+        if str(ov.get("__pitch_auto_status") or "") != "running_preview":
+            return False
+        if hasattr(self.st, "get_setting"):
+            if (await self.st.get_setting("video_pitch_auto_youtube", "1")).strip() == "0":
+                return False
+
+        vlm_blocked, vlm_issues = _vlm_gate_state(job)
+        if vlm_blocked:
+            ov["__pitch_auto_status"] = "paused_vlm_fail"
+            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
+            iss_s = html.escape("; ".join(vlm_issues[:3])[:180])
+            await bot.send_message(
+                chat_id,
+                f"🛑 <b>Автосборка Видео #{job_id} остановлена перед рендером</b> из-за VLM FAIL: <i>{iss_s}</i>.\n"
+                "Поправь кадры или запусти рендер вручную на карточке выше.",
+                parse_mode="HTML",
+            )
+            return False
+
+        sum_act = _load_job_motion_plan_summary(job)
+        rhythm_targets = [int(x) for x in (sum_act.get("rhythm_indices") or []) if int(x) > 0]
+        n_shots_auto = max(1, int(sum_act.get("n_shots") or 4))
+        can_i2v = bool(rhythm_targets) and self._allow_paid_i2v_for_user(job.user_id)
+
+        ov["__pitch_auto_status"] = "running_render"
+        await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
+
+        started = await self.start_render_step(
+            bot,
+            chat_id,
+            job_id,
+            no_veo=not can_i2v,
+            animate_scenes=(rhythm_targets if can_i2v else []),
+        )
+        if not started:
+            fresh_rb = await self.st.get_video_job(job_id)
+            if fresh_rb and fresh_rb.state == "preview_ready":
+                ov_rb = fresh_rb.job_overrides()
+                if ov_rb.get("__pitch_auto_status") == "running_render":
+                    ov_rb["__pitch_auto_status"] = "running_preview"
+                    await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_rb, ensure_ascii=False))
+            return False
+
+        sc_lbl = (
+            f"✨ Живой ритм ({len(rhythm_targets)}/{n_shots_auto} сцен: {', '.join('#' + str(x) for x in rhythm_targets)})"
+            if can_i2v
+            else "статика Ken Burns ($0.00)"
+        )
+        await bot.send_message(
+            chat_id,
+            f"🤖 <b>Видео #{job_id}:</b> превью готово — запускаю рендер <b>{sc_lbl}</b> с последующей автозагрузкой в YouTube Shorts…",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="🛑 Отмена автозалива", callback_data=f"vid:cancel:{job_id}")]]
+            ),
+        )
+        return True
+
+    async def _continue_pitch_auto_after_render(self, bot: Bot, chat_id: int, job_id: int) -> bool:
+        """После авто-рендера «✨ Живой ритм» автоматически заливает готовый MP4 в YouTube Shorts."""
+        job = await self.st.get_video_job(job_id)
+        if not job or job.state != "done":
+            return False
+        ov = job.job_overrides()
+        if str(ov.get("__pitch_auto_mode") or "") != "rhythm_yt":
+            return False
+        if str(ov.get("__pitch_auto_status") or "") != "running_render":
+            return False
+        if hasattr(self.st, "get_setting"):
+            if (await self.st.get_setting("video_pitch_auto_youtube", "1")).strip() == "0":
+                return False
+        res = await self.auto_upload_job_to_youtube(bot, chat_id, job_id, privacy_status="public")
+        return bool(res.get("ok"))
+
+    async def auto_upload_job_to_youtube(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job_id: int,
+        *,
+        privacy_status: str = "public",
+    ) -> dict[str, Any]:
+        """Идемпотентная автозагрузка готового ролика на YouTube Shorts (Zero-HIL контур питчера)."""
+        job = await self.st.get_video_job(job_id)
+        if not job or job.state != "done":
+            return {"ok": False, "reason": "not_done"}
+        if not self._is_superadmin(job.user_id):
+            return {"ok": False, "reason": "not_admin"}
+        ov = job.job_overrides()
+        if str(ov.get("__pitch_auto_status") or "") == "cancelled":
+            return {"ok": False, "reason": "cancelled"}
+        if job_id in _YT_UPLOADING_JOBS:
+            return {"ok": False, "reason": "already_uploading"}
+
+        existing_yt = await _find_existing_yt_upload(self.st, job)
+        if existing_yt is not None:
+            ov["__pitch_auto_status"] = "uploaded_yt"
+            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
+            return {"ok": True, "already_uploaded": True, **existing_yt}
+
+        mp4_p = _job_mp4_path(job)
+        if mp4_p is None:
+            ov["__pitch_auto_status"] = "upload_failed"
+            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
+            await bot.send_message(chat_id, f"⚠️ Автозагрузка Видео #{job_id}: MP4 не найден на диске.")
+            return {"ok": False, "reason": "mp4_missing"}
+
+        _YT_UPLOADING_JOBS.add(job_id)
+        try:
+            latest_pre = await self.st.get_video_job(job_id)
+            if not latest_pre or latest_pre.state != "done" or str(latest_pre.job_overrides().get("__pitch_auto_status") or "") == "cancelled":
+                return {"ok": False, "reason": "cancelled"}
+
+            ov_up = latest_pre.job_overrides()
+            ov_up["__pitch_auto_status"] = "uploading_yt"
+            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_up, ensure_ascii=False))
+
+            meta_yt = _resolve_job_yt_meta(latest_pre)
+            eff_priv = privacy_status if privacy_status in ("public", "private", "unlisted") else "public"
+            try:
+                up_res = await asyncio.to_thread(
+                    youtube_upload.upload_video_to_youtube,
+                    mp4_p,
+                    title=meta_yt["title"],
+                    description=meta_yt["description"],
+                    tags=meta_yt["tags"],
+                    privacy_status=eff_priv,
+                    category_id=meta_yt["category_id"],
+                    default_language=meta_yt["default_language"],
+                )
+            except Exception as exc:
+                log.warning("Zero-HIL YouTube auto-upload failed for job #%s: %s", job_id, exc)
+                cur_fail_j = await self.st.get_video_job(job_id) or latest_pre
+                ov_fail = cur_fail_j.job_overrides()
+                ov_fail["__pitch_auto_status"] = "upload_failed"
+                await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_fail, ensure_ascii=False))
+                await bot.send_message(
+                    chat_id,
+                    f"❌ <b>Автозагрузка Видео #{job_id} в YouTube не удалась:</b>\n"
+                    f"<code>{html.escape(str(exc)[:320])}</code>\n"
+                    "Можно залить вручную кнопкой ниже:",
+                    parse_mode="HTML",
+                    reply_markup=_kb_youtube_upload_preview(job_id),
+                )
+                return {"ok": False, "reason": "upload_error", "error": str(exc)}
+
+            after_j = await self.st.get_video_job(job_id) or latest_pre
+            ov_done = after_j.job_overrides()
+            ov_done["__yt_video_id"] = str(up_res["video_id"])
+            ov_done["__pitch_auto_status"] = "uploaded_yt"
+            ov_done.pop("__yt_card_msg_id", None)
+            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_done, ensure_ascii=False))
+            try:
+                await self.st.upsert_video_publication(
+                    job_id,
+                    "shorts",
+                    url=str(up_res["url"]),
+                )
+            except Exception as pub_exc:
+                log.warning("upsert_video_publication after auto YT upload failed for #%s: %s", job_id, pub_exc)
+
+            audit_note = (
+                "\nℹ️ <i>Google поставил статус <b>private</b> (ограничение неаудированного OAuth) — открой YouTube Studio по ссылке ниже.</i>"
+                if up_res.get("locked_private_by_audit")
+                else ""
+            )
+            await bot.send_message(
+                chat_id,
+                f"🤖✅ <b>Zero-HIL: Видео #{job_id} автоматически загружено в YouTube Shorts!</b>\n\n"
+                f"📌 <b>{html.escape(str(up_res['title']))}</b>\n"
+                f"🔒 Статус: <code>{html.escape(str(up_res['privacy_status']))}</code>\n"
+                f"▶️ <a href=\"{html.escape(str(up_res['url']))}\">Открыть Shorts</a> · "
+                f"🛠 <a href=\"{html.escape(str(up_res['studio_url']))}\">YouTube Studio</a>\n"
+                f"🔁 Связано с <code>/vloop</code> автоматически.{audit_note}",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            return {"ok": True, **up_res}
+        finally:
+            _YT_UPLOADING_JOBS.discard(job_id)
+
+    async def trigger_due_pitch_auto_jobs(
+        self,
+        bot: Bot,
+        *,
+        now_utc: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Проверяет питч-черновики с истёкшим 90-минутным окном отмены (а также доводит прерванные рестартом шаги)."""
+        now = now_utc or datetime.now(timezone.utc)
+        if await self.st.list_busy_video_jobs():
+            return []
+        if not hasattr(self.st, "list_video_jobs_in_states"):
+            return []
+
+        candidates = await self.st.list_video_jobs_in_states(
+            ("done", "preview_ready", "script_edit"),
+            limit=25,
+        )
+        triggered: list[dict[str, Any]] = []
+        for job in candidates:
+            ov = job.job_overrides()
+            if str(ov.get("__pitch_auto_mode") or "") != "rhythm_yt":
+                continue
+            status = str(ov.get("__pitch_auto_status") or "").strip()
+            raw_chat = ov.get("__pitch_auto_chat_id")
+            target_chat = int(raw_chat) if str(raw_chat or "").lstrip("-").isdigit() else int(job.user_id or self.admin_id)
+
+            # 1. Доводка после рестарта сервиса: готовый рендер -> YouTube upload
+            if job.state == "done" and status == "running_render":
+                up_res = await self.auto_upload_job_to_youtube(bot, target_chat, job.id, privacy_status="public")
+                triggered.append({"job_id": job.id, "stage": "auto_upload_youtube", "ok": bool(up_res.get("ok"))})
+                break
+
+            # 2. Доводка после рестарта сервиса: готовое превью -> рендер «✨ Живой ритм»
+            if job.state == "preview_ready" and status == "running_preview":
+                ren_ok = await self._continue_pitch_auto_after_preview(bot, target_chat, job.id)
+                triggered.append({"job_id": job.id, "stage": "auto_render_rhythm", "ok": ren_ok})
+                break
+
+            # 3. Истечение 90-минутного окна вето на Шаге 1 (`script_edit`) -> запуск превью!
+            if job.state == "script_edit" and status == "armed":
+                dl_dt = _parse_iso_utc(ov.get("__pitch_auto_deadline_utc"))
+                if dl_dt is None or now < dl_dt:
+                    continue
+                veto_m = int(ov.get("__pitch_auto_veto_min") or DEFAULT_PITCH_AUTO_VETO_MINUTES)
+                ov["__pitch_auto_status"] = "running_preview"
+                sc_doc = job.script_dict() or {}
+                if isinstance(sc_doc.get("__pitch_auto"), dict):
+                    sc_doc["__pitch_auto"]["status"] = "running_preview"
+                saved = await self.st.update_video_job_if_state(
+                    job.id,
+                    ("script_edit",),
+                    job_overrides_json=json.dumps(ov, ensure_ascii=False),
+                    script_json=json.dumps(sc_doc, ensure_ascii=False) if sc_doc else job.script_json,
+                )
+                if not saved:
+                    continue
+
+                if ov.get("__pitch_event_key") and hasattr(self.st, "record_video_pitch_decision"):
+                    try:
+                        raw_bid = str(ov.get("__pitch_batch_id") or "")
+                        await self.st.record_video_pitch_decision(
+                            batch_id=int(raw_bid) if raw_bid.isdigit() else None,
+                            event_key=str(ov.get("__pitch_event_key") or ""),
+                            decision="accepted",
+                            tweet_id=str(ov.get("__pitch_tweet_id") or ""),
+                            author=str(ov.get("__pitch_author") or ""),
+                            url=str(ov.get("__pitch_url") or ""),
+                            reason=f"auto_{veto_m}m_no_veto",
+                            headline=str(ov.get("__pitch_headline") or "")[:180],
+                            job_id=job.id,
+                        )
+                    except Exception:
+                        pass
+
+                if job.card_msg_id and hasattr(bot, "edit_message_reply_markup"):
+                    try:
+                        await bot.edit_message_reply_markup(
+                            chat_id=target_chat,
+                            message_id=int(job.card_msg_id),
+                            reply_markup=None,
+                        )
+                    except Exception:
+                        pass
+
+                await bot.send_message(
+                    target_chat,
+                    f"🤖 <b>Видео #{job.id}:</b> прошло {veto_m} мин без отмены — запускаю Zero-HIL сборку "
+                    f"(озвучка + кадры → <b>✨ Живой ритм</b> → <b>YouTube Shorts</b>)…",
+                    parse_mode="HTML",
+                    reply_markup=InlineKeyboardMarkup(
+                        inline_keyboard=[[InlineKeyboardButton(text="🛑 Отмена автосборки", callback_data=f"vid:cancel:{job.id}")]]
+                    ),
+                )
+                started_prev = await self.start_preview_step(bot, target_chat, job.id)
+                if not started_prev:
+                    # Если в эту же секунду занялся другой воркер — вернём статус armed для повтора на следующем тике
+                    rb_j = await self.st.get_video_job(job.id)
+                    if rb_j and rb_j.state == "script_edit":
+                        ov_r = rb_j.job_overrides()
+                        if ov_r.get("__pitch_auto_status") == "running_preview":
+                            ov_r["__pitch_auto_status"] = "armed"
+                            sc_r = rb_j.script_dict() or {}
+                            if isinstance(sc_r.get("__pitch_auto"), dict):
+                                sc_r["__pitch_auto"]["status"] = "armed"
+                            await self.st.update_video_job(
+                                job.id,
+                                job_overrides_json=json.dumps(ov_r, ensure_ascii=False),
+                                script_json=json.dumps(sc_r, ensure_ascii=False) if sc_r else rb_j.script_json,
+                            )
+                triggered.append({"job_id": job.id, "stage": "auto_start_preview", "ok": started_prev})
+                break
+
+        return triggered
 
     async def start_dub_en_step(
         self,
@@ -6428,10 +6820,30 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         if action == "cancel":
             old_unit = job.unit_name
-            await ctx.st.update_video_job(job_id, state="cancelled", unit_name="")
+            ov_cancel = job.job_overrides()
+            was_auto_pitch = str(ov_cancel.get("__pitch_auto_mode") or "") == "rhythm_yt"
+            if was_auto_pitch:
+                ov_cancel["__pitch_auto_status"] = "cancelled"
+            sc_cancel = job.script_dict() or {}
+            if isinstance(sc_cancel.get("__pitch_auto"), dict):
+                sc_cancel["__pitch_auto"]["status"] = "cancelled"
+            await ctx.st.update_video_job(
+                job_id,
+                state="cancelled",
+                unit_name="",
+                job_overrides_json=json.dumps(ov_cancel, ensure_ascii=False),
+                script_json=json.dumps(sc_cancel, ensure_ascii=False) if sc_cancel else job.script_json,
+            )
             if old_unit:
                 await ctx.runner.stop(old_unit)
-            ov_cancel = job.job_overrides()
+            raw_bid_c = str(ov_cancel.get("__pitch_batch_id") or "")
+            if raw_bid_c.isdigit() and hasattr(ctx.st, "get_video_pitch_batch"):
+                try:
+                    b_cur = await ctx.st.get_video_pitch_batch(int(raw_bid_c))
+                    if b_cur and int(b_cur.get("active_job_id") or 0) == job_id:
+                        await ctx.st.update_video_pitch_batch(int(raw_bid_c), active_job_id=None)
+                except Exception:
+                    pass
             cancel_reason_kb: InlineKeyboardMarkup | None = None
             if ov_cancel.get("__pitch_event_key") and hasattr(ctx.st, "record_video_pitch_decision"):
                 try:
@@ -7030,6 +7442,10 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 await cq.answer(f"Уже обработано ({reason})", show_alert=True)
                 return
             await cq.answer("Ветка разбора-эссе")
+            ov_es_m = job.job_overrides()
+            if str(ov_es_m.get("__pitch_auto_status") or "") == "armed":
+                ov_es_m["__pitch_auto_status"] = "manual_takeover"
+                await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_es_m, ensure_ascii=False))
             await _safe_edit_markup(cq.message, kb=None)
             if cq.message is not None:
                 await ctx.start_essay_branch(cq.message, cq.from_user.id, job_id)
@@ -7131,6 +7547,17 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         if action == "prev":
             await cq.answer("Запускаю озвучку и 12 кадров…")
+            ov_pre_manual = job.job_overrides()
+            if str(ov_pre_manual.get("__pitch_auto_status") or "") == "armed":
+                ov_pre_manual["__pitch_auto_status"] = "manual_takeover"
+                sc_pre_m = job.script_dict() or {}
+                if isinstance(sc_pre_m.get("__pitch_auto"), dict):
+                    sc_pre_m["__pitch_auto"]["status"] = "manual_takeover"
+                await ctx.st.update_video_job(
+                    job_id,
+                    job_overrides_json=json.dumps(ov_pre_manual, ensure_ascii=False),
+                    script_json=json.dumps(sc_pre_m, ensure_ascii=False) if sc_pre_m else job.script_json,
+                )
             if await ctx.start_preview_step(cq.bot, chat_id, job_id):
                 ov_prev = job.job_overrides()
                 if ov_prev.get("__pitch_event_key") and hasattr(ctx.st, "record_video_pitch_decision"):

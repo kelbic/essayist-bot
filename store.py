@@ -1240,6 +1240,21 @@ class Store:
             )).fetchall()
         return [self._row_to_video_job(r) for r in rows]
 
+    async def list_video_jobs_in_states(
+        self, states: tuple[str, ...], *, limit: int = 25
+    ) -> list[VideoJob]:
+        if not states:
+            return []
+        placeholders = ",".join("?" for _ in states)
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                f"SELECT * FROM video_jobs WHERE state IN ({placeholders}) ORDER BY id ASC LIMIT ?",
+                (*states, int(limit)),
+            )).fetchall()
+        return [self._row_to_video_job(r) for r in rows]
+
     async def list_recent_video_jobs(self, user_id: int | None = None, limit: int = 25) -> list[VideoJob]:
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
             await db.execute("PRAGMA busy_timeout=5000")

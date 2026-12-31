@@ -335,3 +335,216 @@ def test_video_pitch_fixed_msk_slots_0900_and_1830() -> None:
         "09:00,18:30",
         last_at_raw="2026-12-26T05:35:00+00:00",
     ) is None
+
+
+@pytest.mark.asyncio
+async def test_vpitch_zero_hil_90min_veto_auto_rhythm_render_and_youtube_upload(tmp_path: Path, monkeypatch) -> None:
+    """Zero-HIL контур питчера:
+    1) Кнопка «🛑 Отмена» есть и на дайджесте питчера, и на карточке Шага 1.
+    2) Если за 90 минут НЕ нажали «Отмена» -> автозапуск превью -> рендер части кадров («✨ Живой ритм»: [1, 2, 4, 6]) -> автозагрузка в YouTube Shorts (public).
+    3) Если нажали «🛑 Отмена» в течение 90 минут -> автосборка и загрузка в YouTube полностью блокируются ($0).
+    """
+    tw_db = tmp_path / "twidgest_auto.db"
+    es_db = tmp_path / "essayist_auto.db"
+    jobs_dir = tmp_path / "video_jobs_auto"
+    _seed_twidgest_db(tw_db)
+
+    test_store = store.Store(str(es_db))
+    await test_store.init()
+
+    monkeypatch.setattr(bot_mod, "st", test_store)
+    monkeypatch.setattr(bot_mod, "ADMIN", 265715923)
+    monkeypatch.setattr(bot_mod, "TWIDGEST_DB", str(tw_db))
+    monkeypatch.setattr(bot_mod, "ESSBOT_DB", str(es_db))
+    monkeypatch.setattr(video_flow, "VIDEO_JOBS_DIR", jobs_dir)
+
+    vctx = video_flow.VideoFlowContext(
+        st=test_store,
+        admin_id=265715923,
+        list_channels_cb=lambda *_a, **_kw: [],
+        run_essay_cb=lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(bot_mod, "_video_ctx", vctx)
+    monkeypatch.setattr(bot_mod, "_ensure_video_router", lambda: vctx)
+
+    preview_calls: list[int] = []
+    render_calls: list[dict] = []
+    yt_uploads: list[dict] = []
+
+    async def fake_start_script_step(bot, chat_id: int, jid: int, **_kw) -> bool:
+        job = await test_store.get_video_job(jid)
+        ov = job.job_overrides()
+        dl_iso = (datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc) + timedelta(minutes=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ov["__pitch_auto_status"] = "armed"
+        ov["__pitch_auto_deadline_utc"] = dl_iso
+        script = {
+            "theme": "cartoon",
+            "lang": "ru",
+            "target_scenes": 6,
+            "hud_title": "РОБОТ ПРИГОТОВИЛ ЯИЧНИЦУ",
+            "voiceover_ru": "Робот на домашней кухне приготовил яичницу за четыре минуты и не уронил сковороду.",
+            "beats": [
+                {"index": i, "title": f"Сцена {i}", "visual": f"Кадр {i}"}
+                for i in range(1, 7)
+            ],
+            "__pitch_auto": {
+                "mode": "rhythm_yt",
+                "status": "armed",
+                "deadline_utc": dl_iso,
+                "veto_min": 90,
+            },
+        }
+        card_txt = video_flow._format_script_card(jid, script, job_overrides=ov)
+        card_kb = video_flow._kb_script_edit(jid, script=script, job_overrides=ov)
+        sent = await bot.send_message(chat_id, card_txt, parse_mode="HTML", reply_markup=card_kb)
+        await test_store.update_video_job(
+            jid,
+            state="script_edit",
+            script_json=json.dumps(script, ensure_ascii=False),
+            job_overrides_json=json.dumps(ov, ensure_ascii=False),
+            card_msg_id=sent.message_id,
+        )
+        return True
+
+    async def fake_start_preview_step(bot, chat_id: int, jid: int) -> bool:
+        preview_calls.append(jid)
+        job = await test_store.get_video_job(jid)
+        wd = Path(job.work_dir)
+        wd.mkdir(parents=True, exist_ok=True)
+        # 6 сцен в cartoon_plan -> ритм должен оживить ТОЛЬКО часть кадров [1, 2, 4, 6] (4 из 6), а не все 6!
+        story_data = {
+            "cartoon_plan": {
+                "shots": [{"index": i, "media_mode": "ai"} for i in range(1, 7)]
+            }
+        }
+        (wd / "story_data.json").write_text(json.dumps(story_data, ensure_ascii=False), encoding="utf-8")
+        await test_store.update_video_job(jid, state="preview_ready")
+        await vctx._continue_pitch_auto_after_preview(bot, chat_id, jid)
+        return True
+
+    async def fake_start_render_step(bot, chat_id: int, jid: int, *, no_veo: bool = True, animate_scenes=None, **_kw) -> bool:
+        render_calls.append({"job_id": jid, "no_veo": no_veo, "animate_scenes": list(animate_scenes or [])})
+        job = await test_store.get_video_job(jid)
+        wd = Path(job.work_dir)
+        mp4_p = wd / "final.mp4"
+        mp4_p.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 1024)
+        await test_store.update_video_job(jid, state="done", mp4_path=str(mp4_p))
+        await vctx._continue_pitch_auto_after_render(bot, chat_id, jid)
+        return True
+
+    def fake_upload_to_yt(mp4_path: Path, **kwargs):
+        yt_uploads.append({"mp4_path": str(mp4_path), **kwargs})
+        return {
+            "video_id": "YtZeroHil01",
+            "url": "https://www.youtube.com/shorts/YtZeroHil01",
+            "studio_url": "https://studio.youtube.com/video/YtZeroHil01/edit",
+            "privacy_status": kwargs.get("privacy_status", "public"),
+            "title": kwargs.get("title", ""),
+        }
+
+    monkeypatch.setattr(vctx, "start_script_step", fake_start_script_step)
+    monkeypatch.setattr(vctx, "start_preview_step", fake_start_preview_step)
+    monkeypatch.setattr(vctx, "start_render_step", fake_start_render_step)
+    monkeypatch.setattr(vctx, "_allow_paid_i2v_for_user", lambda _uid: True)
+    monkeypatch.setattr(video_flow.youtube_upload, "upload_video_to_youtube", fake_upload_to_yt)
+
+    async def fake_enrich(_q: str):
+        return ("CLAIM_STATUS: confirmed\n- Подтверждено.", 0.002, 200, 80)
+
+    async def fake_unfurl(_raw: str) -> str:
+        return ""
+
+    fake_bot = _FakeBot()
+    res = await bot_mod.run_video_pitch_once(
+        fake_bot,
+        chat_id=265715923,
+        channel_id=6,
+        run_free_radar=False,
+        use_llm=False,
+        unfurl_fn=fake_unfurl,
+        enrich_fn=fake_enrich,
+    )
+    assert res["ok"] is True
+    jid_1 = res["job_id"]
+    batch_1 = res["batch_id"]
+
+    # Проверяем наличие кнопки «🛑 Отмена» И на дайджесте питчера, И на карточке сценария Шага 1
+    all_btn_texts = [
+        btn.text
+        for msg in [*fake_bot.sent, *fake_bot.edited]
+        if msg.get("reply_markup") is not None
+        for row in msg["reply_markup"].inline_keyboard
+        for btn in row
+    ]
+    assert any("🛑 Отмена" in t for t in all_btn_texts)
+    assert any("Zero-HIL автосборка" in msg["text"] for msg in fake_bot.sent)
+
+    # Через 60 минут (< 90 мин) — ничего ещё НЕ запускается
+    early = await vctx.trigger_due_pitch_auto_jobs(
+        fake_bot, now_utc=datetime(2026, 12, 31, 13, 0, tzinfo=timezone.utc)
+    )
+    assert early == []
+    assert preview_calls == [] and render_calls == [] and yt_uploads == []
+
+    # Через 91 минуту (>= 90 мин, без клика «Отмена») — полный проход: превью -> частичный I2V [1, 2, 4, 6] -> YouTube public!
+    fired = await vctx.trigger_due_pitch_auto_jobs(
+        fake_bot, now_utc=datetime(2026, 12, 31, 13, 31, tzinfo=timezone.utc)
+    )
+    assert len(fired) == 1 and fired[0]["job_id"] == jid_1 and fired[0]["ok"] is True
+    assert preview_calls == [jid_1]
+    assert len(render_calls) == 1
+    assert render_calls[0]["no_veo"] is False
+    assert render_calls[0]["animate_scenes"] == [1, 2, 4, 6]  # оживлена только часть кадров (4 из 6)!
+    assert len(yt_uploads) == 1
+    assert yt_uploads[0]["privacy_status"] == "public"
+
+    # Повторный тик НЕ создаёт дубль на YouTube
+    fired_again = await vctx.trigger_due_pitch_auto_jobs(
+        fake_bot, now_utc=datetime(2026, 12, 31, 13, 35, tzinfo=timezone.utc)
+    )
+    assert fired_again == []
+    assert len(yt_uploads) == 1
+    pub_row = await test_store.get_video_publication_for_job(jid_1, "shorts")
+    assert pub_row is not None and "YtZeroHil01" in str(pub_row.get("url") or "")
+
+    # === ВЕТКА ВЕТО: пользователь нажимает «🛑 Отмена» на дайджесте до истечения 90 мин ===
+    monkeypatch.setattr(bot_mod, "_enrich_short_video_source", fake_enrich)
+    monkeypatch.setattr(bot_mod, "_unfurl_video_text_only", fake_unfurl)
+    res_pick2 = await bot_mod._pitch_launch_selected_item(
+        fake_bot,
+        chat_id=265715923,
+        batch_id=batch_1,
+        pick_idx=1,
+        unfurl_fn=fake_unfurl,
+        enrich_fn=fake_enrich,
+    )
+    jid_2 = res_pick2["job_id"]
+
+    class _CancelCQ:
+        data = f"vpitch:cancel:{batch_1}"
+        from_user = SimpleNamespace(id=265715923)
+        bot = fake_bot
+        message = SimpleNamespace(
+            chat=SimpleNamespace(id=265715923),
+            message_id=999,
+            edit_text=lambda *_a, **_kw: asyncio.sleep(0),
+        )
+
+        async def answer(self, *_a, **_kw):
+            return None
+
+    import asyncio
+    await bot_mod.cb_vpitch(_CancelCQ())
+
+    cancelled_job = await test_store.get_video_job(jid_2)
+    assert cancelled_job.state == "cancelled"
+    assert cancelled_job.job_overrides().get("__pitch_auto_status") == "cancelled"
+
+    # Даже через +3 часа отменённый питч НЕ запускает ни превью, ни рендер, ни залив на YouTube!
+    fired_after_cancel = await vctx.trigger_due_pitch_auto_jobs(
+        fake_bot, now_utc=datetime(2026, 12, 31, 16, 30, tzinfo=timezone.utc)
+    )
+    assert fired_after_cancel == []
+    assert preview_calls == [jid_1]
+    assert len(render_calls) == 1
+    assert len(yt_uploads) == 1
