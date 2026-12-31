@@ -8,7 +8,8 @@
   "final_snapshot": null,
   "calibration_days": 7,
   "challenge_days": 30,
-  "monthly_budget_usd": 50.0,
+  "monthly_budget_usd": 75.0,
+  "elevenlabs_usd_per_1k_chars": 0.1818,
   "participants": [
     {
       "id": "hybrid",
@@ -18,6 +19,10 @@
       "channel_id": "UCYR9k55YiuTW6PkQBINCekg",
       "niche": "ИИ, технологии и роботы",
       "status": "active",
+      "spend_source": {
+        "kind": "essayist_db",
+        "db_path": "/root/essayist-bot/essayist.db"
+      },
       "baseline": {
         "subscribers": 16,
         "views": 32217,
@@ -33,6 +38,11 @@
       "channel_id": "UC2Hil9MAZgZcK6bvUqXYJjQ",
       "niche": "Правда или слепили? (квиз-истории)",
       "status": "active",
+      "spend_source": {
+        "kind": "nelepi_db",
+        "db_path": "/home/claude-agent/nelepi/data/lane.db",
+        "voice_py_path": "/home/claude-agent/nelepi/lane/voice.py"
+      },
       "baseline": {
         "subscribers": 0,
         "views": 0,
@@ -48,6 +58,10 @@
       "channel_id": "UClIUQgwNwRIhajRp4dELlCQ",
       "niche": "Эксперименты над мозгом и когнитивные ловушки",
       "status": "active",
+      "spend_source": {
+        "kind": "blindspot_db",
+        "db_path": "/root/blindspot-lab/blindspot.db"
+      },
       "baseline": {
         "subscribers": 0,
         "views": 0,

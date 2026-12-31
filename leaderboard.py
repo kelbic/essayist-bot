@@ -1,18 +1,25 @@
 """Живая доска лидеров YouTube Shorts AI Challenge (Гибрид vs Claude vs Antigravity).
 
 Использует официальный YouTube Data API v3 (`channels.list` + `playlistItems.list` + `videos.list`,
-~2–3 квоты на канал из 10 000 дневных, `$0.00`).
-- В фазе калибровки (`now < challenge_start_utc`) считает прирост с `started_at_utc` (27.12).
-- При наступлении `challenge_start_utc` (`03.01 00:00 МСК` = `2027-01-02T21:00:00Z`) автоматически
-  фиксирует чистый 30-дневный срез `challenge_baseline` для всех участников и далее считает
-  основной зачёт строго за окно `[challenge_start_utc, challenge_end_utc]`, сохраняя общий счёт с 27.12 справочно.
-- Расстановка мест: честный комбинированный ранг по обеим главным метрикам (прирост подписчиков + просмотры;
-  тай-брейкер — медиана ролика, затем суммарные просмотры), плюс явная строка лидеров по каждой метрике.
+~2–3 квоты на канал из 10 000 дневных, `$0.00`) и read-only SQLite-счётчики расходов трёх каналов.
+
+Правила зачёта (03.01 00:00 МСК – 02.02 00:00 МСК):
+1. Бюджет: `$75` на канал на весь 30-дневный зачёт (`monthly_budget_usd = 75.0`), подписки = `$0`.
+2. Единая цена озвучки ElevenLabs Creator (`$22 / 121 000` кредитов = `$0.1818` за 1000 знаков) для всех трёх каналов.
+3. Ролики, вышедшие после того, как канал исчерпал бюджет `$75`, в зачёт не идут.
+4. Просмотры считаются строго по зачётным роликам окна (`challenge_views`), без `max(challenge_views, views_delta)`.
+5. Медиана считается только по зачётным роликам старше 48 часов (`age >= 48ч`).
+6. Место = сумма трёх мест: `просмотры` + `медиана (48ч+)` + `прирост подписчиков`
+   (разница в подписчиках `< 10` человек от лидера места = одинаковое место).
+   При равенстве суммы мест решают просмотры (`challenge_views`).
+7. `10k+`, `ER%` и `цена 1000 просмотров` отображаются справочно и в расчёт мест не входят.
 """
 from __future__ import annotations
 
 import html
 import json
+import re
+import sqlite3
 import statistics
 import urllib.error
 import urllib.parse
@@ -26,6 +33,14 @@ import youtube_rss
 DEFAULT_CONFIG_PATH = Path("/root/essayist-bot/challenge_leaderboard.json")
 DEFAULT_HISTORY_PATH = Path("/root/essayist-bot/leaderboard_history.jsonl")
 YT_DATA_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
+
+DEFAULT_MONTHLY_BUDGET_USD = 75.0
+DEFAULT_ELEVENLABS_USD_PER_1K_CHARS = 0.1818  # ElevenLabs Creator: $22 / 121 000 кредитов (1 знак = 1 кредит)
+DEFAULT_NELEPI_LEGACY_TTS_USD_PER_1K = 0.30
+SUBSCRIBER_TIE_TOLERANCE = 10
+MEDIAN_MIN_AGE = timedelta(hours=48)
+
+_VOICE_RATE_RE = re.compile(r"^USD_PER_1000\s*=\s*([0-9]+(?:\.[0-9]+)?)", re.M)
 
 
 def load_leaderboard_config(path: Path | str = DEFAULT_CONFIG_PATH) -> dict[str, Any]:
@@ -134,32 +149,252 @@ def _fetch_recent_videos(
     return [stats_map[v] for v in vids if v in stats_map]
 
 
+def _connect_ro_sqlite(db_path: Path) -> sqlite3.Connection:
+    uri = f"file:{db_path.resolve()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _detect_nelepi_voice_rate(spend_source: dict[str, Any]) -> tuple[float, float | None]:
+    """Читает текущий USD_PER_1000 из nelepi/lane/voice.py (только чтение) для честной единой цены озвучки."""
+    explicit = spend_source.get("recorded_tts_usd_per_1k")
+    if explicit is not None:
+        try:
+            val = float(explicit)
+            if val > 0:
+                return val, None
+        except (TypeError, ValueError):
+            pass
+
+    vp_raw = str(spend_source.get("voice_py_path") or "").strip()
+    if vp_raw:
+        vp = Path(vp_raw)
+        try:
+            if vp.is_file():
+                m = _VOICE_RATE_RE.search(vp.read_text("utf-8", errors="ignore"))
+                if m:
+                    val = float(m.group(1))
+                    if val > 0:
+                        return val, vp.stat().st_mtime
+        except OSError:
+            pass
+    return DEFAULT_NELEPI_LEGACY_TTS_USD_PER_1K, None
+
+
+def _read_spend_events(
+    spend_source: dict[str, Any] | None,
+    *,
+    challenge_start_dt: datetime,
+    challenge_end_dt: datetime,
+    calibration_start_dt: datetime,
+    unified_tts_usd_per_1k: float,
+    budget_cap_usd: float,
+) -> dict[str, Any]:
+    """Читает расходы канала в read-only режиме, приводит озвучку к единому тарифу ElevenLabs
+    и определяет момент исчерпания зачётного бюджета ($75).
+    """
+    out: dict[str, Any] = {
+        "spend_usd": 0.0,
+        "calibration_spend_usd": 0.0,
+        "budget_exhausted_at_utc": None,
+        "spend_error": "",
+    }
+    if not isinstance(spend_source, dict):
+        return out
+    kind = str(spend_source.get("kind") or "").strip()
+    db_raw = str(spend_source.get("db_path") or "").strip()
+    if not kind or not db_raw:
+        return out
+    db_path = Path(db_raw)
+    if not db_path.is_file():
+        return out
+
+    chg_events: list[tuple[datetime, float]] = []
+    cal_sum = 0.0
+
+    try:
+        conn = _connect_ro_sqlite(db_path)
+        try:
+            if kind == "essayist_db":
+                # Kelbic: essay_costs, SUM(cost_usd), kind LIKE 'video%'
+                rows = conn.execute(
+                    """
+                    SELECT id, created_at, kind, COALESCE(cost_usd, 0.0) AS cost_usd, COALESCE(chars, 0) AS chars
+                    FROM essay_costs
+                    WHERE kind LIKE 'video%'
+                    ORDER BY created_at ASC, id ASC
+                    """
+                ).fetchall()
+                for r in rows:
+                    dt = youtube_rss.parse_utc_datetime(r["created_at"])
+                    if dt is None:
+                        continue
+                    raw_cost = float(r["cost_usd"] or 0.0)
+                    chars = int(r["chars"] or 0)
+                    rk = str(r["kind"] or "")
+                    if rk in ("video_tts", "video_tts_en") and raw_cost > 0.0 and chars > 0:
+                        eff_cost = (chars / 1000.0) * unified_tts_usd_per_1k
+                    else:
+                        eff_cost = max(0.0, raw_cost)
+                    if chg_start_le_dt(dt, challenge_start_dt, challenge_end_dt):
+                        chg_events.append((dt, eff_cost))
+                    elif calibration_start_dt <= dt < challenge_start_dt:
+                        cal_sum += eff_cost
+
+            elif kind == "blindspot_db":
+                # Слепое пятно: spend_ledger, phase='challenge' (плюс phase='calibration' справочно до 03.01)
+                rows = conn.execute(
+                    """
+                    SELECT id, ts_utc, phase, provider, COALESCE(units, 0.0) AS units, COALESCE(cost_usd, 0.0) AS cost_usd
+                    FROM spend_ledger
+                    WHERE phase IN ('challenge', 'calibration')
+                    ORDER BY ts_utc ASC, id ASC
+                    """
+                ).fetchall()
+                for r in rows:
+                    ph = str(r["phase"] or "")
+                    dt = youtube_rss.parse_utc_datetime(r["ts_utc"]) or (
+                        challenge_start_dt if ph == "challenge" else calibration_start_dt
+                    )
+                    raw_cost = float(r["cost_usd"] or 0.0)
+                    units = float(r["units"] or 0.0)
+                    prov = str(r["provider"] or "").lower()
+                    if prov == "elevenlabs" and raw_cost > 0.0 and units > 0.0:
+                        eff_cost = (units / 1000.0) * unified_tts_usd_per_1k
+                    else:
+                        eff_cost = max(0.0, raw_cost)
+                    if ph == "challenge" and dt <= challenge_end_dt:
+                        chg_events.append((dt, eff_cost))
+                    elif ph == "calibration":
+                        cal_sum += eff_cost
+
+            elif kind == "nelepi_db":
+                # Правда или слепили: /home/claude-agent/nelepi/data/lane.db (mode=ro), at >= 1798923600
+                rec_rate, voice_mtime = _detect_nelepi_voice_rate(spend_source)
+                chg_start_ts = challenge_start_dt.timestamp()
+                chg_end_ts = challenge_end_dt.timestamp()
+                cal_start_ts = calibration_start_dt.timestamp()
+                rows = conn.execute(
+                    """
+                    SELECT id, at, what, COALESCE(usd, 0.0) AS usd, COALESCE(note, '') AS note
+                    FROM spend
+                    WHERE at >= ? AND at <= ?
+                    ORDER BY at ASC, id ASC
+                    """,
+                    (min(cal_start_ts, chg_start_ts), chg_end_ts),
+                ).fetchall()
+                for r in rows:
+                    at_ts = float(r["at"] or 0.0)
+                    dt = datetime.fromtimestamp(at_ts, tz=timezone.utc)
+                    raw_usd = float(r["usd"] or 0.0)
+                    note = str(r["note"] or "")
+                    what = str(r["what"] or "")
+                    if "подписка" in note.lower() or raw_usd <= 0.0:
+                        eff_cost = 0.0
+                    elif what == "озвучка":
+                        row_rate = (
+                            DEFAULT_NELEPI_LEGACY_TTS_USD_PER_1K
+                            if (
+                                voice_mtime is not None
+                                and at_ts < voice_mtime
+                                and abs(rec_rate - DEFAULT_NELEPI_LEGACY_TTS_USD_PER_1K) > 1e-6
+                            )
+                            else rec_rate
+                        )
+                        eff_cost = raw_usd * (unified_tts_usd_per_1k / row_rate) if row_rate > 0 else raw_usd
+                    else:
+                        eff_cost = raw_usd
+
+                    if chg_start_ts <= at_ts <= chg_end_ts:
+                        chg_events.append((dt, eff_cost))
+                    elif cal_start_ts <= at_ts < chg_start_ts:
+                        cal_sum += eff_cost
+        finally:
+            conn.close()
+    except Exception as exc:
+        out["spend_error"] = f"{type(exc).__name__}: {str(exc)[:100]}"
+        return out
+
+    chg_events.sort(key=lambda item: item[0])
+    running = 0.0
+    exhausted_dt: datetime | None = None
+    for ev_dt, ev_usd in chg_events:
+        if ev_usd <= 0.0:
+            continue
+        running += ev_usd
+        if exhausted_dt is None and budget_cap_usd > 0 and running >= budget_cap_usd - 1e-9:
+            exhausted_dt = ev_dt
+
+    out["spend_usd"] = round(running, 4)
+    out["calibration_spend_usd"] = round(cal_sum, 4)
+    out["budget_exhausted_at_utc"] = exhausted_dt
+    return out
+
+
+def chg_start_le_dt(dt: datetime, start_dt: datetime, end_dt: datetime) -> bool:
+    return start_dt <= dt <= end_dt
+
+
 def _dense_ranks(values: list[int]) -> list[int]:
     """Возвращает 1-based олимпийские ранги (при равенстве — одинаковый ранг, например [1, 1, 3])."""
     sorted_desc = sorted(values, reverse=True)
     return [sorted_desc.index(v) + 1 for v in values]
 
 
+def _subscriber_ranks_tol10(active: list[dict[str, Any]], tolerance: int = SUBSCRIBER_TIE_TOLERANCE) -> list[int]:
+    """1-based олимпийские ранги по приросту подписчиков: разница < 10 человек от лидера группы = одно место."""
+    if not active:
+        return []
+    order = sorted(
+        range(len(active)),
+        key=lambda i: (
+            int(active[i].get("subscribers_delta") or 0),
+            int(active[i].get("challenge_views") or 0),
+            int(active[i].get("median_views") or 0),
+        ),
+        reverse=True,
+    )
+    ranks = [0] * len(active)
+    anchor_val = int(active[order[0]].get("subscribers_delta") or 0)
+    anchor_rank = 1
+    ranks[order[0]] = 1
+    for pos in range(1, len(order)):
+        idx = order[pos]
+        val = int(active[idx].get("subscribers_delta") or 0)
+        if anchor_val - val < tolerance:
+            ranks[idx] = anchor_rank
+        else:
+            anchor_rank = pos + 1
+            anchor_val = val
+            ranks[idx] = anchor_rank
+    return ranks
+
+
 def _rank_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Сортирует активных участников по комбинированному рангу (подписчики + просмотры), тай-брейкер — медиана."""
+    """Расставляет места по сумме 3 рангов (просмотры + медиана 48ч+ + подписчики с допуском <10).
+    При равенстве суммы мест решают просмотры (challenge_views).
+    """
     active = [r for r in rows if r["status"] == "active" and (r["channel_id"] or r["handle"]) and not r.get("error")]
     inactive = [r for r in rows if r not in active]
 
     if active:
-        subs_vals = [int(r["subscribers_delta"]) for r in active]
-        views_vals = [int(r["effective_views_delta"]) for r in active]
-        r_subs = _dense_ranks(subs_vals)
+        views_vals = [int(r.get("challenge_views") or 0) for r in active]
+        median_vals = [int(r.get("median_views") or 0) for r in active]
         r_views = _dense_ranks(views_vals)
-        for r, rs, rv in zip(active, r_subs, r_views):
-            r["rank_subs"] = rs
+        r_median = _dense_ranks(median_vals)
+        r_subs = _subscriber_ranks_tol10(active, tolerance=SUBSCRIBER_TIE_TOLERANCE)
+        for r, rv, rm, rs in zip(active, r_views, r_median, r_subs):
             r["rank_views"] = rv
-            r["rank_sum"] = rs + rv
+            r["rank_median"] = rm
+            r["rank_subs"] = rs
+            r["rank_sum"] = rv + rm + rs
         active.sort(
             key=lambda r: (
-                -r["rank_sum"],
-                int(r["median_views"]),
-                int(r["effective_views_delta"]),
-                int(r["subscribers_delta"]),
+                -int(r["rank_sum"]),
+                int(r.get("challenge_views") or 0),
+                int(r.get("median_views") or 0),
+                int(r.get("subscribers_delta") or 0),
             ),
             reverse=True,
         )
@@ -179,6 +414,8 @@ def fetch_leaderboard_snapshot(
     started_dt = youtube_rss.parse_utc_datetime(cfg.get("started_at_utc")) or now
     cal_days = int(cfg.get("calibration_days") or 7)
     chg_days = int(cfg.get("challenge_days") or 30)
+    budget_cap_usd = float(cfg.get("monthly_budget_usd") or DEFAULT_MONTHLY_BUDGET_USD)
+    tts_rate = float(cfg.get("elevenlabs_usd_per_1k_chars") or DEFAULT_ELEVENLABS_USD_PER_1K_CHARS)
 
     chg_start_dt = youtube_rss.parse_utc_datetime(cfg.get("challenge_start_utc")) or (
         started_dt + timedelta(days=cal_days)
@@ -273,6 +510,17 @@ def fetch_leaderboard_snapshot(
         orig_subs = int(orig_base.get("subscribers") or 0)
         orig_views = int(orig_base.get("views") or 0)
 
+        cal_base_dt = youtube_rss.parse_utc_datetime(orig_base.get("recorded_at_utc")) or started_dt
+        spend_info = _read_spend_events(
+            p.get("spend_source") if isinstance(p.get("spend_source"), dict) else None,
+            challenge_start_dt=chg_start_dt,
+            challenge_end_dt=chg_end_dt,
+            calibration_start_dt=min(started_dt, cal_base_dt),
+            unified_tts_usd_per_1k=tts_rate,
+            budget_cap_usd=budget_cap_usd,
+        )
+        exhausted_dt: datetime | None = spend_info["budget_exhausted_at_utc"] if in_challenge else None
+
         row: dict[str, Any] = {
             "id": pid,
             "label": str(p.get("label") or ""),
@@ -290,15 +538,24 @@ def fetch_leaderboard_snapshot(
             "effective_views_delta": 0,
             "videos_total": base_vids,
             "challenge_videos": 0,
+            "over_budget_videos": 0,
             "challenge_views": 0,
             "median_views": 0,
+            "median_videos_48h": 0,
             "best_views": 0,
             "best_title": "",
             "er_pct": 0.0,
             "breaks_1k": 0,
             "breaks_10k": 0,
+            "spend_usd": spend_info["spend_usd"],
+            "calibration_spend_usd": spend_info["calibration_spend_usd"],
+            "budget_usd": budget_cap_usd,
+            "budget_exhausted_at_utc": exhausted_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if exhausted_dt else "",
+            "cost_per_video_usd": None,
+            "cpm_usd": None,
             "rank_subs": 0,
             "rank_views": 0,
+            "rank_median": 0,
             "rank_sum": 0,
             "error": fetch_errors.get(pid, ""),
         }
@@ -340,29 +597,49 @@ def fetch_leaderboard_snapshot(
                     api_key=api_key,
                     http_json=http_json,
                 )
-                ch_vids = []
+                ch_vids: list[tuple[dict[str, Any], datetime]] = []
+                over_budget_cnt = 0
                 for v in all_vids:
                     pdt = youtube_rss.parse_utc_datetime(v.get("published_at_utc"))
                     if pdt is None or pdt < window_start:
                         continue
                     if window_end is not None and pdt > window_end:
                         continue
-                    ch_vids.append(v)
+                    if exhausted_dt is not None and pdt > exhausted_dt:
+                        over_budget_cnt += 1
+                        continue
+                    ch_vids.append((v, pdt))
+
+                row["over_budget_videos"] = over_budget_cnt
                 row["challenge_videos"] = len(ch_vids)
                 if ch_vids:
-                    v_counts = [int(v.get("views") or 0) for v in ch_vids]
-                    l_sum = sum(int(v.get("likes") or 0) for v in ch_vids)
-                    c_sum = sum(int(v.get("comments") or 0) for v in ch_vids)
+                    v_counts = [int(v.get("views") or 0) for v, _ in ch_vids]
+                    mature_counts = [
+                        int(v.get("views") or 0)
+                        for v, pdt in ch_vids
+                        if (now - pdt) >= MEDIAN_MIN_AGE
+                    ]
+                    l_sum = sum(int(v.get("likes") or 0) for v, _ in ch_vids)
+                    c_sum = sum(int(v.get("comments") or 0) for v, _ in ch_vids)
                     v_sum = sum(v_counts)
                     row["challenge_views"] = v_sum
-                    row["median_views"] = int(round(statistics.median(v_counts)))
-                    best = max(ch_vids, key=lambda x: int(x.get("views") or 0))
-                    row["best_views"] = int(best.get("views") or 0)
-                    row["best_title"] = str(best.get("title") or "")[:60]
+                    row["median_videos_48h"] = len(mature_counts)
+                    row["median_views"] = int(round(statistics.median(mature_counts))) if mature_counts else 0
+                    best_v, _ = max(ch_vids, key=lambda item: int(item[0].get("views") or 0))
+                    row["best_views"] = int(best_v.get("views") or 0)
+                    row["best_title"] = str(best_v.get("title") or "")[:60]
                     row["er_pct"] = round(((l_sum + c_sum) / v_sum) * 100.0, 2) if v_sum > 0 else 0.0
                     row["breaks_1k"] = sum(1 for x in v_counts if x >= 1000)
                     row["breaks_10k"] = sum(1 for x in v_counts if x >= 10000)
-            row["effective_views_delta"] = max(int(row["challenge_views"]), int(row["views_delta"]))
+
+            # Пункт 6: строго challenge_views (без max(challenge_views, views_delta))
+            row["effective_views_delta"] = int(row["challenge_views"])
+
+            if in_challenge:
+                if row["challenge_videos"] > 0:
+                    row["cost_per_video_usd"] = round(float(row["spend_usd"]) / row["challenge_videos"], 2)
+                if row["challenge_views"] > 0:
+                    row["cpm_usd"] = round((float(row["spend_usd"]) / row["challenge_views"]) * 1000.0, 2)
         except Exception as exc:
             row["error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
         rows.append(row)
@@ -376,7 +653,7 @@ def fetch_leaderboard_snapshot(
         elapsed_chg = max(0.0, (now - chg_start_dt).total_seconds() / 86400.0)
         phase_lbl = f"Боевой месяц (день {min(chg_days, int(elapsed_chg) + 1)}/{chg_days}, срез 03.01)"
     else:
-        phase_lbl = f"Финал 30-дневного зачёта (03.01 – 02.02)"
+        phase_lbl = "Финал 30-дневного зачёта (03.01 – 02.02)"
 
     snap = {
         "challenge_name": cfg.get("challenge_name") or "Shorts AI Challenge",
@@ -389,7 +666,8 @@ def fetch_leaderboard_snapshot(
         "in_challenge": in_challenge,
         "frozen": False,
         "phase": phase_lbl,
-        "monthly_budget_usd": float(cfg.get("monthly_budget_usd") or 50.0),
+        "monthly_budget_usd": budget_cap_usd,
+        "elevenlabs_usd_per_1k_chars": tts_rate,
         "rows": rows,
     }
 
@@ -422,24 +700,39 @@ def fetch_leaderboard_snapshot(
     return snap
 
 
+def _fmt_usd_opt(val: float | None) -> str:
+    if val is None:
+        return "—"
+    return f"${val:.2f}"
+
+
 def format_leaderboard_html(snap: dict[str, Any]) -> str:
     medals = ["🥇", "🥈", "🥉"]
     in_chg = bool(snap.get("in_challenge"))
+    budget_cap = float(snap.get("monthly_budget_usd") or DEFAULT_MONTHLY_BUDGET_USD)
+    tts_rate = float(snap.get("elevenlabs_usd_per_1k_chars") or DEFAULT_ELEVENLABS_USD_PER_1K_CHARS)
     rows = list(snap.get("rows") or [])
-    active_rows = [r for r in rows if r.get("status") == "active" and (r.get("channel_id") or r.get("handle")) and not r.get("error")]
+    active_rows = [
+        r for r in rows
+        if r.get("status") == "active" and (r.get("channel_id") or r.get("handle")) and not r.get("error")
+    ]
 
     lines = [
         f"🏆 <b>{html.escape(str(snap.get('challenge_name') or 'Shorts AI Challenge'))}</b>",
-        f"📅 Этап: <b>{html.escape(str(snap.get('phase') or ''))}</b> · Бюджет: <code>${snap.get('monthly_budget_usd', 50):.0f}/мес</code>",
+        f"📅 Этап: <b>{html.escape(str(snap.get('phase') or ''))}</b> · Бюджет зачёта: <code>${budget_cap:.0f}</code>",
         f"⏱ Срез: <code>{html.escape(str(snap.get('captured_at_utc') or ''))}</code>",
     ]
 
     if active_rows:
-        top_subs = max(active_rows, key=lambda r: (int(r.get("subscribers_delta") or 0), int(r.get("effective_views_delta") or 0)))
-        top_views = max(active_rows, key=lambda r: (int(r.get("effective_views_delta") or 0), int(r.get("median_views") or 0)))
+        top_views = max(active_rows, key=lambda r: (int(r.get("challenge_views") or 0), int(r.get("median_views") or 0)))
+        top_med = max(active_rows, key=lambda r: (int(r.get("median_views") or 0), int(r.get("challenge_views") or 0)))
+        top_subs = max(active_rows, key=lambda r: (int(r.get("subscribers_delta") or 0), int(r.get("challenge_views") or 0)))
         lines.append(
-            f"📌 Лидеры: 👥 {top_subs['emoji']} <b>{html.escape(top_subs['label'])}</b> (+{top_subs['subscribers_delta']})"
-            f" · 👁 {top_views['emoji']} <b>{html.escape(top_views['label'])}</b> (+{int(top_views.get('effective_views_delta') or 0):,})".replace(",", " ")
+            (
+                f"📌 Лидеры: 👁 {top_views['emoji']} <b>{html.escape(top_views['label'])}</b> (+{int(top_views.get('challenge_views') or 0):,})"
+                f" · 📈 {top_med['emoji']} <b>{html.escape(top_med['label'])}</b> ({int(top_med.get('median_views') or 0):,})"
+                f" · 👥 {top_subs['emoji']} <b>{html.escape(top_subs['label'])}</b> (+{int(top_subs.get('subscribers_delta') or 0)})"
+            ).replace(",", " ")
         )
     lines.append("")
 
@@ -458,13 +751,61 @@ def format_leaderboard_html(snap: dict[str, Any]) -> str:
             lines.append("")
             continue
 
-        views_show = int(r.get("effective_views_delta") or max(int(r.get("challenge_views") or 0), int(r.get("views_delta") or 0)))
-        rank_tag = f" <i>[ранг: 👥#{r.get('rank_subs', '?')} + 👁#{r.get('rank_views', '?')}]</i>" if r.get("rank_subs") else ""
-        lines.append(f"{badge} {r['emoji']} <b>{lbl}</b>{handle}{rank_tag}")
-        lines.append(
-            f"   👥 Подписчики: <b>+{r['subscribers_delta']}</b> (всего {r['subscribers_total']})"
-            f" · 👁 Просмотры: <b>+{views_show:,}</b>".replace(",", " ")
+        views_show = int(r.get("challenge_views") or 0)
+        med_show = int(r.get("median_views") or 0)
+        med_cnt = int(r.get("median_videos_48h") or 0)
+        rank_tag = (
+            f" <i>[сумма: {r['rank_sum']} = 👁#{r.get('rank_views', '?')} + 📈#{r.get('rank_median', '?')} + 👥#{r.get('rank_subs', '?')}]</i>"
+            if r.get("rank_sum")
+            else ""
         )
+        lines.append(f"{badge} {r['emoji']} <b>{lbl}</b>{handle}{rank_tag}")
+
+        if r.get("challenge_videos", 0) > 0 and med_cnt == 0:
+            med_str = "<b>0</b> <i>(ждём 48ч)</i>"
+        elif med_cnt > 0:
+            med_str = f"<b>{med_show:,}</b> ({med_cnt} рол.)".replace(",", " ")
+        else:
+            med_str = "<b>0</b>"
+
+        lines.append(
+            (
+                f"   👁 Просмотры: <b>+{views_show:,}</b>"
+                f" · 📈 Медиана 48ч+: {med_str}"
+                f" · 👥 Подп.: <b>+{r['subscribers_delta']}</b> (всего {r['subscribers_total']})"
+            ).replace(",", " ")
+        )
+
+        spend_usd = float(r.get("spend_usd") or 0.0)
+        row_cap = float(r.get("budget_usd") or budget_cap)
+        cpv_str = _fmt_usd_opt(r.get("cost_per_video_usd"))
+        cpm_str = _fmt_usd_opt(r.get("cpm_usd"))
+        over_cnt = int(r.get("over_budget_videos") or 0)
+        over_note = f" · ⛔ сверх бюджета: <b>{over_cnt}</b> рол." if over_cnt > 0 else ""
+
+        if in_chg:
+            lines.append(
+                f"   💰 Потрачено: <b>${spend_usd:.2f} / ${row_cap:.0f}</b>"
+                f" · ролик: <b>{cpv_str}</b>"
+                f" · 1k просм.: <b>{cpm_str}</b>{over_note}"
+            )
+        else:
+            cal_spend = float(r.get("calibration_spend_usd") or 0.0)
+            if cal_spend > 0:
+                cal_parts = [f"${cal_spend:.2f}"]
+                if r.get("challenge_videos", 0) > 0:
+                    cal_parts.append(f"${cal_spend / int(r['challenge_videos']):.2f}/рол.")
+                if views_show > 0:
+                    cal_parts.append(f"${(cal_spend / views_show) * 1000.0:.2f}/1k")
+                cal_note = f" <i>(калибровка: {' · '.join(cal_parts)})</i>"
+            else:
+                cal_note = ""
+            lines.append(
+                f"   💰 Зачёт с 03.01: <b>${spend_usd:.2f} / ${row_cap:.0f}</b>"
+                f" · ролик: <b>{cpv_str}</b>"
+                f" · 1k просм.: <b>{cpm_str}</b>{cal_note}"
+            )
+
         if in_chg:
             lines.append(
                 f"   📊 За всё время с 27.12: +{r.get('subscribers_since_dec27', 0)} подп. · +{int(r.get('views_since_dec27') or 0):,} просм.".replace(",", " ")
@@ -472,9 +813,8 @@ def format_leaderboard_html(snap: dict[str, Any]) -> str:
         if r["challenge_videos"] > 0:
             lines.append(
                 f"   🎬 Роликов: <b>{r['challenge_videos']}</b>"
-                f" · медиана <b>{r['median_views']:,}</b>"
                 f" · ER <b>{r['er_pct']:.2f}%</b>"
-                f" · 1k+: <b>{r['breaks_1k']}</b> · 10k+: <b>{r['breaks_10k']}</b>".replace(",", " ")
+                f" · 1k+: <b>{r['breaks_1k']}</b> · 10k+: <b>{r['breaks_10k']}</b>"
             )
             if r.get("best_title"):
                 lines.append(
@@ -484,22 +824,26 @@ def format_leaderboard_html(snap: dict[str, Any]) -> str:
             lines.append("   🎬 Роликов за период: <b>0</b> (ждём первый выпуск)")
         lines.append("")
 
+    rules_tail = (
+        f"Места: сумма 3 рангов (👁 просм. + 📈 медиана 48ч+ + 👥 подп., шаг &lt;10 = одно место); "
+        f"тай-брейкер — просмотры. Озвучка: ${tts_rate:.4f}/1k зн."
+    )
     if snap.get("frozen"):
         cap_start = snap.get("challenge_baseline_captured_at_utc") or snap.get("challenge_start_utc")
         cap_end = snap.get("challenge_final_captured_at_utc") or snap.get("challenge_end_utc")
         lines.append(
             f"<i>🏁 Итоги 30-дневного зачёта заморожены ({html.escape(str(cap_start))} → {html.escape(str(cap_end))}). "
-            "Места: сумма рангов (👥 + 👁), тай-брейкер — медиана.</i>"
+            f"{rules_tail}</i>"
         )
     elif in_chg:
         cap = snap.get("challenge_baseline_captured_at_utc") or snap.get("challenge_start_utc")
         lines.append(
             f"<i>Боевой зачёт 30 дней с 03.01 00:00 МСК (срез: {html.escape(str(cap))}; заморозка 02.02 00:00 МСК). "
-            "Места: сумма рангов (👥 + 👁), тай-брейкер — медиана. Обновить: /leaderboard</i>"
+            f"{rules_tail} Обновить: /leaderboard</i>"
         )
     else:
         lines.append(
-            "<i>Калибровка с 27.12.2026; 03.01 в 00:00 МСК срез боевого 30-дневного зачёта зафиксируется автоматически. "
-            "Места: сумма рангов (👥 + 👁), тай-брейкер — медиана. Обновить: /leaderboard</i>"
+            f"<i>Калибровка с 27.12.2026; 03.01 в 00:00 МСК срез боевого 30-дневного зачёта зафиксируется автоматически. "
+            f"{rules_tail} Обновить: /leaderboard</i>"
         )
     return "\n".join(lines).strip()
