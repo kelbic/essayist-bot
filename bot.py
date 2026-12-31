@@ -1623,6 +1623,14 @@ VIDEO_PITCH_FREQ_CHOICES = (8, 12, 24)
 _MSK_TZ = timezone(timedelta(hours=3))
 _CLAIM_STATUS_LINE_RE = re.compile(r"CLAIM_STATUS\s*:\s*(confirmed|author_only|disputed)", re.I)
 
+PITCH_REJECT_REASONS: dict[str, tuple[str, str]] = {
+    "no_hero": ("✖ Нет героя / скучно", "нет героя или поступка, скучно"),
+    "dry_rel": ("✖ Сухой релиз", "сухой корпоративный/техно-релиз без истории"),
+    "weak_fact": ("✖ Байт / мало фактов", "пустой кликбейт или мало фактов"),
+    "dup": ("✖ Уже было", "дубль / уже выходило"),
+    "offtopic": ("✖ Мимо темы", "не тема канала / офтоп"),
+}
+
 
 def _parse_pitch_slots_msk(raw: str | None) -> list[tuple[int, int]]:
     s = str(raw or "").strip().lower()
@@ -1750,11 +1758,13 @@ def _format_video_pitch_digest_card(
 
     if active_jid:
         head_lines.append(
-            f"👇 Ниже карточка <b>Шага 1 (Видео #{active_jid} · 🎨 Мульт · 6 сцен)</b> — "
+            f"👇 Ниже карточка <b>Шага 1 (Видео #{active_jid} · 🎨 Мульт · 4–6 сцен)</b> — "
             f"отредактируй ответом, привяжи 📎 медиа или запускай в сборку."
         )
     else:
-        head_lines.append("\n✖ Текущий сюжет отклонён. Можешь выбрать другой номер из дайджеста ниже:")
+        rej_note = str(batch.get("_reject_reason_label") or "").strip()
+        rej_tail = f" (<i>{html.escape(rej_note)}</i>)" if rej_note else ""
+        head_lines.append(f"\n✖ Текущий сюжет отклонён{rej_tail}. Можешь выбрать другой номер из дайджеста ниже:")
 
     switch_btns: list[InlineKeyboardButton] = []
     for idx in range(len(items)):
@@ -1770,11 +1780,19 @@ def _format_video_pitch_digest_card(
     if switch_btns:
         for i in range(0, len(switch_btns), 3):
             kb_rows.append(switch_btns[i : i + 3])
-    bottom_row: list[InlineKeyboardButton] = []
     if active_jid:
-        bottom_row.append(InlineKeyboardButton(text=f"✖ Отклонить №{sel_idx + 1}", callback_data=f"vpitch:rej:{bid}"))
-    bottom_row.append(InlineKeyboardButton(text="⚙️ Питчер 12ч", callback_data="vpitch:panel"))
-    kb_rows.append(bottom_row)
+        rej_codes = list(PITCH_REJECT_REASONS.items())
+        for i in range(0, len(rej_codes), 2):
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=btn_lbl,
+                        callback_data=f"vpitch:rej:{bid}:{r_code}",
+                    )
+                    for r_code, (btn_lbl, _desc) in rej_codes[i : i + 2]
+                ]
+            )
+    kb_rows.append([InlineKeyboardButton(text="⚙️ Питчер 12ч", callback_data="vpitch:panel")])
     return "\n".join(head_lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
@@ -1852,8 +1870,10 @@ async def _pitch_launch_selected_item(
         else:
             osint_status = "empty"
 
-        # Если при автовыборе №1 веб-поиск обнаружил опровержение (disputed), автоматически поднимаем №2
-        if auto_skip_disputed and claim_status == "disputed" and idx == 0 and len(items) >= 2:
+        # Если при автовыборе веб-поиск обнаружил опровержение (disputed):
+        # - поднимаем следующую карточку (idx + 1);
+        # - если все карточки в батче опровергнуты — не создаём черновик по фейку!
+        if auto_skip_disputed and claim_status == "disputed":
             await st.record_video_pitch_decision(
                 batch_id=batch_id,
                 event_key=str(chosen.get("event_key") or ""),
@@ -1861,14 +1881,18 @@ async def _pitch_launch_selected_item(
                 tweet_id=str(chosen.get("tweet_id") or ""),
                 author=str(chosen.get("author") or ""),
                 url=str(chosen.get("url") or ""),
+                reason="auto_osint_disputed",
+                headline=str(chosen.get("headline_ru") or chosen.get("text") or ""),
             )
+            if idx + 1 >= len(items):
+                return {"ok": False, "reason": "all_disputed", "batch_id": batch_id}
             disputed_author = html.escape(str(chosen.get("author") or "source"))
             res_second = await _pitch_launch_selected_item(
                 bot,
                 chat_id=chat_id,
                 batch_id=batch_id,
-                pick_idx=1,
-                auto_skip_disputed=False,
+                pick_idx=idx + 1,
+                auto_skip_disputed=True,
                 unfurl_fn=unfurl_fn,
                 enrich_fn=enrich_fn,
                 start_script=start_script,
@@ -1879,7 +1903,7 @@ async def _pitch_launch_selected_item(
                 if b2 and b2.get("digest_msg_id"):
                     txt2, kb2 = _format_video_pitch_digest_card(
                         b2,
-                        note=f"⚠️ <i>Сюжет №1 (@{disputed_author}) отложен после авто-OSINT (<code>disputed</code>) → выбран №2.</i>",
+                        note=f"⚠️ <i>Сюжет №{idx + 1} (@{disputed_author}) отложен после авто-OSINT (<code>disputed</code>) → выбран №{int(b2.get('selected_idx') or (idx + 1)) + 1}.</i>",
                     )
                     try:
                         await bot.edit_message_text(
@@ -1908,6 +1932,7 @@ async def _pitch_launch_selected_item(
         )
     overrides = {
         "target_scenes": "6",
+        "prose_flexible_scenes": "1",
         "visual_style": "cartoon",
         "topic_claim_status": claim_status or "confirmed",
         "__pitch_batch_id": str(batch_id),
@@ -1916,11 +1941,13 @@ async def _pitch_launch_selected_item(
         "__pitch_tweet_id": str(chosen.get("tweet_id") or ""),
         "__pitch_author": str(chosen.get("author") or ""),
         "__pitch_url": str(chosen.get("url") or ""),
+        "__pitch_headline": str(chosen.get("headline_ru") or chosen.get("text") or "")[:220],
     }
     await st.update_video_job(
         jid,
         work_dir=str(wd),
         theme="cartoon",
+        prompt_version="v5_prose_first",
         job_overrides_json=json.dumps(overrides, ensure_ascii=False),
     )
     await st.update_video_pitch_batch(
@@ -1936,6 +1963,7 @@ async def _pitch_launch_selected_item(
         tweet_id=str(chosen.get("tweet_id") or ""),
         author=str(chosen.get("author") or ""),
         url=str(chosen.get("url") or ""),
+        headline=str(chosen.get("headline_ru") or chosen.get("text") or ""),
         job_id=jid,
     )
 
@@ -1972,6 +2000,54 @@ async def _pitch_launch_selected_item(
     }
 
 
+def _fetch_pitcher_only_x_items_sync(handles: list[str], *, max_age_hours: float = 36.0) -> list[dict]:
+    """Читает свежие посты отдельного списка X-авторов питчера ($0 XGuestClient -> FxTwitter, НЕ трогая twidgest.db Канала #6)."""
+    if not handles:
+        return []
+    import sys as _sys
+
+    tw_root = str(video_flow.TWIDGEST_ROOT)
+    if tw_root not in _sys.path:
+        _sys.path.insert(0, tw_root)
+    from core import free_radar_ingest as fri  # type: ignore[import-not-found]
+
+    clean_handles = fri.parse_x_accounts(handles)
+    if not clean_handles:
+        return []
+    raw_items = fri.fetch_x_account_items(clean_handles, max_age_hours=max_age_hours)
+    out: list[dict] = []
+    for it in raw_items:
+        tid = it.make_tweet_id()
+        if not tid:
+            continue
+        out.append(
+            {
+                "tweet_id": tid,
+                "author": it.author[:32],
+                "text": it.text,
+                "url": it.url,
+                "likes": int(it.likes),
+                "retweets": int(it.retweets),
+                "media_url": it.primary_media_url(),
+                "media_json": json.dumps(it.media_items, ensure_ascii=False) if it.media_items else None,
+                "urls_json": json.dumps(it.external_urls, ensure_ascii=False) if it.external_urls else None,
+                "quoted_json": it.quoted_json,
+                "video_evidence_score": 8 if it.best_mp4_url else (4 if it.image_urls else 2),
+                "tweet_created_at": it.published_at_utc.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        )
+    return out
+
+
+async def _sync_pitcher_only_authors_once(max_age_hours: float = 36.0) -> int:
+    src_rows = await st.list_video_pitch_sources(enabled_only=True)
+    handles = [str(r.get("handle") or "").strip() for r in src_rows if r.get("handle")]
+    if not handles:
+        return 0
+    fetched = await asyncio.to_thread(_fetch_pitcher_only_x_items_sync, handles, max_age_hours=max_age_hours)
+    return await st.ingest_video_pitch_posts(fetched)
+
+
 async def run_video_pitch_once(
     bot: Bot,
     *,
@@ -1986,16 +2062,20 @@ async def run_video_pitch_once(
     enrich_fn=None,
     start_script: bool = True,
 ) -> dict:
-    """P1-10: собирает 12ч дайджест по всей свежей ленте `twidgest.db`, запускает авто-OSINT при необходимости и выдаёт карточку Шага 1."""
+    """P1-10: собирает 12ч дайджест по ленте `twidgest.db` + отдельному пулу X-авторов питчера, запускает авто-OSINT и выдаёт карточку Шага 1."""
     target_chat = int(chat_id or ADMIN)
     raw_ch = await st.get_setting("video_pitch_channel_id", str(DEFAULT_VIDEO_PITCH_CHANNEL_ID))
     eff_ch = int(channel_id) if channel_id is not None else (int(raw_ch) if str(raw_ch).isdigit() else DEFAULT_VIDEO_PITCH_CHANNEL_ID)
 
     if run_free_radar and not os.environ.get("PYTEST_CURRENT_TEST"):
         try:
-            await asyncio.to_thread(_run_free_radar_sync, TWIDGEST_DB, eff_ch)
+            await asyncio.to_thread(_run_free_radar_sync, max(18, int(lookback_hours)))
+        except Exception as exc_r:
+            log.warning("vpitch channel free radar refresh failed: %s", exc_r)
+        try:
+            await _sync_pitcher_only_authors_once(max_age_hours=max(24.0, float(lookback_hours) * 1.5))
         except Exception as exc:
-            log.debug("vpitch free_radar refresh skipped: %s", exc)
+            log.warning("vpitch pitcher-only X refresh failed: %s", exc)
 
     vpd = _load_video_pitch_module()
     pb = load_active_channel_playbook()
@@ -2021,7 +2101,6 @@ async def run_video_pitch_once(
         selected_idx=0,
         trigger_source=trigger_source,
     )
-    await st.set_setting("video_pitch_last_at", datetime.now(timezone.utc).isoformat())
     res = await _pitch_launch_selected_item(
         bot,
         chat_id=target_chat,
@@ -2032,6 +2111,19 @@ async def run_video_pitch_once(
         enrich_fn=enrich_fn,
         start_script=start_script,
     )
+    if res.get("ok") or res.get("reason") == "all_disputed":
+        # Исключаем ВСЕ показанные/проверенные карточки дайджеста (1..K), только когда запуск слота штатно завершился
+        for shown_it in digest["items"]:
+            await st.record_video_pitch_decision(
+                batch_id=batch_id,
+                event_key=str(shown_it.get("event_key") or ""),
+                decision="pitched",
+                tweet_id=str(shown_it.get("tweet_id") or ""),
+                author=str(shown_it.get("author") or ""),
+                url=str(shown_it.get("url") or ""),
+                headline=str(shown_it.get("headline_ru") or shown_it.get("text") or ""),
+            )
+        await st.set_setting("video_pitch_last_at", datetime.now(timezone.utc).isoformat())
     return {**res, "pool_size": digest.get("pool_size", 0), "ranked_by": digest.get("ranked_by")}
 
 
@@ -2048,6 +2140,10 @@ async def _format_vpitch_panel(note: str = "") -> tuple[str, InlineKeyboardMarku
     stats = await st.get_video_pitch_stats()
     dec = stats["decisions"]
 
+    pitch_sources = await st.list_video_pitch_sources(enabled_only=True)
+    src_handles = [f"<code>@{html.escape(str(r['handle']))}</code>" for r in pitch_sources[:14]]
+    more_src = f" (+{len(pitch_sources) - 14})" if len(pitch_sources) > 14 else ""
+
     sched_lbl = f"слоты: <b>{html.escape(_format_pitch_slots_label(slots))}</b>" if slots else f"интервал: <b>каждые {hrs}ч</b>"
     lines = [
         "🎬 <b>Видео-Питчер (Дайджест БД → Авто-OSINT → Шаг 1)</b>",
@@ -2055,6 +2151,9 @@ async def _format_vpitch_panel(note: str = "") -> tuple[str, InlineKeyboardMarku
         f"• Последний питч: <code>{html.escape(last_at[:19].replace('T', ' ') + ' UTC') if last_at else 'ещё не запускался'}</code>",
         f"• Собрано дайджестов: <b>{stats['batches_count']}</b> · Golden Set решений: "
         f"✅ в работу <b>{dec['accepted']}</b> · 🔄 смена сюжета <b>{dec['switched']}</b> · ✖ отклонено <b>{dec['rejected']}</b>",
+        f"• Авторы только для питчера (вне ленты #{ch_id}, <b>{len(pitch_sources)}</b>): "
+        + (", ".join(src_handles) + more_src if src_handles else "нет")
+        + "\n  <i>Новые X-авторы добавляются автоматически по твоим ссылкам (или <code>/vpitch add @handle</code> / <code>del @handle</code>).</i>",
     ]
     try:
         vpd = _load_video_pitch_module()
@@ -2125,7 +2224,27 @@ async def _format_vpitch_panel(note: str = "") -> tuple[str, InlineKeyboardMarku
 async def cmd_vpitch(message: Message, command: CommandObject) -> None:
     if not _is_admin(message.from_user.id):
         return
-    arg = (command.args or "").strip().lower()
+    raw_arg = (command.args or "").strip()
+    arg = raw_arg.lower()
+    if arg.startswith(("add ", "+")):
+        raw_h = raw_arg.split(None, 1)[1] if " " in raw_arg else raw_arg[1:]
+        extracted = store.extract_x_author_handles_from_text(raw_h)
+        h_clean = extracted[0][0] if extracted else raw_h.strip().lstrip("@")
+        src_u = extracted[0][1] if extracted else ""
+        added = await st.upsert_video_pitch_source(h_clean, added_by="manual_cmd", source_url=src_u, enabled=True)
+        note_s = f"✅ Автор <code>@{html.escape(h_clean)}</code> добавлен в пул питчера (лента Канала #6 не затронута)." if added else f"ℹ️ <code>@{html.escape(h_clean)}</code> уже активен или имя некорректно."
+        txt, kb = await _format_vpitch_panel(note_s)
+        await message.answer(txt, parse_mode="HTML", reply_markup=kb)
+        return
+    if arg.startswith(("del ", "rm ", "-")):
+        raw_h = raw_arg.split(None, 1)[1] if " " in raw_arg else raw_arg[1:]
+        extracted_del = store.extract_x_author_handles_from_text(raw_h)
+        h_clean = extracted_del[0][0] if extracted_del else raw_h.strip().lstrip("@")
+        removed = await st.upsert_video_pitch_source(h_clean, added_by="manual_cmd", enabled=False)
+        note_s = f"🗑 Автор <code>@{html.escape(h_clean)}</code> отключён в пуле питчера." if removed else f"⚠️ Не нашёл <code>@{html.escape(h_clean)}</code>."
+        txt, kb = await _format_vpitch_panel(note_s)
+        await message.answer(txt, parse_mode="HTML", reply_markup=kb)
+        return
     if arg in ("now", "run", "go"):
         wait_msg = await message.answer("📡 Собираю 12ч дайджест по БД, проверяю OSINT и готовлю сценарий Шага 1…")
         res = await run_video_pitch_once(message.bot, chat_id=message.chat.id, trigger_source="manual")
@@ -2204,6 +2323,10 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
 
     if act == "rej" and len(parts) >= 3 and parts[2].isdigit():
         bid = int(parts[2])
+        reason_code = parts[3].strip().lower() if len(parts) >= 4 else ""
+        reason_pair = PITCH_REJECT_REASONS.get(reason_code)
+        reason_text = reason_pair[1] if reason_pair else ("manual_reject" if not reason_code else reason_code)
+        reason_ui = reason_pair[0].removeprefix("✖ ").strip() if reason_pair else ""
         batch = await st.get_video_pitch_batch(bid)
         if not batch:
             await cq.answer("Дайджест не найден", show_alert=True)
@@ -2220,9 +2343,10 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
                 if old_u and vctx is not None:
                     await vctx.runner.stop(old_u)
                 if prev_job.card_msg_id:
+                    rsn_tail = f" ({html.escape(reason_ui)})" if reason_ui else ""
                     try:
                         await cq.bot.edit_message_text(
-                            f"✖ Питч <b>#{prev_job.id}</b> отклонён (сюжет запомнен и больше не всплывёт).",
+                            f"✖ Питч <b>#{prev_job.id}</b> отклонён{rsn_tail} — причина запомнена для обучения питчера.",
                             chat_id=chat_id,
                             message_id=int(prev_job.card_msg_id),
                             parse_mode="HTML",
@@ -2238,14 +2362,41 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
                 tweet_id=str(it.get("tweet_id") or ""),
                 author=str(it.get("author") or ""),
                 url=str(it.get("url") or ""),
+                reason=reason_text,
+                headline=str(it.get("headline_ru") or it.get("text") or ""),
                 job_id=int(active_jid) if active_jid else None,
             )
         await st.update_video_pitch_batch(bid, active_job_id=None)
-        await cq.answer("Сюжет отклонён")
+        await cq.answer(f"Отклонено: {reason_ui}" if reason_ui else "Сюжет отклонён")
         b_after = await st.get_video_pitch_batch(bid)
         if b_after and cq.message:
+            if reason_ui:
+                b_after["_reject_reason_label"] = reason_ui
             txt, kb = _format_video_pitch_digest_card(b_after)
             await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb, disable_web_page_preview=True)
+        return
+
+    if act == "jreason" and len(parts) >= 4 and parts[2].isdigit():
+        jid_r = int(parts[2])
+        r_code = parts[3].strip().lower()
+        r_pair = PITCH_REJECT_REASONS.get(r_code)
+        if not r_pair:
+            await cq.answer("Неизвестная причина")
+            return
+        updated_ok = await st.update_video_pitch_decision_reason(job_id=jid_r, reason=r_pair[1])
+        lbl_clean = r_pair[0].removeprefix("✖ ").strip()
+        if not updated_ok:
+            await cq.answer("Решение по этой задаче уже удалено или не найдено", show_alert=True)
+            return
+        await cq.answer(f"Запомнил: {lbl_clean}")
+        if cq.message:
+            try:
+                await cq.message.edit_text(
+                    f"✖ Задача <b>#{jid_r}</b> отменена (причина для питчера: <i>{html.escape(lbl_clean)}</i>).",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
         return
 
     if act == "pick" and len(parts) >= 4 and parts[2].isdigit() and parts[3].isdigit():
@@ -2285,6 +2436,7 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
                 tweet_id=str(pit.get("tweet_id") or ""),
                 author=str(pit.get("author") or ""),
                 url=str(pit.get("url") or ""),
+                headline=str(pit.get("headline_ru") or pit.get("text") or ""),
                 job_id=int(prev_jid) if prev_jid else None,
             )
         await cq.answer(f"Собираю сценарий по сюжету №{new_idx + 1}…")
@@ -2338,6 +2490,7 @@ async def video_pitch_loop(bot: Bot) -> None:
                                 trigger_source=f"auto_slot_{due_slot_key}" if due_slot_key else "auto_12h",
                             )
                             if res.get("ok"):
+                                await st.set_setting("video_pitch_llm_fail_count", "0")
                                 if due_slot_key:
                                     await st.set_setting("video_pitch_last_slot_msk", due_slot_key)
                                 log.info(
@@ -2348,6 +2501,30 @@ async def video_pitch_loop(bot: Bot) -> None:
                                     res.get("pool_size"),
                                     res.get("osint_status"),
                                 )
+                            else:
+                                fail_reason = str(res.get("reason") or "empty_pool")
+                                if fail_reason == "llm_unavailable":
+                                    fc_raw = await st.get_setting("video_pitch_llm_fail_count", "0")
+                                    fc = (int(fc_raw) if str(fc_raw).isdigit() else 0) + 1
+                                    if fc < 2:
+                                        await st.set_setting("video_pitch_llm_fail_count", str(fc))
+                                        log.warning("video_pitch_loop: transient llm_unavailable (attempt %d/2), will retry next tick", fc)
+                                    else:
+                                        await st.set_setting("video_pitch_llm_fail_count", "0")
+                                        await st.set_setting("video_pitch_last_at", datetime.now(timezone.utc).isoformat())
+                                        if due_slot_key:
+                                            await st.set_setting("video_pitch_last_slot_msk", due_slot_key)
+                                        log.warning("video_pitch_loop: skipped slot=%s after 2 llm_unavailable attempts", due_slot_key or "interval")
+                                else:
+                                    await st.set_setting("video_pitch_llm_fail_count", "0")
+                                    await st.set_setting("video_pitch_last_at", datetime.now(timezone.utc).isoformat())
+                                    if due_slot_key and fail_reason in ("no_strong_topics", "empty_pool", "all_disputed"):
+                                        await st.set_setting("video_pitch_last_slot_msk", due_slot_key)
+                                    log.info(
+                                        "video_pitch_loop: skipped slot=%s (reason=%s)",
+                                        due_slot_key or "interval",
+                                        fail_reason,
+                                    )
         except Exception as exc:
             log.warning("video_pitch_loop tick error: %s", exc)
         await asyncio.sleep(VIDEO_PITCH_TICK_SECONDS)

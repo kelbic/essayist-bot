@@ -262,7 +262,7 @@ async def test_backfill_initial_scripts_from_disk_survives_gc_and_feeds_contour2
     """
     st = store.Store(str(tmp_path / "contour2.db"))
     await st.init()
-    for idx in (1, 2):
+    for idx in (1, 2, 3):
         wd = tmp_path / f"job_c2_{idx}"
         wd.mkdir()
         init_sc = {
@@ -286,14 +286,14 @@ async def test_backfill_initial_scripts_from_disk_survives_gc_and_feeds_contour2
         await st.update_video_job(jid, state="done", theme="cartoon_35mm", script_json=json.dumps(final_sc, ensure_ascii=False))
 
     backfilled = await st.backfill_initial_scripts_from_disk()
-    assert backfilled == 2
+    assert backfilled == 3
 
     # Симулируем очистку `res_script_1.json` сборщиком мусора — пара `initial_script` + `final_script` остаётся в БД!
-    for idx in (1, 2):
+    for idx in (1, 2, 3):
         (tmp_path / f"job_c2_{idx}" / "res_script_1.json").unlink()
 
     edited_rows = await st.list_author_edited_jobs_for_loop()
-    assert len(edited_rows) == 2
+    assert len(edited_rows) == 3
     assert "Штекер кабеля" in edited_rows[0]["initial_script"]["beats"][0]["visual"]
     assert "Лабиринт в разрезе" in edited_rows[0]["final_script"]["beats"][0]["visual"]
 

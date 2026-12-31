@@ -1588,7 +1588,7 @@ async def test_choose_lang_ru_en_flow_and_scene_beat_direct_editing(tmp_path: Pa
     assert runner.launches == []  # $0.00 и 0 вызовов LLM до выбора длины ролика!
     len_kb = edited[-1][1]
     len_cbs = [b.callback_data for row in len_kb.inline_keyboard for b in row]
-    assert len_cbs == ["vid:len:1:4", "vid:len:1:6", "vid:back_lang:1", "vid:cancel:1"]
+    assert len_cbs == ["vid:len:1:4", "vid:len:1:5", "vid:len:1:6", "vid:back_lang:1", "vid:cancel:1"]
 
     # Кнопка «⬅️ Назад» на выборе длины возвращает `choose_lang`, затем снова выбираем EN и `⚡ ~22с (4 сцены)` (`vid:len:1:4`)
     await cb_handler(_FakeCQ("vid:back_lang:1"))
@@ -3010,13 +3010,14 @@ async def test_sticky_user_prefs_gi14n_default_and_story6_format_switch(tmp_path
     assert script_payloads[-1]["n_scenes"] == 4
     assert script_payloads[-1]["prompt_version"] == "v3_director"
 
-    # На карточке Шага 1 есть переключатель `[✅ ⚡ ~20с (4 сц.) | 📖 ~33с (6 сц.)]`
+    # На карточке Шага 1 есть переключатель `[✅ ⚡ 4 сц. | 📐 5 сц. | 📖 6 сц.]` (4–6 сцен)
     j1 = await st.get_video_job(1)
     assert j1 is not None and j1.state == "script_edit"
     kb1 = vf._kb_script_edit(1, script=j1.script_dict())
     btn_map1 = {b.callback_data: b.text for row in kb1.inline_keyboard for b in row}
-    assert btn_map1["vid:scenes:1:4"].startswith("✅ ") and "⚡ ~20с (4 сц.)" in btn_map1["vid:scenes:1:4"]
-    assert "📖 ~33с (6 сц.)" in btn_map1["vid:scenes:1:6"]
+    assert btn_map1["vid:scenes:1:4"].startswith("✅ ") and "⚡ 4 сц." in btn_map1["vid:scenes:1:4"]
+    assert "📐 5 сц." in btn_map1["vid:scenes:1:5"]
+    assert "📖 6 сц." in btn_map1["vid:scenes:1:6"]
 
     # 2. Переключение на `📖 ~33с (6 сц.)` на Шаге 1 перегенерирует сценарий в 6 сценах на `v3_story6_arc` ($0 медиа)
     await cb_handler(_cq("vid:scenes:1:6", GI_UID, "Gi14n"))
@@ -3313,6 +3314,133 @@ async def test_post_render_voice_swap_and_density_hint_card(tmp_path: Path, monk
     assert last_msg_kb is not None
     rb_cbs = [b.callback_data for row in last_msg_kb.inline_keyboard for b in row]
     assert any(c.startswith(f"vid:swapvoice:{jid}:sister_female:") for c in rb_cbs)
+
+
+@pytest.mark.asyncio
+async def test_flexible_4_to_6_scenes_switching_keeps_v5_and_extracts_text_link_x_authors(tmp_path: Path) -> None:
+    """Проверяет П.4 и П.10 после ревью Claude Opus:
+    1) Переключение `4 -> 6 -> 5 -> auto` на задаче `v5_prose_first` реально меняет `n_scenes` в запросе к воркеру
+       (старый `beats` из 4 сцен не зажимает `n_scenes=4` при переходе на `6`!) и НЕ сбрасывает 4 сцены в legacy `v3`.
+    2) Скрытая гиперссылка (`text_link` entity) на X автоматически добавляет автора в пул питчера,
+       а ложные домены вроде `dropbox.com` игнорируются.
+    """
+    st = store.Store(str(tmp_path / "flex_scenes.db"))
+    await st.init()
+    bot = FakeBot()
+    script_reqs: list[dict] = []
+
+    def _on_launch(kw: dict):
+        req = dict(kw["request_payload"])
+        script_reqs.append(req)
+        n_ret = int(req.get("n_scenes") or 5)
+        return {
+            "ok": True,
+            "step": "script",
+            "script": {
+                "lang": "ru",
+                "theme": "cartoon",
+                "prompt_version": req.get("prompt_version") or "v5_prose_first",
+                "target_scenes": n_ret,
+                "voiceover_ru": " ".join(f"Строка номер {i}." for i in range(1, n_ret + 1)),
+                "hud_title": "ТЕСТ 4-6",
+                "beats": [{"index": i, "title": f"С{i}", "visual": f"Кадр {i}"} for i in range(1, n_ret + 1)],
+            },
+        }
+
+    runner = FakeRunner(_on_launch)
+    ctx = vf.VideoFlowContext(
+        st=st,
+        admin_id=ADMIN_ID,
+        list_channels_cb=AsyncMock(return_value=[]),
+        run_essay_cb=AsyncMock(),
+        runner=runner,
+        jobs_dir=tmp_path / "jobs_flex",
+        use_opus=False,
+    )
+    router = vf.create_video_router(ctx)
+    cb_handler = router.callback_query.handlers[0].callback
+
+    # Скрытая text_link ссылка на X + ложный домен dropbox.com в одном сообщении `/v`
+    m_ent = make_message(bot, text="/v Посмотри разбор и зеркало https://dropbox.com/foo/status/123", mid=501)
+    m_ent.entities = [SimpleNamespace(type="text_link", url="https://x.com/EntityOnlyLab/status/9876543210")]
+    await ctx.handle_grouped_input([m_ent])
+    await _drain_bg()
+
+    handles = {s["handle_lower"] for s in await st.list_video_pitch_sources(enabled_only=True)}
+    assert "entityonlylab" in handles
+    assert "foo" not in handles
+
+    j1 = await st.get_video_job(1)
+    assert j1 is not None and j1.state == "script_edit"
+    # Переводим задачу на `v5_prose_first` + `prose_flexible_scenes=1` (как у питчера и новых задач cartoon)
+    ov0 = j1.job_overrides()
+    ov0["prompt_version"] = "v5_prose_first"
+    ov0["prose_flexible_scenes"] = "1"
+    await st.update_video_job(1, job_overrides_json=json.dumps(ov0, ensure_ascii=False))
+
+    class _CardMsg:
+        chat = SimpleNamespace(id=ADMIN_ID, type="private")
+        message_id = j1.card_msg_id or 700
+        photo = None
+        audio = None
+        video = None
+        async def edit_text(self, *a, **kw): pass
+        async def edit_reply_markup(self, *a, **kw): pass
+
+    for choice, exp_n in (("6", 6), ("4", 4), ("5", 5), ("auto", None)):
+        cq = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID, username="admin"),
+            data=f"vid:scenes:1:{choice}",
+            message=_CardMsg(),
+            bot=bot,
+            answer=AsyncMock(),
+        )
+        await cb_handler(cq)
+        await _drain_bg()
+        last_req = script_reqs[-1]
+        assert last_req.get("n_scenes") == exp_n, f"choice={choice} expected n_scenes={exp_n}, got {last_req.get('n_scenes')}"
+        assert last_req.get("prompt_version") == "v5_prose_first"
+
+    # Проверяем, что выбор `vid:len:<id>:4` и `vid:len:<id>:5` на карточке `choose_length` тоже ведёт в `v5_prose_first`
+    for idx_l, len_choice in enumerate((4, 5), start=2):
+        jid_l = await st.create_video_job(
+            user_id=ADMIN_ID,
+            source_text=f"Тест выбора длины {len_choice} сцен",
+            state="choose_length",
+            theme="cartoon",
+        )
+        cq_l = SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID, username="admin"),
+            data=f"vid:len:{jid_l}:{len_choice}",
+            message=_CardMsg(),
+            bot=bot,
+            answer=AsyncMock(),
+        )
+        await cb_handler(cq_l)
+        await _drain_bg()
+        assert script_reqs[-1]["n_scenes"] == len_choice
+        assert script_reqs[-1]["prompt_version"] == "v5_prose_first"
+
+    # `/vpitch del` (upsert enabled=False) для несуществующего автора честно возвращает False, а для активного — True
+    assert (await st.upsert_video_pitch_source("NeverExisted99", added_by="manual_cmd", enabled=False)) is False
+    assert (await st.upsert_video_pitch_source("EntityOnlyLab", added_by="manual_cmd", enabled=False)) is True
+
+    # Для EN или `three3d` выбор 4 сцен через `vid:len` откатывается на `v3_director`, а не на 6-сценный `v3_story6_arc`
+    jid_en4 = await st.create_video_job(user_id=ADMIN_ID, source_text="English 4-scene test", state="choose_length", lang="en", theme="cartoon")
+    await cb_handler(
+        SimpleNamespace(
+            from_user=SimpleNamespace(id=ADMIN_ID, username="admin"),
+            data=f"vid:len:{jid_en4}:4",
+            message=_CardMsg(),
+            bot=bot,
+            answer=AsyncMock(),
+        )
+    )
+    await _drain_bg()
+    assert script_reqs[-1]["n_scenes"] == 4
+    assert script_reqs[-1]["prompt_version"] == "v3_director"
+
+
 
 
 

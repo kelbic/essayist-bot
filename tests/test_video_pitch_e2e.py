@@ -220,19 +220,91 @@ async def test_vpitch_auto_osint_disputed_guard_switch_and_reject_memory(tmp_pat
     jid_2 = batch_after_pick["active_job_id"]
     assert jid_2 != jid_1 and jid_2 in started_scripts
 
-    # HIL отклоняет Сюжет №3 (vpitch:rej:<batch_id>) -> он запоминается в video_pitch_decisions и больше не предлагается!
-    await bot_mod.cb_vpitch(_FakeCQ(f"vpitch:rej:{batch_id}"))
+    # HIL отклоняет Сюжет №3 с причиной «Сухой релиз» (vpitch:rej:<batch_id>:dry_rel) -> причина сохраняется!
+    await bot_mod.cb_vpitch(_FakeCQ(f"vpitch:rej:{batch_id}:dry_rel"))
     rej_job = await test_store.get_video_job(jid_2)
     assert rej_job.state == "cancelled"
 
     stats = await test_store.get_video_pitch_stats()
     assert stats["decisions"]["rejected"] == 1
     assert stats["decisions"]["switched"] >= 1
+    assert stats["decisions"]["pitched"] >= 1
 
-    # Следующий прогон видит, что сюжет #2003 отклонён ('rejected'), и больше не включает его в пул
+    # Проверяем, что причина отказа записана в БД и что 7 авторов питчера посеяны отдельно от ленты канала #6
+    seeded_sources = await test_store.list_video_pitch_sources(enabled_only=True)
+    seeded_handles = {s["handle_lower"] for s in seeded_sources}
+    for expected_h in ("shayesbullshi", "kkayabali", "decisionos", "jamieaa_again", "dexerto", "andrewcurran_", "tylerhe01"):
+        assert expected_h in seeded_handles
+
+    # Автодобавление нового X-автора по ссылке владельца (без мусорных /i/status/, без ложных доменов dropbox.com и без изменения twidgest.db)
+    added = await test_store.register_pitch_sources_from_text(
+        "Посмотри https://x.com/FreshHardLab/status/1999888777666 и https://x.com/i/status/123 и https://dropbox.com/user/status/555",
+        added_by="owner_link",
+    )
+    assert added == ["FreshHardLab"]
+    updated_handles = {s["handle_lower"] for s in await test_store.list_video_pitch_sources(enabled_only=True)}
+    assert "freshhardlab" in updated_handles and "user" not in updated_handles
+
+    # Отмена карточки Шага 1 + клик по кнопке причины `vpitch:jreason:<job_id>:no_hero` дополняет существующее решение без дубля!
+    jid_card = await test_store.create_video_job(user_id=265715923, source_text="Тест отмены питча", state="script_edit", theme="cartoon")
+    await test_store.update_video_job(
+        jid_card,
+        job_overrides_json=json.dumps(
+            {
+                "__pitch_batch_id": str(batch_id),
+                "__pitch_event_key": "tweet:2999",
+                "__pitch_tweet_id": "2999",
+                "__pitch_author": "OpenAI",
+                "__pitch_url": "https://x.com/OpenAI/status/2999",
+                "__pitch_headline": "Анонс SDK без героя",
+            },
+            ensure_ascii=False,
+        ),
+    )
+    await test_store.record_video_pitch_decision(
+        batch_id=batch_id,
+        event_key="tweet:2999",
+        decision="rejected",
+        tweet_id="2999",
+        author="OpenAI",
+        url="https://x.com/OpenAI/status/2999",
+        job_id=jid_card,
+        headline="Анонс SDK без героя",
+    )
+    await bot_mod.cb_vpitch(_FakeCQ(f"vpitch:jreason:{jid_card}:no_hero"))
+
+    # Следующий прогон исключает ВСЕ показанные в батче карточки (2001, 2002, 2003), а не только черновик!
     vpd = bot_mod._load_video_pitch_module()
     pool_next = vpd.collect_video_pitch_pool(tw_db, essayist_db=es_db, channel_id=6, now_utc="2026-12-25T11:30:00Z")
-    assert all(c["tweet_id"] != "2003" for c in pool_next)
+    assert pool_next == []
+    prof = vpd.learn_selector_profile(es_db)
+    assert any("сухой корпоративный/техно-релиз без истории" in ex for ex in prof["recent_rejected_examples"])
+    assert any("нет героя или поступка, скучно" in ex and "Анонс SDK без героя" in ex for ex in prof["recent_rejected_examples"])
+
+    # Если все карточки в батче получили `CLAIM_STATUS: disputed` от авто-OSINT — ни одной новой `video_job` не создаётся!
+    tw_disp = tmp_path / "tw_all_disp.db"
+    es_disp = tmp_path / "es_all_disp.db"
+    _seed_twidgest_db(tw_disp)
+    disp_store = store.Store(str(es_disp))
+    await disp_store.init()
+    monkeypatch.setattr(bot_mod, "st", disp_store)
+    monkeypatch.setattr(bot_mod, "TWIDGEST_DB", str(tw_disp))
+    monkeypatch.setattr(bot_mod, "ESSBOT_DB", str(es_disp))
+
+    async def all_disputed_enrich(_q: str):
+        return ("CLAIM_STATUS: disputed\n- Все слухи в этом батче опровергнуты.", 0.002, 200, 80)
+
+    res_disp = await bot_mod.run_video_pitch_once(
+        _FakeBot(),
+        chat_id=265715923,
+        channel_id=6,
+        run_free_radar=False,
+        use_llm=False,
+        unfurl_fn=fake_unfurl,
+        enrich_fn=all_disputed_enrich,
+    )
+    assert res_disp["ok"] is False and res_disp["reason"] == "all_disputed"
+    assert await disp_store.get_video_job(1) is None
 
 
 def test_video_pitch_fixed_msk_slots_0900_and_1830() -> None:

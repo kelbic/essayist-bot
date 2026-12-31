@@ -431,11 +431,94 @@ CREATE TABLE IF NOT EXISTS video_pitch_decisions (
     author     TEXT NOT NULL DEFAULT '',
     url        TEXT NOT NULL DEFAULT '',
     decision   TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    headline   TEXT NOT NULL DEFAULT '',
     job_id     INTEGER,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_vpitch_dec_event ON video_pitch_decisions(event_key, decision);
+CREATE TABLE IF NOT EXISTS video_pitch_sources (
+    handle_lower TEXT PRIMARY KEY,
+    handle       TEXT NOT NULL,
+    enabled      INTEGER NOT NULL DEFAULT 1,
+    added_by     TEXT NOT NULL DEFAULT 'seed',
+    source_url   TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_pitch_posts (
+    id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+    tweet_id             TEXT NOT NULL UNIQUE,
+    twitter_username     TEXT NOT NULL,
+    text                 TEXT NOT NULL,
+    url                  TEXT NOT NULL DEFAULT '',
+    likes                INTEGER NOT NULL DEFAULT 0,
+    retweets             INTEGER NOT NULL DEFAULT 0,
+    media_url            TEXT,
+    media_json           TEXT,
+    urls_json            TEXT,
+    quoted_json          TEXT,
+    video_evidence_score INTEGER NOT NULL DEFAULT 2,
+    queued_at            TEXT NOT NULL,
+    tweet_created_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_vpitch_posts_queued ON video_pitch_posts(queued_at);
 """
+
+DEFAULT_PITCHER_ONLY_HANDLES: tuple[str, ...] = (
+    "SHAyesbullshi",
+    "KKAYABALI",
+    "DecisionOS",
+    "JamieAA_Again",
+    "dexerto",
+    "AndrewCurran_",
+    "Tylerhe01",
+)
+_RESERVED_X_HANDLES = frozenset(
+    {
+        "i", "home", "explore", "search", "intent", "hashtag", "share",
+        "messages", "notifications", "settings", "compose", "status", "web", "tos", "privacy",
+    }
+)
+
+
+def extract_x_author_handles_from_text(text: str) -> list[tuple[str, str]]:
+    """Возвращает `[(handle, matched_url), ...]` только из прямых ссылок хостов `x.com` / `twitter.com` (отсекая query-параметры чужих доменов и знаки препинания в конце)."""
+    import urllib.parse
+
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    allowed_hosts = {"x.com", "twitter.com", "fxtwitter.com", "vxtwitter.com", "fixupx.com"}
+    for raw_tok in re.findall(
+        r"https?://[^\s<>\"')\]]+|(?<![A-Za-z0-9_.@/=&?%:-])(?:www\.|mobile\.)?(?:x|twitter|fxtwitter|vxtwitter|fixupx)\.com/[^\s<>\"')\]]+",
+        text or "",
+        flags=re.I,
+    ):
+        cleaned_u = raw_tok.rstrip(".,;:!?)>]}»\"'")
+        if not cleaned_u.lower().startswith(("http://", "https://")):
+            cleaned_u = "https://" + cleaned_u
+        try:
+            parsed = urllib.parse.urlsplit(cleaned_u)
+        except ValueError:
+            continue
+        host = (parsed.hostname or "").lower()
+        for pref in ("www.", "mobile."):
+            if host.startswith(pref):
+                host = host[len(pref) :]
+        if host not in allowed_hosts:
+            continue
+        segs = [s for s in (parsed.path or "").split("/") if s]
+        if not segs:
+            continue
+        h = segs[0].lstrip("@").strip()
+        low = h.lower()
+        if not h or not re.fullmatch(r"[A-Za-z0-9_]{1,15}", h) or low in _RESERVED_X_HANDLES:
+            continue
+        if len(segs) >= 2 and segs[1].lower() != "status":
+            continue
+        if low not in seen:
+            seen.add(low)
+            out.append((h, cleaned_u[:300]))
+    return out
 
 
 class Store:
@@ -542,6 +625,21 @@ class Store:
             if col not in pcols:
                 await db.execute(f"ALTER TABLE video_publications ADD COLUMN {col} {ctype}")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_video_pubs_yt_vid ON video_publications(youtube_video_id)")
+        cur_d = await db.execute("PRAGMA table_info(video_pitch_decisions)")
+        dcols = {r[1] for r in await cur_d.fetchall()}
+        for col, ctype in (
+            ("reason", "TEXT NOT NULL DEFAULT ''"),
+            ("headline", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col not in dcols:
+                await db.execute(f"ALTER TABLE video_pitch_decisions ADD COLUMN {col} {ctype}")
+        now_s = _now()
+        for seed_h in DEFAULT_PITCHER_ONLY_HANDLES:
+            await db.execute(
+                "INSERT OR IGNORE INTO video_pitch_sources(handle_lower, handle, enabled, added_by, source_url, created_at) "
+                "VALUES(?,?,1,'seed','',?)",
+                (seed_h.lower(), seed_h, now_s),
+            )
 
     async def create_draft(self, *, channel_id, tweet_id, tweet_text, author, niche,
                            target_chat_id, title, brief, draft, violations,
@@ -2382,6 +2480,8 @@ class Store:
         tweet_id: str = "",
         author: str = "",
         url: str = "",
+        reason: str = "",
+        headline: str = "",
         job_id: int | None = None,
     ) -> None:
         ek = str(event_key or "").strip()
@@ -2393,8 +2493,8 @@ class Store:
             await db.execute("PRAGMA busy_timeout=5000")
             await db.execute(
                 "INSERT INTO video_pitch_decisions("
-                "batch_id, event_key, tweet_id, author, url, decision, job_id, created_at"
-                ") VALUES(?,?,?,?,?,?,?,?)",
+                "batch_id, event_key, tweet_id, author, url, decision, reason, headline, job_id, created_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (
                     int(batch_id) if batch_id is not None else None,
                     ek,
@@ -2402,11 +2502,149 @@ class Store:
                     str(author or "").strip(),
                     str(url or "").strip(),
                     dec,
+                    str(reason or "").strip()[:160],
+                    str(headline or "").strip()[:240],
                     int(job_id) if job_id is not None else None,
                     now,
                 ),
             )
             await db.commit()
+
+    async def update_video_pitch_decision_reason(
+        self,
+        *,
+        event_key: str = "",
+        job_id: int | None = None,
+        reason: str,
+    ) -> bool:
+        rsn = str(reason or "").strip()[:160]
+        if not rsn:
+            return False
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            row = None
+            if event_key:
+                row = await (await db.execute(
+                    "SELECT id FROM video_pitch_decisions WHERE event_key=? AND decision='rejected' ORDER BY id DESC LIMIT 1",
+                    (str(event_key).strip(),),
+                )).fetchone()
+            if row is None and job_id is not None:
+                row = await (await db.execute(
+                    "SELECT id FROM video_pitch_decisions WHERE job_id=? AND decision='rejected' ORDER BY id DESC LIMIT 1",
+                    (int(job_id),),
+                )).fetchone()
+            if not row:
+                return False
+            await db.execute("UPDATE video_pitch_decisions SET reason=? WHERE id=?", (rsn, int(row[0])))
+            await db.commit()
+            return True
+
+    async def list_video_pitch_sources(self, *, enabled_only: bool = True) -> list[dict[str, Any]]:
+        where_sql = "WHERE enabled=1" if enabled_only else ""
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                f"SELECT handle_lower, handle, enabled, added_by, source_url, created_at "
+                f"FROM video_pitch_sources {where_sql} ORDER BY created_at ASC"
+            )).fetchall()
+        return [dict(r) for r in rows]
+
+    async def upsert_video_pitch_source(
+        self,
+        handle: str,
+        *,
+        added_by: str = "owner_link",
+        source_url: str = "",
+        enabled: bool = True,
+    ) -> bool:
+        clean = str(handle or "").strip().lstrip("@")
+        low = clean.lower()
+        if not clean or not re.fullmatch(r"[A-Za-z0-9_]{1,15}", clean) or low in _RESERVED_X_HANDLES:
+            return False
+        now = _now()
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            existing = await (await db.execute(
+                "SELECT enabled FROM video_pitch_sources WHERE handle_lower=?", (low,)
+            )).fetchone()
+            if existing is None:
+                if not enabled:
+                    return False
+                await db.execute(
+                    "INSERT INTO video_pitch_sources(handle_lower, handle, enabled, added_by, source_url, created_at) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (low, clean, 1 if enabled else 0, str(added_by or "owner_link")[:32], str(source_url or "")[:300], now),
+                )
+                await db.commit()
+                return True
+            if enabled and not int(existing[0] or 0) and added_by in ("manual_cmd", "seed"):
+                await db.execute(
+                    "UPDATE video_pitch_sources SET enabled=1, handle=? WHERE handle_lower=?",
+                    (clean, low),
+                )
+                await db.commit()
+                return True
+            if not enabled:
+                if not int(existing[0] or 0):
+                    return False
+                await db.execute(
+                    "UPDATE video_pitch_sources SET enabled=0 WHERE handle_lower=?",
+                    (low,),
+                )
+                await db.commit()
+                return True
+        return False
+
+    async def register_pitch_sources_from_text(self, text: str, *, added_by: str = "owner_link") -> list[str]:
+        """Автоматически добавляет новых X-авторов из ссылок владельца в отдельный пул питчера (не затрагивая Канал #6)."""
+        added: list[str] = []
+        for handle, url in extract_x_author_handles_from_text(text):
+            if await self.upsert_video_pitch_source(handle, added_by=added_by, source_url=url, enabled=True):
+                added.append(handle)
+        return added
+
+    async def ingest_video_pitch_posts(self, items: list[dict[str, Any]]) -> int:
+        if not items:
+            return 0
+        now_sql = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        inserted = 0
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            for it in items:
+                tid = str(it.get("tweet_id") or "").strip()
+                author = str(it.get("author") or "").strip().lstrip("@")
+                txt = str(it.get("text") or "").strip()
+                if not tid or not author or not txt:
+                    continue
+                cur = await db.execute(
+                    "INSERT INTO video_pitch_posts("
+                    "tweet_id, twitter_username, text, url, likes, retweets, media_url, "
+                    "media_json, urls_json, quoted_json, video_evidence_score, queued_at, tweet_created_at"
+                    ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(tweet_id) DO UPDATE SET "
+                    "likes=MAX(video_pitch_posts.likes, excluded.likes), "
+                    "retweets=MAX(video_pitch_posts.retweets, excluded.retweets)",
+                    (
+                        tid,
+                        author[:32],
+                        txt[:2400],
+                        str(it.get("url") or "")[:512],
+                        int(it.get("likes") or 0),
+                        int(it.get("retweets") or 0),
+                        it.get("media_url"),
+                        it.get("media_json"),
+                        it.get("urls_json"),
+                        it.get("quoted_json"),
+                        int(it.get("video_evidence_score") or 2),
+                        now_sql,
+                        str(it.get("tweet_created_at") or now_sql),
+                    ),
+                )
+                if cur.rowcount > 0:
+                    inserted += 1
+            await db.commit()
+        return inserted
 
     async def get_video_pitch_stats(self) -> dict[str, Any]:
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
