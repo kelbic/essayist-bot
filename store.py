@@ -1250,10 +1250,264 @@ class Store:
             await db.execute("PRAGMA busy_timeout=5000")
             db.row_factory = aiosqlite.Row
             rows = await (await db.execute(
-                f"SELECT * FROM video_jobs WHERE state IN ({placeholders}) ORDER BY id ASC LIMIT ?",
+                f"SELECT * FROM video_jobs WHERE state IN ({placeholders}) ORDER BY id DESC LIMIT ?",
                 (*states, int(limit)),
             )).fetchall()
         return [self._row_to_video_job(r) for r in rows]
+
+    async def list_due_pitch_auto_jobs(self, *, limit: int = 25) -> list[VideoJob]:
+        """Выбирает строго активные Zero-HIL задачи питчера прямо в SQL (не вытесняется старыми done/script_edit)."""
+        async with aiosqlite.connect(self.db_path, timeout=8.0) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            db.row_factory = aiosqlite.Row
+            rows = await (await db.execute(
+                """
+                SELECT * FROM video_jobs
+                WHERE state IN ('done', 'preview_ready', 'script_edit')
+                  AND json_valid(job_overrides_json) = 1
+                  AND json_extract(job_overrides_json, '$.__pitch_auto_mode') = 'rhythm_yt'
+                  AND json_extract(job_overrides_json, '$.__pitch_auto_status') IN (
+                      'armed', 'running_preview', 'running_render', 'uploading_yt'
+                  )
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (int(limit),),
+            )).fetchall()
+        return [self._row_to_video_job(r) for r in rows]
+
+    async def set_pitch_auto_status_atomic(
+        self,
+        job_id: int,
+        new_status: str,
+        *,
+        allowed_from_statuses: tuple[str, ...] | None = None,
+        expected_states: tuple[str, ...] | None = None,
+        extra_overrides: dict[str, str | None] | None = None,
+        only_if_pitch_auto: bool = True,
+    ) -> tuple[bool, str]:
+        """Атомарный CAS-переход `__pitch_auto_status` под `BEGIN IMMEDIATE` без затирания свежего `script_json`."""
+        async with aiosqlite.connect(self.db_path, timeout=8.0, isolation_level=None) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                row = await (await db.execute(
+                    "SELECT state, job_overrides_json, script_json FROM video_jobs WHERE id=?",
+                    (int(job_id),),
+                )).fetchone()
+                if not row:
+                    await db.execute("ROLLBACK")
+                    return False, "not_found"
+                cur_state = str(row[0] or "")
+                if expected_states is not None and cur_state not in expected_states:
+                    await db.execute("ROLLBACK")
+                    return False, f"bad_state:{cur_state}"
+                try:
+                    ov = json.loads(row[1] or "{}")
+                    if not isinstance(ov, dict):
+                        ov = {}
+                except Exception:
+                    ov = {}
+                if only_if_pitch_auto and str(ov.get("__pitch_auto_mode") or "") != "rhythm_yt":
+                    await db.execute("ROLLBACK")
+                    return False, "not_pitch_auto"
+                cur_st = str(ov.get("__pitch_auto_status") or "")
+                if allowed_from_statuses is not None and cur_st not in allowed_from_statuses:
+                    await db.execute("ROLLBACK")
+                    return False, f"bad_auto_status:{cur_st}"
+
+                ov["__pitch_auto_status"] = str(new_status)
+                if extra_overrides:
+                    for k, v in extra_overrides.items():
+                        if v is None:
+                            ov.pop(k, None)
+                        else:
+                            ov[k] = str(v)
+
+                raw_sc = row[2]
+                new_sc_raw = raw_sc
+                if raw_sc:
+                    try:
+                        sc = json.loads(raw_sc)
+                        if isinstance(sc, dict) and isinstance(sc.get("__pitch_auto"), dict):
+                            sc["__pitch_auto"]["status"] = str(new_status)
+                            if ov.get("__pitch_auto_deadline_utc"):
+                                sc["__pitch_auto"]["deadline_utc"] = str(ov["__pitch_auto_deadline_utc"])
+                            new_sc_raw = json.dumps(sc, ensure_ascii=False)
+                    except Exception:
+                        new_sc_raw = raw_sc
+
+                await db.execute(
+                    "UPDATE video_jobs SET job_overrides_json=?, script_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(ov, ensure_ascii=False), new_sc_raw, _now(), int(job_id)),
+                )
+                await db.execute("COMMIT")
+                return True, cur_st
+            except Exception:
+                await db.execute("ROLLBACK")
+                raise
+
+    async def cancel_video_job_atomic(self, job_id: int) -> dict[str, Any]:
+        """Атомарная отмена задачи под `BEGIN IMMEDIATE`:
+        - запрещает ложную отмену, если ролик уже заливается (`uploading_yt`) или залит (`uploaded_yt` / `video_publications`);
+        - возвращает актуальный `unit_name` на момент транзакции, чтобы гарантированно остановить воркер.
+        """
+        async with aiosqlite.connect(self.db_path, timeout=8.0, isolation_level=None) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                row = await (await db.execute(
+                    "SELECT state, unit_name, job_overrides_json, script_json FROM video_jobs WHERE id=?",
+                    (int(job_id),),
+                )).fetchone()
+                if not row:
+                    await db.execute("ROLLBACK")
+                    return {"ok": False, "reason": "not_found"}
+                cur_state = str(row[0] or "")
+                cur_unit = str(row[1] or "")
+                try:
+                    ov = json.loads(row[2] or "{}")
+                    if not isinstance(ov, dict):
+                        ov = {}
+                except Exception:
+                    ov = {}
+                pub_row = await (await db.execute(
+                    "SELECT url FROM video_publications WHERE job_id=? AND platform='shorts' LIMIT 1",
+                    (int(job_id),),
+                )).fetchone()
+                yt_vid = str(ov.get("__yt_video_id") or "").strip()
+                pub_url = str(pub_row[0] or "").strip() if pub_row else ""
+                auto_st = str(ov.get("__pitch_auto_status") or "").strip()
+                if yt_vid or pub_url or auto_st == "uploaded_yt":
+                    await db.execute("ROLLBACK")
+                    return {
+                        "ok": False,
+                        "reason": "already_uploaded",
+                        "video_id": yt_vid,
+                        "url": pub_url or (f"https://www.youtube.com/shorts/{yt_vid}" if yt_vid else ""),
+                    }
+                if auto_st == "uploading_yt":
+                    await db.execute("ROLLBACK")
+                    return {"ok": False, "reason": "uploading_yt"}
+
+                if str(ov.get("__pitch_auto_mode") or "") == "rhythm_yt":
+                    ov["__pitch_auto_status"] = "cancelled"
+                raw_sc = row[3]
+                new_sc_raw = raw_sc
+                if raw_sc:
+                    try:
+                        sc = json.loads(raw_sc)
+                        if isinstance(sc, dict) and isinstance(sc.get("__pitch_auto"), dict):
+                            sc["__pitch_auto"]["status"] = "cancelled"
+                            new_sc_raw = json.dumps(sc, ensure_ascii=False)
+                    except Exception:
+                        new_sc_raw = raw_sc
+
+                # Если MP4 уже собран (`done`), сохраняем `done` (для возможной ручной работы), отменяя только автозалив
+                new_state = "done" if cur_state == "done" else "cancelled"
+                await db.execute(
+                    "UPDATE video_jobs SET state=?, unit_name='', job_overrides_json=?, script_json=?, updated_at=? WHERE id=?",
+                    (new_state, json.dumps(ov, ensure_ascii=False), new_sc_raw, _now(), int(job_id)),
+                )
+                await db.execute("COMMIT")
+                return {
+                    "ok": True,
+                    "prev_state": cur_state,
+                    "new_state": new_state,
+                    "unit_name": cur_unit,
+                    "overrides": ov,
+                }
+            except Exception:
+                await db.execute("ROLLBACK")
+                raise
+
+    async def disarm_armed_pitch_auto_jobs(self, *, new_status: str = "disarmed") -> list[int]:
+        """Разоружает все взведённые/ожидающие Zero-HIL задачи при выключении тумблера или паузе питчера."""
+        async with aiosqlite.connect(self.db_path, timeout=8.0, isolation_level=None) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                rows = await (await db.execute(
+                    """
+                    SELECT id, job_overrides_json, script_json FROM video_jobs
+                    WHERE json_valid(job_overrides_json) = 1
+                      AND json_extract(job_overrides_json, '$.__pitch_auto_mode') = 'rhythm_yt'
+                      AND json_extract(job_overrides_json, '$.__pitch_auto_status') IN (
+                          'waiting_script', 'armed', 'running_preview', 'running_render'
+                      )
+                    """
+                )).fetchall()
+                disarmed_ids: list[int] = []
+                now_s = _now()
+                for r in rows:
+                    jid = int(r[0])
+                    try:
+                        ov = json.loads(r[1] or "{}")
+                        if not isinstance(ov, dict):
+                            ov = {}
+                    except Exception:
+                        ov = {}
+                    ov["__pitch_auto_status"] = str(new_status)
+                    raw_sc = r[2]
+                    new_sc_raw = raw_sc
+                    if raw_sc:
+                        try:
+                            sc = json.loads(raw_sc)
+                            if isinstance(sc, dict) and isinstance(sc.get("__pitch_auto"), dict):
+                                sc["__pitch_auto"]["status"] = str(new_status)
+                                new_sc_raw = json.dumps(sc, ensure_ascii=False)
+                        except Exception:
+                            new_sc_raw = raw_sc
+                    await db.execute(
+                        "UPDATE video_jobs SET job_overrides_json=?, script_json=?, updated_at=? WHERE id=?",
+                        (json.dumps(ov, ensure_ascii=False), new_sc_raw, now_s, jid),
+                    )
+                    disarmed_ids.append(jid)
+                await db.execute("COMMIT")
+                return disarmed_ids
+            except Exception:
+                await db.execute("ROLLBACK")
+                raise
+
+    async def patch_video_job_overrides_atomic(
+        self,
+        job_id: int,
+        updates: dict[str, str | None],
+    ) -> dict[str, Any]:
+        """Атомарно обновляет/удаляет только указанные ключи `job_overrides_json` под `BEGIN IMMEDIATE`,
+        не затирая конкурентные переходы `__pitch_auto_status` (`cancelled`, `disarmed`, `uploading_yt` и т.д.).
+        """
+        async with aiosqlite.connect(self.db_path, timeout=8.0, isolation_level=None) as db:
+            await db.execute("PRAGMA busy_timeout=5000")
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                row = await (await db.execute(
+                    "SELECT job_overrides_json FROM video_jobs WHERE id=?",
+                    (int(job_id),),
+                )).fetchone()
+                if not row:
+                    await db.execute("ROLLBACK")
+                    return {}
+                try:
+                    ov = json.loads(row[0] or "{}")
+                    if not isinstance(ov, dict):
+                        ov = {}
+                except Exception:
+                    ov = {}
+                for k, v in (updates or {}).items():
+                    if v is None:
+                        ov.pop(k, None)
+                    else:
+                        ov[k] = str(v)
+                await db.execute(
+                    "UPDATE video_jobs SET job_overrides_json=?, updated_at=? WHERE id=?",
+                    (json.dumps(ov, ensure_ascii=False), _now(), int(job_id)),
+                )
+                await db.execute("COMMIT")
+                return ov
+            except Exception:
+                await db.execute("ROLLBACK")
+                raise
 
     async def list_recent_video_jobs(self, user_id: int | None = None, limit: int = 25) -> list[VideoJob]:
         async with aiosqlite.connect(self.db_path, timeout=8.0) as db:

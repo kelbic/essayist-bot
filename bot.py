@@ -1618,7 +1618,7 @@ async def cb_vloop(cq: CallbackQuery) -> None:
 DEFAULT_VIDEO_PITCH_HOURS = 12
 DEFAULT_VIDEO_PITCH_SLOTS_MSK = ("09:00", "18:30")
 DEFAULT_VIDEO_PITCH_CHANNEL_ID = 6
-VIDEO_PITCH_TICK_SECONDS = 300
+VIDEO_PITCH_TICK_SECONDS = 60
 VIDEO_PITCH_FREQ_CHOICES = (8, 12, 24)
 _MSK_TZ = timezone(timedelta(hours=3))
 _CLAIM_STATUS_LINE_RE = re.compile(r"CLAIM_STATUS\s*:\s*(confirmed|author_only|disputed)", re.I)
@@ -1758,16 +1758,22 @@ def _format_video_pitch_digest_card(
 
     if active_jid:
         auto_vm = int(batch.get("_auto_veto_min") or video_flow.DEFAULT_PITCH_AUTO_VETO_MINUTES)
-        auto_tail = (
-            f"\n⏱ <b>Zero-HIL ({auto_vm} мин):</b> если не нажать <b>«🛑 Отмена»</b>, "
-            f"сцена соберётся автоматически (<b>✨ Живой ритм</b>) и зальётся в YouTube Shorts."
-            if batch.get("_auto_youtube_enabled", True)
-            else ""
-        )
-        head_lines.append(
-            f"👇 Ниже карточка <b>Шага 1 (Видео #{active_jid} · 🎨 Мульт · 4–6 сцен)</b> — "
-            f"отредактируй ответом, привяжи 📎 медиа или запускай в сборку.{auto_tail}"
-        )
+        is_uploaded_b = bool(batch.get("_active_job_uploaded"))
+        if is_uploaded_b:
+            head_lines.append(
+                f"✅ <b>Видео #{active_jid}</b> автоматически собрано и опубликовано в YouTube Shorts."
+            )
+        else:
+            auto_tail = (
+                f"\n⏱ <b>Zero-HIL ({auto_vm} мин):</b> если не нажать <b>«🛑 Отмена»</b>, "
+                f"сцена соберётся автоматически (<b>✨ Живой ритм</b>) и зальётся в YouTube Shorts."
+                if batch.get("_auto_youtube_enabled", True)
+                else ""
+            )
+            head_lines.append(
+                f"👇 Ниже карточка <b>Шага 1 (Видео #{active_jid} · 🎨 Мульт · 4–6 сцен)</b> — "
+                f"отредактируй ответом, привяжи 📎 медиа или запускай в сборку.{auto_tail}"
+            )
     else:
         rej_note = str(batch.get("_reject_reason_label") or "").strip()
         rej_tail = f" (<i>{html.escape(rej_note)}</i>)" if rej_note else ""
@@ -1784,7 +1790,8 @@ def _format_video_pitch_digest_card(
             )
         )
     kb_rows: list[list[InlineKeyboardButton]] = []
-    if active_jid:
+    show_cancel_reject_btns = bool(active_jid) and not bool(batch.get("_active_job_uploaded"))
+    if show_cancel_reject_btns and batch.get("_auto_youtube_enabled", True):
         kb_rows.append(
             [
                 InlineKeyboardButton(
@@ -1796,7 +1803,7 @@ def _format_video_pitch_digest_card(
     if switch_btns:
         for i in range(0, len(switch_btns), 3):
             kb_rows.append(switch_btns[i : i + 3])
-    if active_jid:
+    if show_cancel_reject_btns:
         rej_codes = list(PITCH_REJECT_REASONS.items())
         for i in range(0, len(rej_codes), 2):
             kb_rows.append(
@@ -1946,7 +1953,7 @@ async def _pitch_launch_selected_item(
             json.dumps({"source_hash": src_hash, "brief": osint_brief.strip(), "from_pitch": True}, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-    auto_yt_en = (await st.get_setting("video_pitch_auto_youtube", "1")).strip() != "0"
+    auto_yt_en = (await st.get_setting("video_pitch_auto_youtube", "1")).strip() != "0" and (claim_status != "disputed")
     raw_veto_m = await st.get_setting("video_pitch_veto_minutes", str(video_flow.DEFAULT_PITCH_AUTO_VETO_MINUTES))
     eff_veto_m = max(1, int(raw_veto_m) if str(raw_veto_m).isdigit() else video_flow.DEFAULT_PITCH_AUTO_VETO_MINUTES)
 
@@ -2323,7 +2330,9 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
     if act == "toggle":
         cur = (await st.get_setting("video_pitch_enabled", "1")).strip() != "0"
         await st.set_setting("video_pitch_enabled", "0" if cur else "1")
-        await cq.answer("Поставлено на паузу" if cur else "Авто-питчер включён")
+        if cur and hasattr(st, "disarm_armed_pitch_auto_jobs"):
+            await st.disarm_armed_pitch_auto_jobs(new_status="disarmed")
+        await cq.answer("Поставлено на паузу (взведённые автозаливы сняты)" if cur else "Авто-питчер включён")
         txt, kb = await _format_vpitch_panel()
         if cq.message:
             await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
@@ -2331,8 +2340,16 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
 
     if act == "autotoggle":
         cur_auto = (await st.get_setting("video_pitch_auto_youtube", "1")).strip() != "0"
+        raw_vm_a = await st.get_setting("video_pitch_veto_minutes", str(video_flow.DEFAULT_PITCH_AUTO_VETO_MINUTES))
+        veto_m_a = max(1, int(raw_vm_a) if str(raw_vm_a).isdigit() else video_flow.DEFAULT_PITCH_AUTO_VETO_MINUTES)
         await st.set_setting("video_pitch_auto_youtube", "0" if cur_auto else "1")
-        await cq.answer("Автосборка после 90 мин выключена" if cur_auto else "Zero-HIL автосборка (90 мин → YouTube) включена")
+        if cur_auto and hasattr(st, "disarm_armed_pitch_auto_jobs"):
+            await st.disarm_armed_pitch_auto_jobs(new_status="disarmed")
+        await cq.answer(
+            f"Автосборка после {veto_m_a} мин выключена (активные таймеры сняты)"
+            if cur_auto
+            else f"Zero-HIL автосборка ({veto_m_a} мин → YouTube) включена"
+        )
         txt, kb = await _format_vpitch_panel()
         if cq.message:
             await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
@@ -2384,25 +2401,30 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
         sel_idx = int(batch.get("selected_idx") or 0)
         items = list(batch.get("items") or [])
         if active_jid:
-            prev_job = await st.get_video_job(int(active_jid))
-            if prev_job and prev_job.state in (
-                "choose_format", "scripting", "script_edit", "needs_source_text",
-                "previewing", "preview_ready", "rendering", "scene_failed", "done",
-            ):
-                old_u = prev_job.unit_name
-                ov_prev_c = prev_job.job_overrides()
-                ov_prev_c["__pitch_auto_status"] = "cancelled"
-                sc_prev_c = prev_job.script_dict() or {}
-                if isinstance(sc_prev_c.get("__pitch_auto"), dict):
-                    sc_prev_c["__pitch_auto"]["status"] = "cancelled"
-                new_st_c = prev_job.state if prev_job.state == "done" else "cancelled"
-                await st.update_video_job(
-                    prev_job.id,
-                    state=new_st_c,
-                    unit_name="",
-                    job_overrides_json=json.dumps(ov_prev_c, ensure_ascii=False),
-                    script_json=json.dumps(sc_prev_c, ensure_ascii=False) if sc_prev_c else prev_job.script_json,
+            jid_int = int(active_jid)
+            if jid_int in video_flow._YT_UPLOADING_JOBS:
+                await cq.answer(
+                    "⏳ Ролик прямо сейчас догружается в YouTube — проверь статус в YouTube Studio после завершения.",
+                    show_alert=True,
                 )
+                return
+            prev_job = await st.get_video_job(jid_int)
+            if prev_job is not None:
+                c_res = await st.cancel_video_job_atomic(prev_job.id)
+                if not c_res.get("ok"):
+                    rsn_b = str(c_res.get("reason") or "")
+                    if rsn_b == "already_uploaded":
+                        await cq.answer("⚠️ Ролик уже опубликован на YouTube — отмена недоступна.", show_alert=True)
+                        await _sync_pitch_batch_digest_message(cq.bot, chat_id, bid)
+                        return
+                    if rsn_b == "uploading_yt":
+                        await cq.answer(
+                            "⏳ Ролик прямо сейчас догружается в YouTube — проверь статус в YouTube Studio.",
+                            show_alert=True,
+                        )
+                        return
+                old_u = str(c_res.get("unit_name") or "")
+                new_st_c = str(c_res.get("new_state") or "cancelled")
                 if old_u and vctx is not None:
                     res_stop = vctx.runner.stop(old_u)
                     if asyncio.iscoroutine(res_stop):
@@ -2498,26 +2520,23 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
         prev_jid = batch.get("active_job_id")
         prev_idx = int(batch.get("selected_idx") or 0)
         items = list(batch.get("items") or [])
+        prev_already_uploaded = False
         if prev_jid:
-            prev_job = await st.get_video_job(int(prev_jid))
-            if prev_job and prev_job.state in (
-                "choose_format", "scripting", "script_edit", "needs_source_text",
-                "previewing", "preview_ready", "rendering", "scene_failed",
-            ):
-                old_u = prev_job.unit_name
-                ov_sw = prev_job.job_overrides()
-                ov_sw["__pitch_auto_status"] = "cancelled"
-                await st.update_video_job(
-                    prev_job.id,
-                    state="cancelled",
-                    unit_name="",
-                    job_overrides_json=json.dumps(ov_sw, ensure_ascii=False),
-                )
+            prev_jid_int = int(prev_jid)
+            if prev_jid_int in video_flow._YT_UPLOADING_JOBS:
+                await cq.answer("⏳ Предыдущий сюжет прямо сейчас догружается в YouTube — подожди пару секунд.", show_alert=True)
+                return
+            prev_job = await st.get_video_job(prev_jid_int)
+            if prev_job is not None:
+                c_sw = await st.cancel_video_job_atomic(prev_job.id)
+                if not c_sw.get("ok") and str(c_sw.get("reason") or "") == "already_uploaded":
+                    prev_already_uploaded = True
+                old_u = str(c_sw.get("unit_name") or "") if c_sw.get("ok") else ""
                 if old_u and vctx is not None:
                     res_st_sw = vctx.runner.stop(old_u)
                     if asyncio.iscoroutine(res_st_sw):
                         await res_st_sw
-                if prev_job.card_msg_id:
+                if prev_job.card_msg_id and c_sw.get("ok") and c_sw.get("new_state") == "cancelled":
                     try:
                         await cq.bot.edit_message_text(
                             f"🔄 Задача <b>#{prev_job.id}</b> заменена на сюжет №{new_idx + 1} из дайджеста #{bid}.",
@@ -2527,7 +2546,7 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
                         )
                     except Exception:
                         pass
-        if 0 <= prev_idx < len(items) and prev_idx != new_idx:
+        if 0 <= prev_idx < len(items) and prev_idx != new_idx and not prev_already_uploaded:
             pit = items[prev_idx]
             await st.record_video_pitch_decision(
                 batch_id=bid,
@@ -3648,6 +3667,48 @@ async def _enrich_short_video_source(raw_text: str) -> tuple[str, float, int, in
     return brief, cost_usd, tin, tout
 
 
+async def _sync_pitch_batch_digest_message(bot: Bot, chat_id: int, batch_id: int) -> None:
+    """Обновляет карточку дайджеста питчера после отмены с карточки Шага 1 или после публикации в YouTube (L5)."""
+    batch = await st.get_video_pitch_batch(batch_id)
+    if not batch or not batch.get("digest_msg_id"):
+        return
+    auto_yt_en = (await st.get_setting("video_pitch_auto_youtube", "1")).strip() != "0"
+    raw_vm = await st.get_setting("video_pitch_veto_minutes", str(video_flow.DEFAULT_PITCH_AUTO_VETO_MINUTES))
+    job_auto_active = auto_yt_en
+    active_jid = batch.get("active_job_id")
+    if active_jid:
+        aj = await st.get_video_job(int(active_jid))
+        if aj is not None:
+            aov = aj.job_overrides()
+            existing_pub = await video_flow._find_existing_yt_upload(st, aj)
+            if existing_pub is not None or aov.get("__pitch_auto_status") == "uploaded_yt":
+                batch["_active_job_uploaded"] = True
+                job_auto_active = False
+            elif aj.state == "cancelled" or aov.get("__pitch_auto_status") == "cancelled":
+                batch["active_job_id"] = None
+                job_auto_active = False
+            else:
+                job_auto_active = (
+                    auto_yt_en
+                    and str(aov.get("__pitch_auto_mode") or "") == "rhythm_yt"
+                    and str(aov.get("__pitch_auto_status") or "") in ("waiting_script", "armed", "running_preview", "running_render")
+                )
+    batch["_auto_youtube_enabled"] = job_auto_active
+    batch["_auto_veto_min"] = max(1, int(raw_vm) if str(raw_vm).isdigit() else video_flow.DEFAULT_PITCH_AUTO_VETO_MINUTES)
+    txt, kb = _format_video_pitch_digest_card(batch)
+    try:
+        await bot.edit_message_text(
+            txt,
+            chat_id=chat_id,
+            message_id=int(batch["digest_msg_id"]),
+            parse_mode="HTML",
+            reply_markup=kb,
+            disable_web_page_preview=True,
+        )
+    except Exception:
+        pass
+
+
 def _ensure_video_router() -> video_flow.VideoFlowContext | None:
     """Подключает admin-only `video_flow` роутер ПОСЛЕ всех штатных хэндлеров `bot.py`."""
     global _video_ctx
@@ -3665,6 +3726,7 @@ def _ensure_video_router() -> video_flow.VideoFlowContext | None:
         enrich_short_cb=_enrich_short_video_source,
         unfurl_text_cb=_unfurl_video_text_only,
         on_job_rendered_cb=_on_video_job_rendered,
+        on_pitch_batch_sync_cb=_sync_pitch_batch_digest_message,
     )
     dp.include_router(video_flow.create_video_router(_video_ctx))
     return _video_ctx

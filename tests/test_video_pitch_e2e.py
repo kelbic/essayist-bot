@@ -468,16 +468,25 @@ async def test_vpitch_zero_hil_90min_veto_auto_rhythm_render_and_youtube_upload(
     jid_1 = res["job_id"]
     batch_1 = res["batch_id"]
 
-    # Проверяем наличие кнопки «🛑 Отмена» И на дайджесте питчера, И на карточке сценария Шага 1
-    all_btn_texts = [
-        btn.text
-        for msg in [*fake_bot.sent, *fake_bot.edited]
-        if msg.get("reply_markup") is not None
-        for row in msg["reply_markup"].inline_keyboard
-        for btn in row
-    ]
-    assert any("🛑 Отмена" in t for t in all_btn_texts)
-    assert any("Zero-HIL автосборка" in msg["text"] for msg in fake_bot.sent)
+    # Проверяем наличие кнопки «🛑 Отмена» ОТДЕЛЬНО и на дайджесте питчера, и на карточке сценария Шага 1
+    digest_msgs = [m for m in [*fake_bot.sent, *fake_bot.edited] if "Видео-Дайджест БД" in m["text"]]
+    script_msgs = [m for m in fake_bot.sent if "Шаг 1/3 — Сценарий" in m["text"]]
+    assert digest_msgs and script_msgs
+    digest_btns = [b.text for r in digest_msgs[-1]["reply_markup"].inline_keyboard for b in r]
+    script_btns = [b.text for r in script_msgs[-1]["reply_markup"].inline_keyboard for b in r]
+    assert any("🛑 Отмена" in t for t in digest_btns)
+    assert any("🛑 Отмена" in t for t in script_btns)
+    assert "Zero-HIL автосборка" in script_msgs[-1]["text"]
+
+    # H1: насыщаем БД 35 старыми задачами `done` и `script_edit` — они НЕ должны вытеснить свежий питч!
+    for i in range(35):
+        old_jid = await test_store.create_video_job(
+            user_id=265715923,
+            source_text=f"old_{i}",
+            state="done" if i % 2 == 0 else "script_edit",
+            theme="cartoon",
+        )
+        assert old_jid > 0
 
     # Через 60 минут (< 90 мин) — ничего ещё НЕ запускается
     early = await vctx.trigger_due_pitch_auto_jobs(
@@ -507,6 +516,12 @@ async def test_vpitch_zero_hil_90min_veto_auto_rhythm_render_and_youtube_upload(
     pub_row = await test_store.get_video_publication_for_job(jid_1, "shorts")
     assert pub_row is not None and "YtZeroHil01" in str(pub_row.get("url") or "")
 
+    # H3: нажатие «Отмена» ПОСЛЕ публикации в YouTube блокируется (не ставит cancelled и не пишет ложный rejected!)
+    import asyncio
+    c_after_pub = await test_store.cancel_video_job_atomic(jid_1)
+    assert c_after_pub["ok"] is False and c_after_pub["reason"] == "already_uploaded"
+    assert (await test_store.get_video_job(jid_1)).state == "done"
+
     # === ВЕТКА ВЕТО: пользователь нажимает «🛑 Отмена» на дайджесте до истечения 90 мин ===
     monkeypatch.setattr(bot_mod, "_enrich_short_video_source", fake_enrich)
     monkeypatch.setattr(bot_mod, "_unfurl_video_text_only", fake_unfurl)
@@ -533,7 +548,6 @@ async def test_vpitch_zero_hil_90min_veto_auto_rhythm_render_and_youtube_upload(
         async def answer(self, *_a, **_kw):
             return None
 
-    import asyncio
     await bot_mod.cb_vpitch(_CancelCQ())
 
     cancelled_job = await test_store.get_video_job(jid_2)
@@ -548,3 +562,536 @@ async def test_vpitch_zero_hil_90min_veto_auto_rhythm_render_and_youtube_upload(
     assert preview_calls == [jid_1]
     assert len(render_calls) == 1
     assert len(yt_uploads) == 1
+
+
+@pytest.mark.asyncio
+async def test_vpitch_zero_hil_edge_cases_await_script_races_retries_and_recovery(tmp_path: Path, monkeypatch) -> None:
+    """Проверяет критические краевые случаи:
+    - Реальный `_await_script` сам взводит `armed` и `__pitch_auto_deadline_utc`.
+    - M3: правка на 89-й минуте продлевает дедлайн минимум на +20 минут.
+    - M1: две параллельные попытки `auto_upload_job_to_youtube` заливают ролик ровно 1 раз.
+    - M7: запрет платного I2V ставит паузу `paused_no_i2v` вместо тихого залива статики Ken Burns.
+    - M4: 3 неудачных старта `start_preview_step -> False` с backoff переводят задачу в `auto_failed` без спама.
+    - M6: застрявший после рестарта `uploading_yt` переводится в `upload_interrupted` без слепого дубля.
+    - M2: выключение тумблера разоружает активные таймеры, а просрочка > 180 мин помечает `expired`.
+    """
+    import asyncio
+
+    es_db = tmp_path / "es_edges.db"
+    jobs_dir = tmp_path / "jobs_edges"
+    st_e = store.Store(str(es_db))
+    await st_e.init()
+    monkeypatch.setattr(video_flow, "VIDEO_JOBS_DIR", jobs_dir)
+
+    vctx = video_flow.VideoFlowContext(
+        st=st_e,
+        admin_id=265715923,
+        list_channels_cb=lambda *_a, **_kw: [],
+        run_essay_cb=lambda *_a, **_kw: None,
+    )
+    fake_bot = _FakeBot()
+
+    # 1) Реальный `_await_script` взводит `armed` + `deadline_utc` из `waiting_script`
+    jid_real = await st_e.create_video_job(user_id=265715923, source_text="Unitree demo", state="scripting", theme="cartoon")
+    wd_real = vctx.make_work_dir(jid_real)
+    wd_real.mkdir(parents=True, exist_ok=True)
+    res_p = wd_real / "res_sc.json"
+    await st_e.update_video_job(
+        jid_real,
+        work_dir=str(wd_real),
+        job_overrides_json=json.dumps(
+            {"__pitch_auto_mode": "rhythm_yt", "__pitch_auto_status": "waiting_script", "__pitch_auto_veto_min": "90"},
+            ensure_ascii=False,
+        ),
+    )
+
+    async def fake_wait_res(_unit: str, _rp: Path, **_kw):
+        return {
+            "ok": True,
+            "script": {
+                "theme": "cartoon",
+                "lang": "ru",
+                "target_scenes": 4,
+                "hud_title": " ТЕСТ ",
+                "voiceover_ru": "Раз два три четыре пять шесть семь восемь.",
+                "beats": [{"index": i, "title": f"С{i}", "visual": f"К{i}"} for i in range(1, 5)],
+            },
+        }
+
+    monkeypatch.setattr(vctx.runner, "wait_result", fake_wait_res)
+    await vctx._await_script(fake_bot, 265715923, jid_real, "unit-1", res_p)
+    j_armed = await st_e.get_video_job(jid_real)
+    assert j_armed.state == "script_edit"
+    ov_armed = j_armed.job_overrides()
+    assert ov_armed["__pitch_auto_status"] == "armed"
+    dl_initial = video_flow._parse_iso_utc(ov_armed["__pitch_auto_deadline_utc"])
+    assert dl_initial is not None
+
+    # 2) M3: правка за 1 минуту до дедлайна продлевает дедлайн минимум на +20 мин
+    near_dl_now = dl_initial - timedelta(minutes=1)
+    sc_edit = j_armed.script_dict()
+    video_flow._touch_pitch_auto_on_edit(ov_armed, sc_edit, now_utc=near_dl_now)
+    dl_after_edit = video_flow._parse_iso_utc(ov_armed["__pitch_auto_deadline_utc"])
+    assert dl_after_edit >= near_dl_now + timedelta(minutes=19, seconds=58)
+    assert sc_edit["__pitch_auto"]["deadline_utc"] == ov_armed["__pitch_auto_deadline_utc"]
+    await st_e.set_pitch_auto_status_atomic(jid_real, "disarmed")
+
+    # 3) M7: при отключённом платном I2V `_continue_pitch_auto_after_preview` ставит `paused_no_i2v`, НЕ рендерит статику!
+    jid_noi2v = await st_e.create_video_job(user_id=265715923, source_text="No I2V", state="preview_ready", theme="cartoon")
+    wd_n = vctx.make_work_dir(jid_noi2v)
+    wd_n.mkdir(parents=True, exist_ok=True)
+    (wd_n / "story_data.json").write_text(
+        json.dumps({"cartoon_plan": {"shots": [{"index": 1, "media_mode": "ai"}, {"index": 2, "media_mode": "ai"}]}}),
+        encoding="utf-8",
+    )
+    await st_e.update_video_job(
+        jid_noi2v,
+        work_dir=str(wd_n),
+        job_overrides_json=json.dumps({"__pitch_auto_mode": "rhythm_yt", "__pitch_auto_status": "running_preview"}),
+    )
+    monkeypatch.setattr(vctx, "_allow_paid_i2v_for_user", lambda _u: False)
+    cont_ok = await vctx._continue_pitch_auto_after_preview(fake_bot, 265715923, jid_noi2v)
+    assert cont_ok is False
+    assert (await st_e.get_video_job(jid_noi2v)).job_overrides()["__pitch_auto_status"] == "paused_no_i2v"
+
+    # 4) M1: две одновременные корутины `auto_upload_job_to_youtube` вызывают YouTube API строго ОДИН раз!
+    jid_race = await st_e.create_video_job(user_id=265715923, source_text="Race YT", state="done", theme="cartoon")
+    wd_r = vctx.make_work_dir(jid_race)
+    wd_r.mkdir(parents=True, exist_ok=True)
+    mp4_r = wd_r / "final.mp4"
+    mp4_r.write_bytes(b"\x00" * 512)
+    await st_e.update_video_job(
+        jid_race,
+        work_dir=str(wd_r),
+        mp4_path=str(mp4_r),
+        job_overrides_json=json.dumps({"__pitch_auto_mode": "rhythm_yt", "__pitch_auto_status": "running_render"}),
+    )
+    upload_cnt = 0
+
+    def slow_yt_upload(_p, **kw):
+        nonlocal upload_cnt
+        import time as _t
+        _t.sleep(0.05)
+        upload_cnt += 1
+        return {
+            "video_id": f"RaceVid{upload_cnt}",
+            "url": f"https://www.youtube.com/shorts/RaceVid{upload_cnt}",
+            "studio_url": f"https://studio.youtube.com/video/RaceVid{upload_cnt}/edit",
+            "privacy_status": kw.get("privacy_status", "public"),
+            "title": kw.get("title", "Race"),
+        }
+
+    monkeypatch.setattr(video_flow.youtube_upload, "upload_video_to_youtube", slow_yt_upload)
+    r1, r2 = await asyncio.gather(
+        vctx.auto_upload_job_to_youtube(fake_bot, 265715923, jid_race),
+        vctx.auto_upload_job_to_youtube(fake_bot, 265715923, jid_race),
+    )
+    assert upload_cnt == 1
+    assert sum(1 for r in (r1, r2) if r.get("ok") and not r.get("already_uploaded")) == 1
+
+    # 5) M6: застрявший после рестарта `uploading_yt` переводится в `upload_interrupted` без повторной загрузки
+    jid_int = await st_e.create_video_job(user_id=265715923, source_text="Interrupted YT", state="done", theme="cartoon")
+    await st_e.update_video_job(
+        jid_int,
+        mp4_path=str(mp4_r),
+        job_overrides_json=json.dumps({"__pitch_auto_mode": "rhythm_yt", "__pitch_auto_status": "uploading_yt"}),
+    )
+    await vctx.trigger_due_pitch_auto_jobs(fake_bot, now_utc=datetime(2026, 12, 31, 18, 0, tzinfo=timezone.utc))
+    assert (await st_e.get_video_job(jid_int)).job_overrides()["__pitch_auto_status"] == "upload_interrupted"
+    assert upload_cnt == 1
+
+    # 6) M4: 3 сбоя `start_preview_step -> False` переводят задачу в `auto_failed` и не блокируют очередь
+    jid_flaky = await st_e.create_video_job(user_id=265715923, source_text="Flaky", state="script_edit", theme="cartoon")
+    await st_e.update_video_job(
+        jid_flaky,
+        job_overrides_json=json.dumps(
+            {
+                "__pitch_auto_mode": "rhythm_yt",
+                "__pitch_auto_status": "armed",
+                "__pitch_auto_deadline_utc": "2026-12-31T12:00:00Z",
+            }
+        ),
+    )
+
+    async def always_false_prev(*_a, **_kw) -> bool:
+        return False
+
+    monkeypatch.setattr(vctx, "start_preview_step", always_false_prev)
+    t_base = datetime(2026, 12, 31, 12, 5, tzinfo=timezone.utc)
+    for step_i in range(3):
+        await vctx.trigger_due_pitch_auto_jobs(fake_bot, now_utc=t_base + timedelta(minutes=step_i * 3))
+    assert (await st_e.get_video_job(jid_flaky)).job_overrides()["__pitch_auto_status"] == "auto_failed"
+
+    # 7) M2: просрочка > 180 мин помечает `expired`, а `disarm_armed_pitch_auto_jobs` снимает активные таймеры
+    jid_old = await st_e.create_video_job(user_id=265715923, source_text="Stale", state="script_edit", theme="cartoon")
+    await st_e.update_video_job(
+        jid_old,
+        job_overrides_json=json.dumps(
+            {
+                "__pitch_auto_mode": "rhythm_yt",
+                "__pitch_auto_status": "armed",
+                "__pitch_auto_deadline_utc": "2026-12-30T10:00:00Z",
+            }
+        ),
+    )
+    await vctx.trigger_due_pitch_auto_jobs(fake_bot, now_utc=datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc))
+    assert (await st_e.get_video_job(jid_old)).job_overrides()["__pitch_auto_status"] == "expired"
+
+    jid_active_arm = await st_e.create_video_job(user_id=265715923, source_text="ActiveArmed", state="script_edit", theme="cartoon")
+    await st_e.update_video_job(
+        jid_active_arm,
+        job_overrides_json=json.dumps(
+            {
+                "__pitch_auto_mode": "rhythm_yt",
+                "__pitch_auto_status": "armed",
+                "__pitch_auto_deadline_utc": "2027-01-01T12:00:00Z",
+            }
+        ),
+    )
+    disarmed = await st_e.disarm_armed_pitch_auto_jobs()
+    assert jid_active_arm in disarmed
+    assert (await st_e.get_video_job(jid_active_arm)).job_overrides()["__pitch_auto_status"] == "disarmed"
+
+    # 8) Pass-2 Blocker #2: `_upsert_overflow_breakdown_message` со старым снимком `VideoJob` НЕ затирает конкурентный `cancelled`
+    jid_ovf = await st_e.create_video_job(user_id=265715923, source_text="OverflowRace", state="done", theme="cartoon")
+    await st_e.update_video_job(
+        jid_ovf,
+        job_overrides_json=json.dumps({"__pitch_auto_mode": "rhythm_yt", "__pitch_auto_status": "running_render"}),
+    )
+    stale_snapshot = await st_e.get_video_job(jid_ovf)
+    await st_e.cancel_video_job_atomic(jid_ovf)
+    await video_flow._upsert_overflow_breakdown_message(fake_bot, st_e, stale_snapshot, 265715923, "<b>Сцены</b>")
+    ov_after_ovf = (await st_e.get_video_job(jid_ovf)).job_overrides()
+    assert ov_after_ovf["__pitch_auto_status"] == "cancelled"
+    assert ov_after_ovf.get("__preview_breakdown_msg_id")
+
+    # 9) Pass-2 Blocker #1: ручной `vid:ytgo:<id>:public` работает без TypeError и синхронизирует дайджест питчера
+    synced_batches: list[tuple[int, int]] = []
+
+    async def on_sync_cb(_b, cid: int, bid: int) -> None:
+        synced_batches.append((cid, bid))
+
+    vctx.on_pitch_batch_sync_cb = on_sync_cb
+    vrouter = video_flow.create_video_router(vctx)
+    cb_video_fn = vrouter.callback_query.handlers[0].callback
+
+    jid_man_yt = await st_e.create_video_job(user_id=265715923, source_text="ManualYT", state="done", theme="cartoon")
+    await st_e.update_video_job(
+        jid_man_yt,
+        mp4_path=str(mp4_r),
+        job_overrides_json=json.dumps(
+            {"__pitch_auto_mode": "rhythm_yt", "__pitch_auto_status": "manual_takeover", "__pitch_batch_id": "77"}
+        ),
+    )
+
+    class _YtGoCQ:
+        data = f"vid:ytgo:{jid_man_yt}:public"
+        from_user = SimpleNamespace(id=265715923, username="owner")
+        bot = fake_bot
+        message = SimpleNamespace(
+            chat=SimpleNamespace(id=265715923),
+            message_id=888,
+            caption=None,
+            text="preview",
+            edit_text=lambda *_a, **_kw: asyncio.sleep(0),
+            edit_reply_markup=lambda *_a, **_kw: asyncio.sleep(0),
+        )
+
+        async def answer(self, *_a, **_kw):
+            return None
+
+    await cb_video_fn(_YtGoCQ())
+    j_man_after = await st_e.get_video_job(jid_man_yt)
+    assert j_man_after.job_overrides().get("__yt_video_id")
+    assert j_man_after.job_overrides().get("__pitch_auto_status") == "uploaded_yt"
+    assert synced_batches == [(265715923, 77)]
+
+    # 10) Pass-2 Blocker #3 + #4: реальный `start_preview_step` переживает сбой `send_message`,
+    # а при параллельной отмене во время сбоя `runner.launch` НЕ воскрешает `cancelled` обратно в `script_edit`!
+    vctx_real_start = video_flow.VideoFlowContext(
+        st=st_e,
+        admin_id=265715923,
+        list_channels_cb=lambda *_a, **_kw: [],
+        run_essay_cb=lambda *_a, **_kw: None,
+    )
+    jid_tg_err = await st_e.create_video_job(user_id=265715923, source_text="TgErr", state="script_edit", theme="cartoon")
+    wd_tg = vctx_real_start.make_work_dir(jid_tg_err)
+    wd_tg.mkdir(parents=True, exist_ok=True)
+    await st_e.update_video_job(
+        jid_tg_err,
+        work_dir=str(wd_tg),
+        script_json=json.dumps({"theme": "cartoon", "lang": "ru", "voiceover_ru": "Тест.", "beats": [{"index": 1}]}),
+    )
+
+    class _FlakyTgBot(_FakeBot):
+        async def send_message(self, *_a, **_kw):
+            raise RuntimeError("Telegram 502 Bad Gateway")
+
+    launched_units: list[str] = []
+
+    async def fake_launch_ok(**kw):
+        launched_units.append(str(kw["unit_name"]))
+
+    async def fake_await_noop(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(vctx_real_start.runner, "launch", fake_launch_ok)
+    monkeypatch.setattr(vctx_real_start, "_await_preview_pipeline", fake_await_noop)
+    ok_tg = await vctx_real_start.start_preview_step(_FlakyTgBot(), 265715923, jid_tg_err)
+    assert ok_tg is True and len(launched_units) == 1
+    await st_e.update_video_job(jid_tg_err, state="preview_ready", unit_name="")
+
+    # Теперь проверяем отмену задачи прямо в момент падения `runner.launch`
+    jid_cancel_race = await st_e.create_video_job(user_id=265715923, source_text="CancelRace", state="script_edit", theme="cartoon")
+    wd_cr = vctx_real_start.make_work_dir(jid_cancel_race)
+    wd_cr.mkdir(parents=True, exist_ok=True)
+    await st_e.update_video_job(
+        jid_cancel_race,
+        work_dir=str(wd_cr),
+        script_json=json.dumps({"theme": "cartoon", "lang": "ru", "voiceover_ru": "Тест.", "beats": [{"index": 1}]}),
+        job_overrides_json=json.dumps({"__pitch_auto_mode": "rhythm_yt", "__pitch_auto_status": "running_preview"}),
+    )
+
+    async def cancel_then_crash(**_kw):
+        await st_e.cancel_video_job_atomic(jid_cancel_race)
+        raise RuntimeError("systemd transient failure")
+
+    monkeypatch.setattr(vctx_real_start.runner, "launch", cancel_then_crash)
+    ok_cr = await vctx_real_start.start_preview_step(fake_bot, 265715923, jid_cancel_race)
+    assert ok_cr is False
+    j_cr_after = await st_e.get_video_job(jid_cancel_race)
+    assert j_cr_after.state == "cancelled"
+    assert j_cr_after.job_overrides()["__pitch_auto_status"] == "cancelled"
+
+    # 11) Pass-3 Blocker: `disputed` на выходе воркера сценария (`waiting_script` -> `paused_disputed`)
+    # и после добора OSINT на уже взведённой карточке (`armed` -> `paused_disputed`) НЕ запускают автосборку и автозалив!
+    for idx_d, init_st_d in enumerate(("waiting_script", "armed"), start=1):
+        jid_disp = await st_e.create_video_job(user_id=265715923, source_text=f"Disputed_{idx_d}", state="scripting", theme="cartoon")
+        wd_d = vctx.make_work_dir(jid_disp)
+        wd_d.mkdir(parents=True, exist_ok=True)
+        res_d = wd_d / "res_disp.json"
+        ov_d_init = {"__pitch_auto_mode": "rhythm_yt", "__pitch_auto_status": init_st_d, "__pitch_auto_veto_min": "90"}
+        if init_st_d == "armed":
+            ov_d_init["__pitch_auto_deadline_utc"] = "2026-12-31T12:00:00Z"
+        await st_e.update_video_job(
+            jid_disp,
+            work_dir=str(wd_d),
+            job_overrides_json=json.dumps(ov_d_init, ensure_ascii=False),
+        )
+
+        async def fake_wait_disputed(_unit: str, _rp: Path, **_kw):
+            return {
+                "ok": True,
+                "script": {
+                    "theme": "cartoon",
+                    "lang": "ru",
+                    "target_scenes": 4,
+                    "topic_claim_status": "disputed",
+                    "hud_title": "СПОРНЫЙ СЮЖЕТ",
+                    "voiceover_ru": "В вебе нашли опровержение этого заявления.",
+                    "beats": [{"index": i, "title": f"С{i}", "visual": f"К{i}"} for i in range(1, 5)],
+                },
+            }
+
+        monkeypatch.setattr(vctx.runner, "wait_result", fake_wait_disputed)
+        await vctx._await_script(fake_bot, 265715923, jid_disp, f"unit-disp-{idx_d}", res_d)
+        j_disp_saved = await st_e.get_video_job(jid_disp)
+        assert j_disp_saved.state == "script_edit"
+        assert j_disp_saved.job_overrides()["__pitch_auto_status"] == "paused_disputed"
+        assert j_disp_saved.script_dict()["__pitch_auto"]["status"] == "paused_disputed"
+
+    fired_disp = await vctx.trigger_due_pitch_auto_jobs(
+        fake_bot, now_utc=datetime(2026, 12, 31, 15, 0, tzinfo=timezone.utc)
+    )
+    assert fired_disp == []
+
+    # 12) Pass-4 Blocker: `start_script_step` передаёт пустой `topic_claim_status` при `confirmed` в overrides
+    # (чтобы реальный `classify_topic_claim_status` в воркере сам поймал `CLAIM_STATUS: disputed` / `[COMMUNITY NOTE]`),
+    # но передаёт липкий `"disputed"`, если сюжет УЖЕ помечен спорным!
+    video_flow._ensure_twidgest_on_sys_path()
+    from core import canvas_story_engine as cse  # type: ignore[import-not-found]
+
+    captured_payloads: list[dict] = []
+
+    async def capture_script_launch(**kw):
+        captured_payloads.append(dict(kw["request_payload"]))
+
+    async def noop_await_script(*_a, **_kw):
+        return None
+
+    monkeypatch.setattr(vctx_real_start.runner, "launch", capture_script_launch)
+    monkeypatch.setattr(vctx_real_start, "_await_script", noop_await_script)
+
+    jid_p_conf = await st_e.create_video_job(
+        user_id=265715923,
+        source_text="Robot startup claims 1000x battery [COMMUNITY NOTE: debunked fake]",
+        state="choose_format",
+        theme="cartoon",
+    )
+    wd_pc = vctx_real_start.make_work_dir(jid_p_conf)
+    wd_pc.mkdir(parents=True, exist_ok=True)
+    await st_e.update_video_job(
+        jid_p_conf,
+        work_dir=str(wd_pc),
+        job_overrides_json=json.dumps({"topic_claim_status": "confirmed", "__pitch_auto_mode": "rhythm_yt"}),
+    )
+    assert await vctx_real_start.start_script_step(fake_bot, 265715923, jid_p_conf) is True
+    assert captured_payloads[-1]["topic_claim_status"] == ""
+    assert (
+        cse.classify_topic_claim_status(
+            captured_payloads[-1]["source_text"],
+            osint_brief="CLAIM_STATUS: disputed\nНезависимые тесты опровергли заявление.",
+            explicit_status=captured_payloads[-1]["topic_claim_status"],
+        )
+        == "disputed"
+    )
+    # И `_keep_script_without_new_facts` НЕ глотает новый `CLAIM_STATUS: disputed` как «нет новых фактов»
+    await st_e.update_video_job(
+        jid_p_conf,
+        state="scripting",
+        unit_name="",
+        script_json=json.dumps({"theme": "cartoon", "topic_claim_status": "confirmed", "voiceover_ru": "Старый текст."}),
+    )
+    j_pc_loaded = await st_e.get_video_job(jid_p_conf)
+    kept_disp = await vctx_real_start._keep_script_without_new_facts(
+        fake_bot,
+        265715923,
+        j_pc_loaded,
+        wd_pc,
+        "CLAIM_STATUS: disputed",
+        "",
+        j_pc_loaded,
+    )
+    assert kept_disp is False
+    await st_e.update_video_job(jid_p_conf, state="script_edit", unit_name="")
+
+    jid_p_sticky = await st_e.create_video_job(
+        user_id=265715923,
+        source_text="Already disputed claim",
+        state="choose_format",
+        theme="cartoon",
+    )
+    wd_ps = vctx_real_start.make_work_dir(jid_p_sticky)
+    wd_ps.mkdir(parents=True, exist_ok=True)
+    await st_e.update_video_job(
+        jid_p_sticky,
+        work_dir=str(wd_ps),
+        job_overrides_json=json.dumps({"topic_claim_status": "disputed"}),
+    )
+    assert await vctx_real_start.start_script_step(fake_bot, 265715923, jid_p_sticky) is True
+    assert captured_payloads[-1]["topic_claim_status"] == "disputed"
+    await st_e.update_video_job(jid_p_sticky, state="script_edit", unit_name="")
+
+    # 13) Pass-5 Blocker: нейтральный `source_text`, в `osint_brief.json` закэширован `confirmed` с верным `source_hash`,
+    # задача `armed`, а повторный `start_script_step(force_osint=True)` получает `CLAIM_STATUS: disputed` БЕЗ цифр:
+    # кэш обязан обновиться, воркер получает новый `disputed`-бриф, а `_await_script` ставит `paused_disputed`!
+    import hashlib as _hashlib_t
+
+    neutral_src = "Robot startup unveiled a new home battery prototype on stage today"
+    neutral_hash = _hashlib_t.sha256(neutral_src.encode("utf-8")).hexdigest()[:16]
+
+    async def fake_disputed_enrich_no_nums(_q: str):
+        return ("CLAIM_STATUS: disputed\n- Независимые тесты опровергли заявление стартапа.", 0.0, 0, 0)
+
+    vctx_real_start.enrich_short_cb = fake_disputed_enrich_no_nums
+    vctx_real_start.on_pitch_batch_sync_cb = on_sync_cb
+    synced_batches.clear()
+
+    jid_cache_disp = await st_e.create_video_job(
+        user_id=265715923,
+        source_text=neutral_src,
+        state="script_edit",
+        theme="cartoon",
+    )
+    wd_cd = vctx_real_start.make_work_dir(jid_cache_disp)
+    wd_cd.mkdir(parents=True, exist_ok=True)
+    (wd_cd / "osint_brief.json").write_text(
+        json.dumps(
+            {
+                "source_hash": neutral_hash,
+                "brief": "CLAIM_STATUS: confirmed\n- Презентация прошла в Сан-Франциско.",
+                "from_pitch": True,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    await st_e.update_video_job(
+        jid_cache_disp,
+        work_dir=str(wd_cd),
+        script_json=json.dumps(
+            {
+                "theme": "cartoon",
+                "lang": "ru",
+                "topic_claim_status": "confirmed",
+                "voiceover_ru": "Стартап показал новую домашнюю батарею на сцене.",
+                "beats": [{"index": 1, "title": "С1", "visual": "К1"}],
+                "__pitch_auto": {
+                    "mode": "rhythm_yt",
+                    "status": "armed",
+                    "deadline_utc": "2026-12-31T14:00:00Z",
+                    "veto_min": 90,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        job_overrides_json=json.dumps(
+            {
+                "topic_claim_status": "confirmed",
+                "__pitch_auto_mode": "rhythm_yt",
+                "__pitch_auto_status": "armed",
+                "__pitch_auto_deadline_utc": "2026-12-31T14:00:00Z",
+                "__pitch_auto_veto_min": "90",
+                "__pitch_batch_id": "88",
+            },
+            ensure_ascii=False,
+        ),
+    )
+
+    assert await vctx_real_start.start_script_step(fake_bot, 265715923, jid_cache_disp, force_osint=True) is True
+    last_pl = captured_payloads[-1]
+    assert "CLAIM_STATUS: disputed" in last_pl["osint_brief"]
+    assert "Сан-Франциско" in last_pl["osint_brief"]  # прежняя фактура сохранена без старого CLAIM_STATUS!
+    computed_claim = cse.classify_topic_claim_status(
+        last_pl["source_text"],
+        osint_brief=last_pl["osint_brief"],
+        explicit_status=last_pl["topic_claim_status"],
+    )
+    assert computed_claim == "disputed"
+
+    async def fake_worker_returns_computed(_u: str, _rp: Path, **_kw):
+        return {
+            "ok": True,
+            "script": {
+                "theme": "cartoon",
+                "lang": "ru",
+                "target_scenes": 4,
+                "topic_claim_status": computed_claim,
+                "hud_title": "БАТАРЕЯ ПОД ВОПРОСОМ",
+                "voiceover_ru": "Стартап показал батарею, но независимые тесты опровергли заявление.",
+                "beats": [{"index": i, "title": f"С{i}", "visual": f"К{i}"} for i in range(1, 5)],
+            },
+        }
+
+    monkeypatch.setattr(vctx.runner, "wait_result", fake_worker_returns_computed)
+    await vctx._await_script(fake_bot, 265715923, jid_cache_disp, "unit-cd", wd_cd / "res_cd.json")
+    j_cd_after = await st_e.get_video_job(jid_cache_disp)
+    assert j_cd_after.job_overrides()["__pitch_auto_status"] == "paused_disputed"
+    assert j_cd_after.script_dict()["__pitch_auto"]["status"] == "paused_disputed"
+
+    # Повторный `force_osint=True` на УЖЕ спорном сценарии без новых фактов идёт через `_keep_script_without_new_facts` и сохраняет `paused_disputed` + синхронизацию дайджеста
+    await st_e.update_video_job(
+        jid_cache_disp,
+        job_overrides_json=json.dumps(
+            {
+                **j_cd_after.job_overrides(),
+                "__pitch_auto_status": "armed",
+            },
+            ensure_ascii=False,
+        ),
+    )
+    synced_batches.clear()
+    assert await vctx_real_start.start_script_step(fake_bot, 265715923, jid_cache_disp, force_osint=True) is False
+    assert (await st_e.get_video_job(jid_cache_disp)).job_overrides()["__pitch_auto_status"] == "paused_disputed"
+    assert (265715923, 88) in synced_batches
+    assert "Сан-Франциско" in (wd_cd / "osint_brief.json").read_text(encoding="utf-8")

@@ -367,7 +367,10 @@ def _apply_script_variant(script: dict[str, Any], variant_index: int) -> dict[st
     """Мгновенно (`$0.00`, без вызова Opus) переключает активный вариант хука/ракурса в `script_json`."""
     _ensure_twidgest_on_sys_path()
     from core.canvas_story_engine import apply_script_variant  # type: ignore[import-not-found]
-    return apply_script_variant(script, variant_index)
+    res = apply_script_variant(script, variant_index)
+    if isinstance(script, dict) and isinstance(script.get("__pitch_auto"), dict) and isinstance(res, dict):
+        res.setdefault("__pitch_auto", dict(script["__pitch_auto"]))
+    return res
 
 
 def _manual_edits() -> Any:
@@ -405,7 +408,10 @@ def _apply_scene_media_modes(script: dict[str, Any], commands: list[tuple[int, s
     """Переключает режим сцен в `script_json` за `$0.00`, не меняя текст озвучки и описания кадров."""
     _ensure_twidgest_on_sys_path()
     from core.canvas_story_engine import apply_scene_media_modes  # type: ignore[import-not-found]
-    return apply_scene_media_modes(script, commands)
+    res_sc, changed = apply_scene_media_modes(script, commands)
+    if isinstance(script, dict) and isinstance(script.get("__pitch_auto"), dict) and isinstance(res_sc, dict):
+        res_sc.setdefault("__pitch_auto", dict(script["__pitch_auto"]))
+    return res_sc, changed
 
 
 def _media_scene_numbers(script: dict[str, Any] | None) -> list[int]:
@@ -1163,10 +1169,22 @@ def _get_card_rev(job: store.VideoJob | None) -> int:
     return int(raw) if raw.isdigit() else 0
 
 
-def _bump_card_rev_overrides(job: store.VideoJob | None) -> tuple[int, str]:
+def _bump_card_rev_overrides(
+    job: store.VideoJob | None,
+    *,
+    script: dict[str, Any] | None = None,
+) -> tuple[int, str]:
     ov = dict(job.job_overrides()) if job is not None else {}
     nxt = (int(str(ov.get("__card_rev") or "0")) if str(ov.get("__card_rev") or "0").isdigit() else 0) + 1
     ov["__card_rev"] = str(nxt)
+    if job is not None and str(ov.get("__pitch_auto_mode") or "") == "rhythm_yt":
+        cur_auto = str(ov.get("__pitch_auto_status") or "")
+        if job.state == "script_edit" and cur_auto == "armed":
+            _touch_pitch_auto_on_edit(ov, script)
+        elif cur_auto in ("running_preview", "running_render"):
+            ov["__pitch_auto_status"] = "manual_takeover"
+            if isinstance(script, dict) and isinstance(script.get("__pitch_auto"), dict):
+                script["__pitch_auto"]["status"] = "manual_takeover"
     return nxt, json.dumps(ov, ensure_ascii=False)
 
 
@@ -1957,13 +1975,42 @@ async def _upsert_overflow_breakdown_message(
         except Exception:
             pass
     sent = await bot.send_message(chat_id, safe_html, parse_mode="HTML")
-    ov[override_key] = str(sent.message_id)
-    await st.update_video_job(job.id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
+    if hasattr(st, "patch_video_job_overrides_atomic"):
+        await st.patch_video_job_overrides_atomic(job.id, {override_key: str(sent.message_id)})
+    else:
+        ov[override_key] = str(sent.message_id)
+        await st.update_video_job(job.id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
     return int(sent.message_id)
 
 
 DEFAULT_PITCH_AUTO_VETO_MINUTES: int = 90
+MIN_POST_EDIT_VETO_MINUTES: int = 20
+MAX_PITCH_AUTO_OVERDUE_MINUTES: int = 180
+MAX_PITCH_AUTO_START_RETRIES: int = 3
+PITCH_AUTO_RETRY_BACKOFF_SEC: int = 120
 _PITCH_MSK_TZ = timezone(timedelta(hours=3))
+
+
+def _is_job_claim_disputed(ov: dict[str, Any] | None, script: dict[str, Any] | None = None) -> bool:
+    """Возвращает True, если OSINT или воркер сценария пометил сюжет как `disputed` (спорный/опровергнутый)."""
+    if isinstance(ov, dict) and str(ov.get("topic_claim_status") or "").strip().lower() == "disputed":
+        return True
+    if isinstance(script, dict) and str(script.get("topic_claim_status") or "").strip().lower() == "disputed":
+        return True
+    return False
+
+
+def _classify_claim_status_safe(source_text: str, osint_brief: str = "") -> str:
+    """Безопасный вызов `canvas_story_engine.classify_topic_claim_status` с regex-fallback."""
+    try:
+        _ensure_twidgest_on_sys_path()
+        from core import canvas_story_engine as _cse_cls  # type: ignore[import-not-found]
+
+        return str(_cse_cls.classify_topic_claim_status(source_text, osint_brief=osint_brief) or "").strip().lower()
+    except Exception:
+        if re.search(r"CLAIM_STATUS\s*:\s*disputed\b", f"{osint_brief}\n{source_text}", re.I):
+            return "disputed"
+        return ""
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -1979,6 +2026,34 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+def _touch_pitch_auto_on_edit(
+    ov: dict[str, Any],
+    script: dict[str, Any] | None = None,
+    *,
+    now_utc: datetime | None = None,
+) -> None:
+    """Продлевает окно вето минимум на 20 мин после любой правки на Шаге 1 и синхронизирует `script['__pitch_auto']`."""
+    if str(ov.get("__pitch_auto_mode") or "") != "rhythm_yt":
+        return
+    if str(ov.get("__pitch_auto_status") or "") != "armed":
+        return
+    now = now_utc or datetime.now(timezone.utc)
+    min_dl = now + timedelta(minutes=MIN_POST_EDIT_VETO_MINUTES)
+    cur_dl = _parse_iso_utc(ov.get("__pitch_auto_deadline_utc"))
+    eff_dl = max(cur_dl, min_dl) if cur_dl is not None else min_dl
+    dl_iso = eff_dl.strftime("%Y-%m-%dT%H:%M:%SZ")
+    ov["__pitch_auto_deadline_utc"] = dl_iso
+    raw_vm = ov.get("__pitch_auto_veto_min") or DEFAULT_PITCH_AUTO_VETO_MINUTES
+    eff_vm = max(1, int(raw_vm) if str(raw_vm).isdigit() else DEFAULT_PITCH_AUTO_VETO_MINUTES)
+    if isinstance(script, dict):
+        script["__pitch_auto"] = {
+            "mode": "rhythm_yt",
+            "status": "armed",
+            "deadline_utc": dl_iso,
+            "veto_min": eff_vm,
+        }
 
 
 def _extract_pitch_auto_info(
@@ -2293,6 +2368,7 @@ class VideoFlowContext:
     enrich_short_cb: Callable[[str], Awaitable[tuple[str, float, int, int]]] | None = None
     unfurl_text_cb: Callable[[str], Awaitable[str]] | None = None
     on_job_rendered_cb: Callable[[int], Awaitable[None]] | None = None
+    on_pitch_batch_sync_cb: Callable[[Bot, int, int], Awaitable[None]] | None = None
     allowed_user_ids: set[int] = field(default_factory=set)
     allowed_usernames: set[str] = field(default_factory=lambda: set(DEFAULT_VIDEO_TESTER_USERNAMES))
     _mg_buffers: dict[str, _MediaGroupBuffer] = field(default_factory=dict)
@@ -2546,13 +2622,16 @@ class VideoFlowContext:
                 log.info("Видео #%d: авто-OSINT пропущен ($0.00, wc=%d, reason=%s)", job.id, wc, gate_reason)
             return ""
 
-        await bot.send_message(
-            chat_id,
-            f"🔎 Видео #{job.id}: ищу в вебе факты сверх исходного поста (~$0.003)…"
-            if force_osint
-            else f"🔎 Видео #{job.id}: короткий пост ({wc} слов, якорь: <code>{gate_reason}</code>) — добираю проверенную фактуру веб-поиском (~$0.003)…",
-            parse_mode="HTML",
-        )
+        try:
+            await bot.send_message(
+                chat_id,
+                f"🔎 Видео #{job.id}: ищу в вебе факты сверх исходного поста (~$0.003)…"
+                if force_osint
+                else f"🔎 Видео #{job.id}: короткий пост ({wc} слов, якорь: <code>{gate_reason}</code>) — добираю проверенную фактуру веб-поиском (~$0.003)…",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
         try:
             query = text_for_check
             if source_gate.is_teaser_without_outcome(text_for_check):
@@ -2561,7 +2640,10 @@ class VideoFlowContext:
         except Exception as exc:
             log.warning("Видео #%d: OSINT-обогащение пропущено (%s)", job.id, exc)
             if force_osint:
-                await bot.send_message(chat_id, f"⚠️ Видео #{job.id}: веб-поиск не сработал, факты не добавлены.")
+                try:
+                    await bot.send_message(chat_id, f"⚠️ Видео #{job.id}: веб-поиск не сработал, факты не добавлены.")
+                except Exception:
+                    pass
             return cached_brief
 
         brief = str(brief or "").strip()
@@ -2582,9 +2664,16 @@ class VideoFlowContext:
             )
             await self.st.add_video_job_cost(job.id, s_cost_f)
 
-        # Повторный поиск без новых фактов не затирает прежнюю справку
-        if cached_brief and not (brief and source_gate.osint_adds_external_facts(brief, text_for_check)):
+        # Повторный поиск без новых фактов не затирает прежнюю справку, КРОМЕ случая, когда свежий OSINT ВПЕРВЫЕ принёс опровержение (`disputed`)!
+        fresh_disputed = bool(brief) and _classify_claim_status_safe(text_for_check, brief) == "disputed"
+        cached_disputed = bool(cached_brief) and _classify_claim_status_safe(text_for_check, cached_brief) == "disputed"
+        newly_disputed = fresh_disputed and not cached_disputed
+        if cached_brief and not newly_disputed and not (brief and source_gate.osint_adds_external_facts(brief, text_for_check)):
             return cached_brief
+        if newly_disputed and cached_brief:
+            prev_body = re.sub(r"(?im)^\s*CLAIM_STATUS\s*:.*$", "", cached_brief).strip()
+            if prev_body:
+                brief = f"{brief}\n{prev_body}".strip()[:1800]
         if brief:
             wd.mkdir(parents=True, exist_ok=True)
             tmp = cache_p.with_suffix(".json.tmp")
@@ -2618,38 +2707,64 @@ class VideoFlowContext:
         src = str(job.source_text or "").strip()
         if unf.get("original_text") == src and str(unf.get("enriched_text") or "").strip():
             src = str(unf["enriched_text"]).strip()
+        det_claim_k = _classify_claim_status_safe(src, osint_brief)
+        if det_claim_k == "disputed" and str(script.get("topic_claim_status") or "").strip().lower() != "disputed":
+            # Новое опровержение — обязательно переписываем сценарий с оговоркой и снимаем Zero-HIL в `_await_script`!
+            return False
         if source_gate.osint_adds_external_facts(osint_brief, src):
             return False
         source_gate.apply_source_gate(
             script, src, osint_brief=osint_brief, osint_requested=True, previous_fit=str(script.get("visual_fit") or "")
         )
+        ov_k = job.job_overrides()
+        if det_claim_k == "disputed" or _is_job_claim_disputed(ov_k, script):
+            script["topic_claim_status"] = "disputed"
+            if str(ov_k.get("__pitch_auto_mode") or "") == "rhythm_yt":
+                if hasattr(self.st, "set_pitch_auto_status_atomic"):
+                    await self.st.set_pitch_auto_status_atomic(
+                        job.id,
+                        "paused_disputed",
+                        allowed_from_statuses=("waiting_script", "armed"),
+                        extra_overrides={"topic_claim_status": "disputed"},
+                    )
+                if isinstance(script.get("__pitch_auto"), dict):
+                    script["__pitch_auto"]["status"] = "paused_disputed"
+                await self._notify_pitch_batch_sync(bot, chat_id, ov_k.get("__pitch_batch_id"))
+        fresh_ov_k = ((await self.st.get_video_job(job.id)) or job).job_overrides()
         head = f"🔎 Видео #{job.id}: поиск не дал новых данных сверх исходного поста, сценарий оставил без изменений."
         if before.state == "preview_ready":
             # Готовое превью остаётся в силе: переозвучивать нечего
             await self.st.update_video_job_if_state(
                 job.id, ("scripting",), state="preview_ready", unit_name=before.unit_name, result_path=before.result_path
             )
-            await bot.send_message(chat_id, head)
+            try:
+                await bot.send_message(chat_id, head)
+            except Exception:
+                pass
             return True
         if not await self.st.update_video_job_if_state(
             job.id, ("scripting",), state="script_edit", unit_name="", script_json=json.dumps(script, ensure_ascii=False)
         ):
             return True
         ev_osint = _load_evidence_media(job)
-        sent = await bot.send_message(
-            chat_id,
-            f"{head}\n\n"
-            + _format_script_card(
-                job.id,
-                script,
-                assets_count=len(job.media_paths()),
-                evidence_media=ev_osint,
-                initial_script=job.initial_script_dict() if hasattr(job, "initial_script_dict") else None,
-            ),
-            parse_mode="HTML",
-            reply_markup=_kb_script_edit(job.id, script=script, evidence_media=ev_osint),
-        )
-        await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
+        try:
+            sent = await bot.send_message(
+                chat_id,
+                f"{head}\n\n"
+                + _format_script_card(
+                    job.id,
+                    script,
+                    assets_count=len(job.media_paths()),
+                    evidence_media=ev_osint,
+                    initial_script=job.initial_script_dict() if hasattr(job, "initial_script_dict") else None,
+                    job_overrides=fresh_ov_k,
+                ),
+                parse_mode="HTML",
+                reply_markup=_kb_script_edit(job.id, script=script, evidence_media=ev_osint, job_overrides=fresh_ov_k),
+            )
+            await self.st.update_video_job_if_state(job.id, ("script_edit",), card_msg_id=sent.message_id)
+        except Exception:
+            pass
         return True
 
     async def start_script_step(
@@ -2686,7 +2801,10 @@ class VideoFlowContext:
                     return False
 
         async def _notify(txt: str) -> None:
-            await bot.send_message(chat_id, txt)
+            try:
+                await bot.send_message(chat_id, txt)
+            except Exception:
+                pass
 
         ok, att, unit_name, res_path = await self._claim_or_notify(
             job_id, allowed_from, "scripting", "script", _notify
@@ -2743,7 +2861,10 @@ class VideoFlowContext:
             mode_lbl = f"пишу сценарий и план ({sc_count_lbl})"
         lang_tag = "🇬🇧 EN" if job_lang == "en" else "🇷🇺 RU"
         theme_tag = _theme_badge(job_theme)
-        await bot.send_message(chat_id, f"✍️ Видео #{job_id} ({lang_tag} · {theme_tag}): {mode_lbl}…")
+        try:
+            await bot.send_message(chat_id, f"✍️ Видео #{job_id} ({lang_tag} · {theme_tag}): {mode_lbl}…")
+        except Exception as tg_exc:
+            log.warning("Telegram progress message failed in start_script_step #%d: %s", job_id, tg_exc)
 
         cur_sc_for_step = {} if fresh_format_regen else (job.script_dict() or {})
         ov_for_pver = job.job_overrides()
@@ -2752,10 +2873,12 @@ class VideoFlowContext:
             if cur_beats_cnt in (4, 5, 6):
                 step_target_scenes = cur_beats_cnt
         if fresh_format_regen:
-            ov_for_pver["__reset_initial_script"] = "1"
-            new_ov_regen_s = json.dumps(ov_for_pver, ensure_ascii=False)
-            await self.st.update_video_job(job_id, job_overrides_json=new_ov_regen_s)
-            job.job_overrides_json = new_ov_regen_s
+            if hasattr(self.st, "patch_video_job_overrides_atomic"):
+                ov_for_pver = await self.st.patch_video_job_overrides_atomic(job_id, {"__reset_initial_script": "1"})
+            else:
+                ov_for_pver["__reset_initial_script"] = "1"
+                await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_for_pver, ensure_ascii=False))
+            job.job_overrides_json = json.dumps(ov_for_pver, ensure_ascii=False)
         existing_pver = str(
             getattr(job, "prompt_version", "")
             or ov_for_pver.get("prompt_version")
@@ -2793,6 +2916,7 @@ class VideoFlowContext:
             "prompt_version": step_prompt_ver,
             "n_scenes": step_target_scenes,
             "flexible_scenes": flex_scenes_flag,
+            "topic_claim_status": "disputed" if _is_job_claim_disputed(ov_step, cur_sc_for_step) else "",
         }
         try:
             async with GLOBAL_WORKER_SEM:
@@ -2808,13 +2932,25 @@ class VideoFlowContext:
                 )
         except Exception as exc:
             prev = "script_edit" if job.script_dict() else "choose_format"
-            await self.st.update_video_job(job_id, state=prev, unit_name="", error_text=str(exc)[:350])
-            sent = await bot.send_message(
-                chat_id,
-                f"⚠️ Не удалось запустить генерацию сценария #{job_id}: {str(exc)[:220]}",
-                reply_markup=_kb_retry_step(job_id, "script"),
+            await self._mark_pitch_auto_failed(job_id)
+            rolled = await self.st.update_video_job_if_state(
+                job_id, ("scripting",), state=prev, unit_name="", error_text=str(exc)[:350]
             )
-            await self.st.update_video_job(job_id, card_msg_id=sent.message_id)
+            if rolled:
+                try:
+                    sent = await bot.send_message(
+                        chat_id,
+                        f"⚠️ Не удалось запустить генерацию сценария #{job_id}: {str(exc)[:220]}",
+                        reply_markup=_kb_retry_step(job_id, "script"),
+                    )
+                    await self.st.update_video_job_if_state(job_id, (prev,), card_msg_id=sent.message_id)
+                except Exception:
+                    pass
+            return False
+
+        post_sc_j = await self.st.get_video_job(job_id)
+        if not post_sc_j or post_sc_j.state == "cancelled":
+            await self.runner.stop(unit_name)
             return False
 
         _track_task(self._await_script(bot, chat_id, job_id, unit_name, res_path))
@@ -2852,6 +2988,7 @@ class VideoFlowContext:
                 if failed and isinstance(failed[0], dict) and failed[0].get("reason"):
                     reason_hint = f"\n<i>Причина: {html.escape(str(failed[0]['reason'])[:140])}</i>"
                 err = str(res.get("error") or "Не удалось вытащить текст по ссылке")[:350]
+                await self._mark_pitch_auto_failed(job_id)
                 if await self.st.update_video_job_if_state(
                     job_id, ("scripting",), state="needs_source_text", unit_name="", error_text=err
                 ):
@@ -2876,17 +3013,19 @@ class VideoFlowContext:
                     reason_hint = f"\n<i>Причина: {html.escape(str(failed[0]['reason'])[:140])}</i>"
                 err = str(res.get("error") or "Не удалось вытащить текст по ссылке из правки")[:350]
                 fallback_state = "script_edit" if job.script_dict() else "choose_format"
+                await self._mark_pitch_auto_failed(job_id)
                 if await self.st.update_video_job_if_state(
                     job_id, ("scripting",), state=fallback_state, unit_name="", error_text=err
                 ):
-                    cur_sc_keep = job.script_dict() or {}
-                    ev_keep = _load_evidence_media(job)
+                    fresh_keep_j = await self.st.get_video_job(job_id) or job
+                    cur_sc_keep = fresh_keep_j.script_dict() or {}
+                    ev_keep = _load_evidence_media(fresh_keep_j)
                     sent = await bot.send_message(
                         chat_id,
                         f"🔒 <b>Видео #{job_id}: не удалось раскрыть ссылку из правки</b> "
                         f"(пост удалён, закрыт или недоступен). Черновик сохранён — пришли текст поста прямо сообщением.{reason_hint}",
                         parse_mode="HTML",
-                        reply_markup=_kb_script_edit(job_id, script=cur_sc_keep, evidence_media=ev_keep)
+                        reply_markup=_kb_script_edit(job_id, script=cur_sc_keep, evidence_media=ev_keep, job_overrides=fresh_keep_j.job_overrides())
                         if cur_sc_keep
                         else _kb_retry_step(job_id, "script"),
                     )
@@ -2898,6 +3037,7 @@ class VideoFlowContext:
             if not res.get("ok") or not isinstance(res.get("script"), dict):
                 err = str(res.get("error") or "Неизвестная ошибка генерации сценария")[:350]
                 fallback_state = "script_edit" if job.script_dict() else "choose_format"
+                await self._mark_pitch_auto_failed(job_id)
                 if await self.st.update_video_job_if_state(
                     job_id, ("scripting",), state=fallback_state, unit_name="", error_text=err
                 ):
@@ -2964,21 +3104,32 @@ class VideoFlowContext:
             eff_claim_saved = str(script.get("topic_claim_status") or ov_sc.get("topic_claim_status") or "confirmed").strip().lower()
             script["topic_claim_status"] = eff_claim_saved
             ov_sc["topic_claim_status"] = eff_claim_saved
+            paused_for_disputed = False
             if str(ov_sc.get("__pitch_auto_mode") or "") == "rhythm_yt":
                 cur_auto_st = str(ov_sc.get("__pitch_auto_status") or "waiting_script").strip()
                 raw_vmin = ov_sc.get("__pitch_auto_veto_min") or DEFAULT_PITCH_AUTO_VETO_MINUTES
                 eff_vmin = max(1, int(raw_vmin) if str(raw_vmin).isdigit() else DEFAULT_PITCH_AUTO_VETO_MINUTES)
-                if cur_auto_st in ("", "waiting_script"):
+                if eff_claim_saved == "disputed" and cur_auto_st in ("", "waiting_script", "armed"):
+                    ov_sc["__pitch_auto_status"] = "paused_disputed"
+                    script["__pitch_auto"] = {
+                        "mode": "rhythm_yt",
+                        "status": "paused_disputed",
+                        "veto_min": eff_vmin,
+                    }
+                    paused_for_disputed = True
+                elif cur_auto_st in ("", "waiting_script"):
                     dl_iso = (datetime.now(timezone.utc) + timedelta(minutes=eff_vmin)).strftime("%Y-%m-%dT%H:%M:%SZ")
                     ov_sc["__pitch_auto_status"] = "armed"
                     ov_sc["__pitch_auto_deadline_utc"] = dl_iso
-                if ov_sc.get("__pitch_auto_status") == "armed" and ov_sc.get("__pitch_auto_deadline_utc"):
                     script["__pitch_auto"] = {
                         "mode": "rhythm_yt",
                         "status": "armed",
-                        "deadline_utc": str(ov_sc["__pitch_auto_deadline_utc"]),
+                        "deadline_utc": dl_iso,
                         "veto_min": eff_vmin,
                     }
+                elif cur_auto_st == "armed":
+                    # После «Другой угол» / LLM-правки даём минимум 20 свежих минут на чтение нового варианта!
+                    _touch_pitch_auto_on_edit(ov_sc, script)
             reset_init_flag = ov_sc.pop("__reset_initial_script", "") == "1"
             serialized_script = json.dumps(script, ensure_ascii=False)
             update_fields: dict[str, Any] = {
@@ -2998,6 +3149,8 @@ class VideoFlowContext:
 
             if not await self.st.update_video_job_if_state(job_id, ("scripting",), **update_fields):
                 return
+            if paused_for_disputed:
+                await self._notify_pitch_batch_sync(bot, chat_id, ov_sc.get("__pitch_batch_id"))
             unf_meta = res.get("unfurl") if isinstance(res.get("unfurl"), dict) else {}
             unf_summary = str(unf_meta.get("summary") or "") if unf_meta.get("unfurled_count") else ""
             edit_unf_meta = res.get("edit_unfurl") if isinstance(res.get("edit_unfurl"), dict) else {}
@@ -3006,6 +3159,10 @@ class VideoFlowContext:
             fresh_sc_job = await self.st.get_video_job(job_id) or job
             ev_s1 = res.get("evidence_media") if isinstance(res.get("evidence_media"), dict) else _load_evidence_media(fresh_sc_job)
             prefix_parts: list[str] = []
+            if paused_for_disputed:
+                prefix_parts.append(
+                    "🛑 <b>Zero-HIL автозалив снят:</b> сюжет помечен как <code>disputed</code> (спорный/опровергнутый) — только ручной запуск."
+                )
             if edit_unf_summary:
                 prefix_parts.append(f"🔗 Добавил контекст по ссылке: <i>{html.escape(edit_unf_summary[:140])}</i>")
             if isinstance(edit_changes, dict):
@@ -3030,6 +3187,7 @@ class VideoFlowContext:
             await self.st.update_video_job_if_state(job_id, ("script_edit",), card_msg_id=sent.message_id)
         except Exception as exc:
             log.exception("_await_script failed for job #%d", job_id)
+            await self._mark_pitch_auto_failed(job_id)
             job = await self.st.get_video_job(job_id)
             fb = "script_edit" if (job and job.script_dict()) else "failed"
             await self.st.update_video_job_if_state(
@@ -3078,7 +3236,10 @@ class VideoFlowContext:
                         return False
 
         async def _notify(txt: str) -> None:
-            await bot.send_message(chat_id, txt)
+            try:
+                await bot.send_message(chat_id, txt)
+            except Exception:
+                pass
 
         ok, att, unit_name, res_path = await self._claim_or_notify(
             job_id, ("script_edit", "preview_ready", "failed"), "previewing", "pgen", _notify
@@ -3090,17 +3251,25 @@ class VideoFlowContext:
         assert job is not None
         script = job.script_dict()
         if not script:
-            await self.st.update_video_job(job_id, state="choose_format", unit_name="")
-            await bot.send_message(chat_id, f"⚠️ У задачи #{job_id} нет сценария.")
+            await self._mark_pitch_auto_failed(job_id)
+            await self.st.update_video_job_if_state(job_id, ("previewing",), state="choose_format", unit_name="")
+            try:
+                await bot.send_message(chat_id, f"⚠️ У задачи #{job_id} нет сценария.")
+            except Exception:
+                pass
             return False
         vo_chk = _extract_script_voiceover(script)
         live = _is_live_tts_enabled()
         if not vo_chk or (live and len(vo_chk.split()) < 4):
-            await self.st.update_video_job(job_id, state="script_edit", unit_name="")
-            await bot.send_message(
-                chat_id,
-                f"⚠️ У Видео #{job_id} пустой или слишком короткий текст озвучки ({len(vo_chk.split())} слов) — TTS не запущен ($0.00). Нажми «🔄 Другой угол» или пришли текст озвучки.",
-            )
+            await self._mark_pitch_auto_failed(job_id)
+            await self.st.update_video_job_if_state(job_id, ("previewing",), state="script_edit", unit_name="")
+            try:
+                await bot.send_message(
+                    chat_id,
+                    f"⚠️ У Видео #{job_id} пустой или слишком короткий текст озвучки ({len(vo_chk.split())} слов) — TTS не запущен ($0.00). Нажми «🔄 Другой угол» или пришли текст озвучки.",
+                )
+            except Exception:
+                pass
             return False
 
         wd = Path(job.work_dir)
@@ -3122,35 +3291,38 @@ class VideoFlowContext:
         n_media_pgen = len(_media_scene_numbers(script)) if is_nb else 0
         n_ai_pgen = max(0, n_nb_kf - n_media_pgen)
         kf_usd_est = n_ai_pgen * 0.0398
-        if is_nb:
-            icon, look_name, verb, few_w, many_w = _NB_THEME_TEXT[job_theme]
-            media_pgen_tail = f" + {n_media_pgen} медиа источника ($0)" if n_media_pgen else ""
-            await bot.send_message(
-                chat_id,
-                f"{icon} Видео #{job_id} (<b>{look_name}</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'} и {verb} {n_ai_pgen} {few_w if n_ai_pgen in (3, 4) else many_w}{media_pgen_tail} 9:16 через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
-                parse_mode="HTML",
-            )
-        elif is_story:
-            await bot.send_message(
-                chat_id,
-                f"🎭 Видео #{job_id} (<b>Сюжет · Opus 2D</b>): синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'} и пишу свободную процедурную 2D-анимацию по словам (<b>$0.00 T2I</b>)…",
-                parse_mode="HTML",
-            )
-        else:
-            if self.enable_flux and est_flux > 0:
-                visual_note = f" + до {est_flux} Flux-сцен"
-            elif mq_cnt > 0:
-                visual_note = " + 🖼 реальные фото ($0.00)"
+        try:
+            if is_nb:
+                icon, look_name, verb, few_w, many_w = _NB_THEME_TEXT[job_theme]
+                media_pgen_tail = f" + {n_media_pgen} медиа источника ($0)" if n_media_pgen else ""
+                await bot.send_message(
+                    chat_id,
+                    f"{icon} Видео #{job_id} (<b>{look_name}</b>): синтезирую <code>{html.escape(pgen_voice_key)} ({html.escape(job.tts_model)})</code>"
+                    f"{'' if live else ' [MOCK $0]'} и {verb} {n_ai_pgen} {few_w if n_ai_pgen in (3, 4) else many_w}{media_pgen_tail} 9:16 через <code>Google Nano Banana</code> (~${kf_usd_est:.2f})…",
+                    parse_mode="HTML",
+                )
+            elif is_story:
+                await bot.send_message(
+                    chat_id,
+                    f"🎭 Видео #{job_id} (<b>Сюжет · Opus 2D</b>): синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
+                    f"{'' if live else ' [MOCK $0]'} и пишу свободную процедурную 2D-анимацию по словам (<b>$0.00 T2I</b>)…",
+                    parse_mode="HTML",
+                )
             else:
-                visual_note = " + 🖼 Voyager+Vox ($0.00)"
-            await bot.send_message(
-                chat_id,
-                f"🎙 Видео #{job_id}: синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
-                f"{'' if live else ' [MOCK $0]'}{visual_note}, строю живую 2.5D-сцену и контакт-лист 12 кадров…",
-                parse_mode="HTML",
-            )
+                if self.enable_flux and est_flux > 0:
+                    visual_note = f" + до {est_flux} Flux-сцен"
+                elif mq_cnt > 0:
+                    visual_note = " + 🖼 реальные фото ($0.00)"
+                else:
+                    visual_note = " + 🖼 Voyager+Vox ($0.00)"
+                await bot.send_message(
+                    chat_id,
+                    f"🎙 Видео #{job_id}: синтезирую <code>clone_clean ({html.escape(job.tts_model)})</code>"
+                    f"{'' if live else ' [MOCK $0]'}{visual_note}, строю живую 2.5D-сцену и контакт-лист 12 кадров…",
+                    parse_mode="HTML",
+                )
+        except Exception as tg_exc:
+            log.warning("Telegram progress message failed in start_preview_step #%d: %s", job_id, tg_exc)
         scene_t, scene_r = _resolve_scene_timeouts(is_story=is_story)
         pgen_runtime = _compute_scene_unit_runtime_max("preview-gen", is_story=is_story, timeout_s=scene_t, retry_timeout_s=scene_r)
         payload = {
@@ -3192,12 +3364,24 @@ class VideoFlowContext:
             async with GLOBAL_WORKER_SEM:
                 await self.runner.launch(**launch_kwargs)
         except Exception as exc:
-            await self.st.update_video_job(job_id, state="script_edit", unit_name="", error_text=str(exc)[:350])
-            await bot.send_message(
-                chat_id,
-                f"⚠️ Не удалось запустить preview-gen #{job_id}: {str(exc)[:220]}",
-                reply_markup=_kb_retry_step(job_id, "preview"),
+            await self._mark_pitch_auto_failed(job_id)
+            rolled_prev = await self.st.update_video_job_if_state(
+                job_id, ("previewing",), state="script_edit", unit_name="", error_text=str(exc)[:350]
             )
+            if rolled_prev:
+                try:
+                    await bot.send_message(
+                        chat_id,
+                        f"⚠️ Не удалось запустить preview-gen #{job_id}: {str(exc)[:220]}",
+                        reply_markup=_kb_retry_step(job_id, "preview"),
+                    )
+                except Exception:
+                    pass
+            return False
+
+        post_prev_j = await self.st.get_video_job(job_id)
+        if not post_prev_j or post_prev_j.state == "cancelled":
+            await self.runner.stop(unit_name)
             return False
 
         _track_task(self._await_preview_pipeline(bot, chat_id, job_id, att, unit_name, res_path, stage="pgen"))
@@ -3220,7 +3404,10 @@ class VideoFlowContext:
         перечисляет только возвращённые ИИ-сцены, которых на диске нет (обычно пусто, `$0.00`).
         """
         async def _notify(txt: str) -> None:
-            await bot.send_message(chat_id, txt)
+            try:
+                await bot.send_message(chat_id, txt)
+            except Exception:
+                pass
 
         pre_job = await self.st.get_video_job(job_id)
         if not pre_job:
@@ -3277,52 +3464,55 @@ class VideoFlowContext:
         theme_tag = _theme_badge(job_theme)
         is_nb_rb = job_theme in _ACTIVE_NB_THEMES
         tgt_list = [int(x) for x in (target_indices or []) if int(x) > 0]
-        if is_nb_rb and media_toggle:
-            pay_lbl = (
-                f"готового ИИ-кадра сцены {', '.join('#' + str(x) for x in tgt_list)} нет, рисую заново: ~${len(tgt_list) * 0.04:.2f}"
-                if tgt_list
-                else "<b>$0.00</b>, остальные кадры и озвучка не меняются"
-            )
-            await bot.send_message(
-                chat_id,
-                f"📎 Видео #{job_id} ({theme_tag}): переключаю сцены ({pay_lbl})…",
-                parse_mode="HTML",
-            )
-        elif is_nb_rb:
-            est_rb_usd = (len(tgt_list) if tgt_list else 4) * 0.04
-            scope_lbl = (
-                f"только сцену {', '.join('#' + str(x) for x in tgt_list)} (~${est_rb_usd:.2f}"
-                if tgt_list
-                else f"кадры раскадровки (~${est_rb_usd:.2f}"
-            )
-            await bot.send_message(
-                chat_id,
-                f"🔄 Видео #{job_id} ({theme_tag}): обновляю {scope_lbl} · <b>$0.00 TTS</b>)…",
-                parse_mode="HTML",
-            )
-        elif job_theme == "three3d":
-            await bot.send_message(
-                chat_id,
-                f"🔄 Видео #{job_id} ({theme_tag}): собираю 3D-сцену Three.js + рентген-план "
-                f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
-                parse_mode="HTML",
-            )
-        elif job_theme == "story":
-            st_lbl = _active_scene_model("story").capitalize()
-            await bot.send_message(
-                chat_id,
-                f"🔄 Видео #{job_id} ({theme_tag}): рисую процедурный 2D-мультфильм через {st_lbl} "
-                f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
-                parse_mode="HTML",
-            )
-        else:
-            sc_lbl = _active_scene_model(job_theme).capitalize()
-            await bot.send_message(
-                chat_id,
-                f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через {sc_lbl} "
-                f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
-                parse_mode="HTML",
-            )
+        try:
+            if is_nb_rb and media_toggle:
+                pay_lbl = (
+                    f"готового ИИ-кадра сцены {', '.join('#' + str(x) for x in tgt_list)} нет, рисую заново: ~${len(tgt_list) * 0.04:.2f}"
+                    if tgt_list
+                    else "<b>$0.00</b>, остальные кадры и озвучка не меняются"
+                )
+                await bot.send_message(
+                    chat_id,
+                    f"📎 Видео #{job_id} ({theme_tag}): переключаю сцены ({pay_lbl})…",
+                    parse_mode="HTML",
+                )
+            elif is_nb_rb:
+                est_rb_usd = (len(tgt_list) if tgt_list else 4) * 0.04
+                scope_lbl = (
+                    f"только сцену {', '.join('#' + str(x) for x in tgt_list)} (~${est_rb_usd:.2f}"
+                    if tgt_list
+                    else f"кадры раскадровки (~${est_rb_usd:.2f}"
+                )
+                await bot.send_message(
+                    chat_id,
+                    f"🔄 Видео #{job_id} ({theme_tag}): обновляю {scope_lbl} · <b>$0.00 TTS</b>)…",
+                    parse_mode="HTML",
+                )
+            elif job_theme == "three3d":
+                await bot.send_message(
+                    chat_id,
+                    f"🔄 Видео #{job_id} ({theme_tag}): собираю 3D-сцену Three.js + рентген-план "
+                    f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
+                    parse_mode="HTML",
+                )
+            elif job_theme == "story":
+                st_lbl = _active_scene_model("story").capitalize()
+                await bot.send_message(
+                    chat_id,
+                    f"🔄 Видео #{job_id} ({theme_tag}): рисую процедурный 2D-мультфильм через {st_lbl} "
+                    f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
+                    parse_mode="HTML",
+                )
+            else:
+                sc_lbl = _active_scene_model(job_theme).capitalize()
+                await bot.send_message(
+                    chat_id,
+                    f"🔄 Видео #{job_id} ({theme_tag}): пересобираю сцену Canvas v2 через {sc_lbl} "
+                    f"(<b>$0.00 TTS</b>, озвучка уже в кэше)…",
+                    parse_mode="HTML",
+                )
+        except Exception as tg_exc:
+            log.warning("Telegram progress message failed in start_rebuild_scene_step #%d: %s", job_id, tg_exc)
         is_story_rb = job_theme == "story"
         rb_t, rb_r = _resolve_scene_timeouts(is_story=is_story_rb)
         rb_runtime = _compute_scene_unit_runtime_max("rebuild-scene", is_story=is_story_rb, timeout_s=rb_t, retry_timeout_s=rb_r)
@@ -3362,17 +3552,29 @@ class VideoFlowContext:
             async with GLOBAL_WORKER_SEM:
                 await self.runner.launch(**rb_kwargs)
         except Exception as exc:
-            await self.st.update_video_job(job_id, state="scene_failed", unit_name="", error_text=str(exc)[:350])
-            sent = await bot.send_message(
-                chat_id,
-                f"⚠️ Не удалось запустить пересборку сцены #{job_id}: {str(exc)[:220]}",
-                reply_markup=_kb_scene_failed(
-                    job_id,
-                    evidence_media=_load_evidence_media(job),
-                    media_scenes=_media_scene_numbers(job.script_dict()),
-                ),
+            await self._mark_pitch_auto_failed(job_id)
+            rolled_rb = await self.st.update_video_job_if_state(
+                job_id, ("previewing",), state="scene_failed", unit_name="", error_text=str(exc)[:350]
             )
-            await self.st.update_video_job_if_state(job_id, ("scene_failed",), card_msg_id=sent.message_id)
+            if rolled_rb:
+                try:
+                    sent = await bot.send_message(
+                        chat_id,
+                        f"⚠️ Не удалось запустить пересборку сцены #{job_id}: {str(exc)[:220]}",
+                        reply_markup=_kb_scene_failed(
+                            job_id,
+                            evidence_media=_load_evidence_media(job),
+                            media_scenes=_media_scene_numbers(job.script_dict()),
+                        ),
+                    )
+                    await self.st.update_video_job_if_state(job_id, ("scene_failed",), card_msg_id=sent.message_id)
+                except Exception:
+                    pass
+            return False
+
+        post_rb_j = await self.st.get_video_job(job_id)
+        if not post_rb_j or post_rb_j.state == "cancelled":
+            await self.runner.stop(unit_name)
             return False
 
         _track_task(self._await_preview_pipeline(bot, chat_id, job_id, att, unit_name, res_path, stage="rscene"))
@@ -3445,6 +3647,7 @@ class VideoFlowContext:
         *,
         extra_fields: dict[str, Any] | None = None,
     ) -> None:
+        await self._mark_pitch_auto_failed(job_id)
         fields: dict[str, Any] = {
             "state": "scene_failed",
             "scene_source": "scene_failed",
@@ -3564,25 +3767,27 @@ class VideoFlowContext:
                                 "align_path": str(gen_res.get("align_path") or ""),
                             },
                         )
-                    elif await self.st.update_video_job_if_state(
-                        job_id, ("previewing",), state="script_edit", unit_name="", error_text=err
-                    ):
-                        cur_t_fb = _norm_theme(getattr(job, "theme", "dark"))
-                        msg_fb, dedup_fb = self._format_scene_failure_alert(job_id, cur_t_fb, err)
-                        if not self._should_suppress_duplicate_alert(job_id, dedup_fb):
-                            if "http 422" in err.lower() or "fal.ai" in err.lower() or "nano banana" in err.lower():
-                                await bot.send_message(
-                                    chat_id,
-                                    msg_fb,
-                                    parse_mode="HTML",
-                                    reply_markup=_kb_retry_step(job_id, "preview"),
-                                )
-                            else:
-                                await bot.send_message(
-                                    chat_id,
-                                    f"⚠️ Видео #{job_id}: сбой озвучки/сцены — {err}",
-                                    reply_markup=_kb_retry_step(job_id, "preview"),
-                                )
+                    else:
+                        await self._mark_pitch_auto_failed(job_id)
+                        if await self.st.update_video_job_if_state(
+                            job_id, ("previewing",), state="script_edit", unit_name="", error_text=err
+                        ):
+                            cur_t_fb = _norm_theme(getattr(job, "theme", "dark"))
+                            msg_fb, dedup_fb = self._format_scene_failure_alert(job_id, cur_t_fb, err)
+                            if not self._should_suppress_duplicate_alert(job_id, dedup_fb):
+                                if "http 422" in err.lower() or "fal.ai" in err.lower() or "nano banana" in err.lower():
+                                    await bot.send_message(
+                                        chat_id,
+                                        msg_fb,
+                                        parse_mode="HTML",
+                                        reply_markup=_kb_retry_step(job_id, "preview"),
+                                    )
+                                else:
+                                    await bot.send_message(
+                                        chat_id,
+                                        f"⚠️ Видео #{job_id}: сбой озвучки/сцены — {err}",
+                                        reply_markup=_kb_retry_step(job_id, "preview"),
+                                    )
                     return
 
                 meta = gen_res
@@ -3799,14 +4004,16 @@ class VideoFlowContext:
                             job_id,
                             f"Префлайт не пройден даже после self-repair — {err[:240]}",
                         )
-                    elif await self.st.update_video_job_if_state(
-                        job_id, ("previewing",), state="script_edit", unit_name="", error_text=err[:350]
-                    ):
-                        await bot.send_message(
-                            chat_id,
-                            f"⚠️ Видео #{job_id}: префлайт не пройден даже после self-repair — {err[:280]}",
-                            reply_markup=_kb_retry_step(job_id, "preview"),
-                        )
+                    else:
+                        await self._mark_pitch_auto_failed(job_id)
+                        if await self.st.update_video_job_if_state(
+                            job_id, ("previewing",), state="script_edit", unit_name="", error_text=err[:350]
+                        ):
+                            await bot.send_message(
+                                chat_id,
+                                f"⚠️ Видео #{job_id}: префлайт не пройден даже после self-repair — {err[:280]}",
+                                reply_markup=_kb_retry_step(job_id, "preview"),
+                            )
                     return
 
                 # WP1: Изолированный VLM-критик контакт-листа (для `_ACTIVE_NB_THEMES` без Chromium repair!)
@@ -4022,9 +4229,9 @@ class VideoFlowContext:
                 ):
                     return
                 await self._deliver_preview_bundle(bot, chat_id, job_id, meta=meta, pf=pf_obj)
-                await self._continue_pitch_auto_after_preview(bot, chat_id, job_id)
         except Exception as exc:
             log.exception("_await_preview_pipeline failed for job #%d", job_id)
+            await self._mark_pitch_auto_failed(job_id)
             cur_job = await self.st.get_video_job(job_id)
             has_audio = bool(cur_job and cur_job.work_dir and (Path(cur_job.work_dir) / "voice_clean_48k.wav").is_file())
             if has_audio:
@@ -4044,6 +4251,13 @@ class VideoFlowContext:
                 )
             except Exception:
                 pass
+            return
+
+        # Автопродолжение вызываем ВНЕ try/except превью (M5), чтобы сбой Telegram не откатывал готовое превью
+        try:
+            await self._continue_pitch_auto_after_preview(bot, chat_id, job_id)
+        except Exception as auto_prev_exc:
+            log.warning("_continue_pitch_auto_after_preview error for #%d: %s", job_id, auto_prev_exc)
 
     async def _deliver_preview_bundle(
         self,
@@ -4890,7 +5104,10 @@ class VideoFlowContext:
         force_vlm_override: bool = False,
     ) -> bool:
         async def _notify(txt: str) -> None:
-            await bot.send_message(chat_id, txt)
+            try:
+                await bot.send_message(chat_id, txt)
+            except Exception:
+                pass
 
         vlm_blocked = False
         pre_j = await self.st.get_video_job(job_id)
@@ -4984,11 +5201,14 @@ class VideoFlowContext:
         job = await self.st.get_video_job(job_id)
         assert job is not None
         if force_vlm_override and vlm_blocked:
-            ov_m = job.job_overrides()
-            ov_m["__vlm_override"] = "1"
-            await self.st.update_video_job_if_state(
-                job_id, ("rendering",), job_overrides_json=json.dumps(ov_m, ensure_ascii=False)
-            )
+            if hasattr(self.st, "patch_video_job_overrides_atomic"):
+                await self.st.patch_video_job_overrides_atomic(job_id, {"__vlm_override": "1"})
+            else:
+                ov_m = job.job_overrides()
+                ov_m["__vlm_override"] = "1"
+                await self.st.update_video_job_if_state(
+                    job_id, ("rendering",), job_overrides_json=json.dumps(ov_m, ensure_ascii=False)
+                )
         wd = Path(job.work_dir)
         ren_theme = _norm_theme(getattr(job, "theme", "cartoon"))
         is_nb_ren = ren_theme in _ACTIVE_NB_THEMES
@@ -4997,12 +5217,15 @@ class VideoFlowContext:
         if is_nb_ren and is_static_kb:
             out_mp4 = wd / f"essayist_video_{job_id}_{ren_theme}_noveo.mp4"
             _swap_cached_en_mp4_for_theme(wd, ren_theme, f"{ren_theme}_noveo")
-            await bot.send_message(
-                chat_id,
-                f"🎞 Видео #{job_id} ({_theme_badge(ren_theme)}): собираю MP4 <code>1080×1920 @ 30fps</code> "
-                f"с плавным движением камеры Ken Burns <b>на статике ($0.00)</b>… ~20–30с.",
-                parse_mode="HTML",
-            )
+            try:
+                await bot.send_message(
+                    chat_id,
+                    f"🎞 Видео #{job_id} ({_theme_badge(ren_theme)}): собираю MP4 <code>1080×1920 @ 30fps</code> "
+                    f"с плавным движением камеры Ken Burns <b>на статике ($0.00)</b>… ~20–30с.",
+                    parse_mode="HTML",
+                )
+            except Exception as tg_exc:
+                log.warning("Telegram progress message failed in start_render_step #%d: %s", job_id, tg_exc)
             r_kwargs: dict[str, Any] = dict(
                 unit_name=unit_name,
                 step="render",
@@ -5065,12 +5288,15 @@ class VideoFlowContext:
                 if len(eff_anim_list) == n_shots_r
                 else f"сцены {', '.join(f'#{x}' for x in eff_anim_list)} ({len(eff_anim_list)}/{n_shots_r})"
             )
-            await bot.send_message(
-                chat_id,
-                f"✨ Видео #{job_id} ({_theme_badge(ren_theme)}): оживляю {scenes_lbl} через <code>fal.ai I2V 9:16</code> "
-                f"(+{veo_sec_r}с из API, +~${veo_est_r:.2f}{'' if live_veo_flag else ' [MOCK $0]'}) и монтирую MP4… ~1–2 мин.",
-                parse_mode="HTML",
-            )
+            try:
+                await bot.send_message(
+                    chat_id,
+                    f"✨ Видео #{job_id} ({_theme_badge(ren_theme)}): оживляю {scenes_lbl} через <code>fal.ai I2V 9:16</code> "
+                    f"(+{veo_sec_r}с из API, +~${veo_est_r:.2f}{'' if live_veo_flag else ' [MOCK $0]'}) и монтирую MP4… ~1–2 мин.",
+                    parse_mode="HTML",
+                )
+            except Exception as tg_exc:
+                log.warning("Telegram progress message failed in start_render_step #%d: %s", job_id, tg_exc)
             req_payload_v: dict[str, Any] = {
                 "out_mp4": str(out_mp4),
                 "no_veo": False,
@@ -5097,12 +5323,15 @@ class VideoFlowContext:
             is_3d_ren = _norm_theme(getattr(job, "theme", "dark")) == "three3d"
             fps_lbl = "24fps · Three.js 3D" if is_3d_ren else "30fps"
             mem_lbl = "1650M" if is_3d_ren else "1024M"
-            await bot.send_message(
-                chat_id,
-                f"🚀 Видео #{job_id}: рендерю финальный MP4 <code>1080×1920 @ {fps_lbl}</code> "
-                f"(<code>{unit_name}</code>, <code>PrivateNetwork=yes</code>, <code>MemoryMax={mem_lbl}</code>)… ~90–120с.",
-                parse_mode="HTML",
-            )
+            try:
+                await bot.send_message(
+                    chat_id,
+                    f"🚀 Видео #{job_id}: рендерю финальный MP4 <code>1080×1920 @ {fps_lbl}</code> "
+                    f"(<code>{unit_name}</code>, <code>PrivateNetwork=yes</code>, <code>MemoryMax={mem_lbl}</code>)… ~90–120с.",
+                    parse_mode="HTML",
+                )
+            except Exception as tg_exc:
+                log.warning("Telegram progress message failed in start_render_step #%d: %s", job_id, tg_exc)
             r_kwargs = dict(
                 unit_name=unit_name,
                 step="render",
@@ -5117,8 +5346,20 @@ class VideoFlowContext:
             async with GLOBAL_WORKER_SEM:
                 await self.runner.launch(**r_kwargs)
         except Exception as exc:
-            await self.st.update_video_job(job_id, state="preview_ready", unit_name="", error_text=str(exc)[:350])
-            await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: не удалось запустить рендер — {exc}")
+            await self._mark_pitch_auto_failed(job_id)
+            rolled_ren = await self.st.update_video_job_if_state(
+                job_id, ("rendering",), state="preview_ready", unit_name="", error_text=str(exc)[:350]
+            )
+            if rolled_ren:
+                try:
+                    await bot.send_message(chat_id, f"⚠️ Видео #{job_id}: не удалось запустить рендер — {exc}")
+                except Exception:
+                    pass
+            return False
+
+        post_ren_j = await self.st.get_video_job(job_id)
+        if not post_ren_j or post_ren_j.state == "cancelled":
+            await self.runner.stop(unit_name)
             return False
 
         _track_task(self._await_render(bot, chat_id, job_id, unit_name, res_path))
@@ -5133,6 +5374,7 @@ class VideoFlowContext:
 
             if not res.get("ok"):
                 err = str(res.get("error") or "Сбой финального рендера")[:350]
+                await self._mark_pitch_auto_failed(job_id)
                 if await self.st.update_video_job_if_state(
                     job_id, ("rendering",), state="preview_ready", unit_name="", error_text=err
                 ):
@@ -5175,6 +5417,7 @@ class VideoFlowContext:
             mp4_path = str(res.get("mp4_path") or "")
             mp4_p = Path(mp4_path)
             if not mp4_p.is_file():
+                await self._mark_pitch_auto_failed(job_id)
                 if await self.st.update_video_job_if_state(
                     job_id, ("rendering",), state="preview_ready", unit_name="", error_text="MP4 file missing"
                 ):
@@ -5344,9 +5587,9 @@ class VideoFlowContext:
                 log.warning("sync_job_export_attribution skipped for #%d: %s", job_id, attr_exc)
             if self.on_job_rendered_cb is not None:
                 _track_task(self.on_job_rendered_cb(job_id))
-            await self._continue_pitch_auto_after_render(bot, chat_id, job_id)
         except Exception as exc:
             log.exception("_await_render failed for job #%d", job_id)
+            await self._mark_pitch_auto_failed(job_id)
             await self.st.update_video_job_if_state(
                 job_id, ("rendering",), state="preview_ready", unit_name="", error_text=str(exc)[:350]
             )
@@ -5358,6 +5601,102 @@ class VideoFlowContext:
                 )
             except Exception:
                 pass
+            return
+
+        # Автозалив вызываем ВНЕ try/except рендера (M5), чтобы сетевой сбой не слал ложную ошибку рендера
+        try:
+            await self._continue_pitch_auto_after_render(bot, chat_id, job_id)
+        except Exception as auto_ren_exc:
+            log.warning("_continue_pitch_auto_after_render error for #%d: %s", job_id, auto_ren_exc)
+
+    async def _mark_pitch_auto_failed(self, job_id: int) -> None:
+        """Сбрасывает активный Zero-HIL статус при любом сбое, чтобы ручной повтор не залил ролик без ведома владельца (H2)."""
+        if hasattr(self.st, "set_pitch_auto_status_atomic"):
+            try:
+                await self.st.set_pitch_auto_status_atomic(
+                    job_id,
+                    "auto_failed",
+                    allowed_from_statuses=("waiting_script", "armed", "running_preview", "running_render"),
+                )
+                return
+            except Exception:
+                pass
+
+    async def _disarm_pitch_auto_for_manual(self, job_id: int) -> tuple[bool, str]:
+        """Переводит Zero-HIL задачу в `manual_takeover` при любом ручном запуске шага (H2, L3, L4)."""
+        if hasattr(self.st, "set_pitch_auto_status_atomic"):
+            try:
+                return await self.st.set_pitch_auto_status_atomic(
+                    job_id,
+                    "manual_takeover",
+                    allowed_from_statuses=("waiting_script", "armed", "running_preview", "running_render", "auto_failed"),
+                )
+            except Exception:
+                return False, ""
+        return False, ""
+
+    async def _notify_pitch_batch_sync(self, bot: Bot, chat_id: int, batch_id_raw: Any) -> None:
+        if self.on_pitch_batch_sync_cb is None:
+            return
+        s = str(batch_id_raw or "").strip()
+        if not s.isdigit():
+            return
+        try:
+            await self.on_pitch_batch_sync_cb(bot, int(chat_id), int(s))
+        except Exception as exc:
+            log.debug("on_pitch_batch_sync_cb skipped: %s", exc)
+
+    async def _record_auto_retry_or_fail(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job: store.VideoJob,
+        *,
+        restore_status: str,
+        allowed_from_statuses: tuple[str, ...],
+        step_label: str,
+        now_utc: datetime | None = None,
+    ) -> str:
+        """Инкрементирует счётчик автоповторов с backoff 120с; после 3 неудач переводит в `auto_failed` без спама (M4).
+        Не трогает задачу, если за время старта она уже перешла в `cancelled`, `disarmed` или `manual_takeover`.
+        """
+        now = now_utc or datetime.now(timezone.utc)
+        ov = job.job_overrides()
+        cur_tries = int(ov.get("__pitch_auto_retries") or 0) if str(ov.get("__pitch_auto_retries") or "").isdigit() else 0
+        next_tries = cur_tries + 1
+        if next_tries >= MAX_PITCH_AUTO_START_RETRIES:
+            changed_f = False
+            if hasattr(self.st, "set_pitch_auto_status_atomic"):
+                changed_f, _ = await self.st.set_pitch_auto_status_atomic(
+                    job.id,
+                    "auto_failed",
+                    allowed_from_statuses=allowed_from_statuses,
+                    extra_overrides={"__pitch_auto_retries": str(next_tries), "__pitch_auto_next_retry_utc": None},
+                )
+            if changed_f:
+                try:
+                    await bot.send_message(
+                        chat_id,
+                        f"⚠️ <b>Zero-HIL Видео #{job.id}:</b> не удалось запустить шаг «{html.escape(step_label)}» "
+                        f"после {next_tries} попыток — автосборка остановлена.",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+            return "auto_failed"
+
+        next_iso = (now + timedelta(seconds=PITCH_AUTO_RETRY_BACKOFF_SEC)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if hasattr(self.st, "set_pitch_auto_status_atomic"):
+            await self.st.set_pitch_auto_status_atomic(
+                job.id,
+                restore_status,
+                allowed_from_statuses=allowed_from_statuses,
+                extra_overrides={
+                    "__pitch_auto_retries": str(next_tries),
+                    "__pitch_auto_next_retry_utc": next_iso,
+                },
+            )
+        return restore_status
 
     async def _continue_pitch_auto_after_preview(self, bot: Bot, chat_id: int, job_id: int) -> bool:
         """После авто-превью по истечении 90 мин автоматически запускает рендер «✨ Живой ритм» (оживление части кадров)."""
@@ -5369,30 +5708,60 @@ class VideoFlowContext:
             return False
         if str(ov.get("__pitch_auto_status") or "") != "running_preview":
             return False
+        if _is_job_claim_disputed(ov, job.script_dict()):
+            if hasattr(self.st, "set_pitch_auto_status_atomic"):
+                await self.st.set_pitch_auto_status_atomic(job_id, "paused_disputed")
+            return False
         if hasattr(self.st, "get_setting"):
             if (await self.st.get_setting("video_pitch_auto_youtube", "1")).strip() == "0":
                 return False
 
         vlm_blocked, vlm_issues = _vlm_gate_state(job)
         if vlm_blocked:
-            ov["__pitch_auto_status"] = "paused_vlm_fail"
-            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
+            if hasattr(self.st, "set_pitch_auto_status_atomic"):
+                await self.st.set_pitch_auto_status_atomic(job_id, "paused_vlm_fail")
             iss_s = html.escape("; ".join(vlm_issues[:3])[:180])
-            await bot.send_message(
-                chat_id,
-                f"🛑 <b>Автосборка Видео #{job_id} остановлена перед рендером</b> из-за VLM FAIL: <i>{iss_s}</i>.\n"
-                "Поправь кадры или запусти рендер вручную на карточке выше.",
-                parse_mode="HTML",
-            )
+            try:
+                await bot.send_message(
+                    chat_id,
+                    f"🛑 <b>Автосборка Видео #{job_id} остановлена перед рендером</b> из-за VLM FAIL: <i>{iss_s}</i>.\n"
+                    "Поправь кадры или запусти рендер вручную на карточке выше.",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
             return False
 
         sum_act = _load_job_motion_plan_summary(job)
         rhythm_targets = [int(x) for x in (sum_act.get("rhythm_indices") or []) if int(x) > 0]
         n_shots_auto = max(1, int(sum_act.get("n_shots") or 4))
+        n_cards_auto = int(sum_act.get("n_cards") or 0)
+        all_source_media = n_cards_auto >= n_shots_auto
         can_i2v = bool(rhythm_targets) and self._allow_paid_i2v_for_user(job.user_id)
 
-        ov["__pitch_auto_status"] = "running_render"
-        await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
+        # M7: не выпускаем тихо статику Ken Burns вместо «✨ Живой ритм», если в ролике есть ИИ-кадры
+        if not can_i2v and not all_source_media:
+            if hasattr(self.st, "set_pitch_auto_status_atomic"):
+                await self.st.set_pitch_auto_status_atomic(job_id, "paused_no_i2v")
+            try:
+                await bot.send_message(
+                    chat_id,
+                    f"⚠️ <b>Автосборка Видео #{job_id} поставлена на паузу:</b> частичное оживление «✨ Живой ритм» "
+                    "сейчас недоступно (нет сцен ритма или отключён платный I2V). Запусти рендер вручную на карточке выше.",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+            return False
+
+        claimed, _prev_st = await self.st.set_pitch_auto_status_atomic(
+            job_id,
+            "running_render",
+            allowed_from_statuses=("running_preview",),
+            expected_states=("preview_ready",),
+        )
+        if not claimed:
+            return False
 
         started = await self.start_render_step(
             bot,
@@ -5404,25 +5773,40 @@ class VideoFlowContext:
         if not started:
             fresh_rb = await self.st.get_video_job(job_id)
             if fresh_rb and fresh_rb.state == "preview_ready":
-                ov_rb = fresh_rb.job_overrides()
-                if ov_rb.get("__pitch_auto_status") == "running_render":
-                    ov_rb["__pitch_auto_status"] = "running_preview"
-                    await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_rb, ensure_ascii=False))
+                await self._record_auto_retry_or_fail(
+                    bot,
+                    chat_id,
+                    fresh_rb,
+                    restore_status="running_preview",
+                    allowed_from_statuses=("running_render", "auto_failed"),
+                    step_label="рендер Живой ритм",
+                )
             return False
 
+        if hasattr(self.st, "patch_video_job_overrides_atomic"):
+            await self.st.patch_video_job_overrides_atomic(
+                job_id, {"__pitch_auto_retries": "0", "__pitch_auto_next_retry_utc": None}
+            )
+        after_r_j = await self.st.get_video_job(job_id)
+        after_r_st = str((after_r_j.job_overrides() if after_r_j else {}).get("__pitch_auto_status") or "")
+        if after_r_st in ("cancelled", "disarmed", "manual_takeover"):
+            return True
         sc_lbl = (
             f"✨ Живой ритм ({len(rhythm_targets)}/{n_shots_auto} сцен: {', '.join('#' + str(x) for x in rhythm_targets)})"
             if can_i2v
-            else "статика Ken Burns ($0.00)"
+            else "100% реальное медиа источника ($0.00)"
         )
-        await bot.send_message(
-            chat_id,
-            f"🤖 <b>Видео #{job_id}:</b> превью готово — запускаю рендер <b>{sc_lbl}</b> с последующей автозагрузкой в YouTube Shorts…",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text="🛑 Отмена автозалива", callback_data=f"vid:cancel:{job_id}")]]
-            ),
-        )
+        try:
+            await bot.send_message(
+                chat_id,
+                f"🤖 <b>Видео #{job_id}:</b> превью готово — запускаю рендер <b>{sc_lbl}</b> с последующей автозагрузкой в YouTube Shorts…",
+                parse_mode="HTML",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="🛑 Отмена автозалива", callback_data=f"vid:cancel:{job_id}")]]
+                ),
+            )
+        except Exception as tg_exc:
+            log.warning("Telegram notify after auto render launch failed for #%d: %s", job_id, tg_exc)
         return True
 
     async def _continue_pitch_auto_after_render(self, bot: Bot, chat_id: int, job_id: int) -> bool:
@@ -5450,40 +5834,48 @@ class VideoFlowContext:
         privacy_status: str = "public",
     ) -> dict[str, Any]:
         """Идемпотентная автозагрузка готового ролика на YouTube Shorts (Zero-HIL контур питчера)."""
-        job = await self.st.get_video_job(job_id)
-        if not job or job.state != "done":
-            return {"ok": False, "reason": "not_done"}
-        if not self._is_superadmin(job.user_id):
-            return {"ok": False, "reason": "not_admin"}
-        ov = job.job_overrides()
-        if str(ov.get("__pitch_auto_status") or "") == "cancelled":
-            return {"ok": False, "reason": "cancelled"}
+        # M1: синхронный захват in-process замка ДО первого await!
         if job_id in _YT_UPLOADING_JOBS:
             return {"ok": False, "reason": "already_uploading"}
-
-        existing_yt = await _find_existing_yt_upload(self.st, job)
-        if existing_yt is not None:
-            ov["__pitch_auto_status"] = "uploaded_yt"
-            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
-            return {"ok": True, "already_uploaded": True, **existing_yt}
-
-        mp4_p = _job_mp4_path(job)
-        if mp4_p is None:
-            ov["__pitch_auto_status"] = "upload_failed"
-            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov, ensure_ascii=False))
-            await bot.send_message(chat_id, f"⚠️ Автозагрузка Видео #{job_id}: MP4 не найден на диске.")
-            return {"ok": False, "reason": "mp4_missing"}
-
         _YT_UPLOADING_JOBS.add(job_id)
         try:
-            latest_pre = await self.st.get_video_job(job_id)
-            if not latest_pre or latest_pre.state != "done" or str(latest_pre.job_overrides().get("__pitch_auto_status") or "") == "cancelled":
+            job = await self.st.get_video_job(job_id)
+            if not job or job.state != "done":
+                return {"ok": False, "reason": "not_done"}
+            if not self._is_superadmin(job.user_id):
+                return {"ok": False, "reason": "not_admin"}
+            ov = job.job_overrides()
+            if str(ov.get("__pitch_auto_status") or "") == "cancelled":
                 return {"ok": False, "reason": "cancelled"}
+            if _is_job_claim_disputed(ov, job.script_dict()):
+                await self.st.set_pitch_auto_status_atomic(job_id, "paused_disputed")
+                return {"ok": False, "reason": "disputed"}
 
-            ov_up = latest_pre.job_overrides()
-            ov_up["__pitch_auto_status"] = "uploading_yt"
-            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_up, ensure_ascii=False))
+            existing_yt = await _find_existing_yt_upload(self.st, job)
+            if existing_yt is not None:
+                await self.st.set_pitch_auto_status_atomic(job_id, "uploaded_yt")
+                return {"ok": True, "already_uploaded": True, **existing_yt}
 
+            mp4_p = _job_mp4_path(job)
+            if mp4_p is None:
+                await self.st.set_pitch_auto_status_atomic(job_id, "upload_failed")
+                try:
+                    await bot.send_message(chat_id, f"⚠️ Автозагрузка Видео #{job_id}: MP4 не найден на диске.")
+                except Exception:
+                    pass
+                return {"ok": False, "reason": "mp4_missing"}
+
+            # M1 + H3: атомарный CAS `running_render -> uploading_yt` в SQLite под BEGIN IMMEDIATE
+            claimed_up, claim_reason = await self.st.set_pitch_auto_status_atomic(
+                job_id,
+                "uploading_yt",
+                allowed_from_statuses=("running_render",),
+                expected_states=("done",),
+            )
+            if not claimed_up:
+                return {"ok": False, "reason": claim_reason}
+
+            latest_pre = await self.st.get_video_job(job_id) or job
             meta_yt = _resolve_job_yt_meta(latest_pre)
             eff_priv = privacy_status if privacy_status in ("public", "private", "unlisted") else "public"
             try:
@@ -5499,26 +5891,25 @@ class VideoFlowContext:
                 )
             except Exception as exc:
                 log.warning("Zero-HIL YouTube auto-upload failed for job #%s: %s", job_id, exc)
-                cur_fail_j = await self.st.get_video_job(job_id) or latest_pre
-                ov_fail = cur_fail_j.job_overrides()
-                ov_fail["__pitch_auto_status"] = "upload_failed"
-                await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_fail, ensure_ascii=False))
-                await bot.send_message(
-                    chat_id,
-                    f"❌ <b>Автозагрузка Видео #{job_id} в YouTube не удалась:</b>\n"
-                    f"<code>{html.escape(str(exc)[:320])}</code>\n"
-                    "Можно залить вручную кнопкой ниже:",
-                    parse_mode="HTML",
-                    reply_markup=_kb_youtube_upload_preview(job_id),
-                )
+                await self.st.set_pitch_auto_status_atomic(job_id, "upload_failed")
+                try:
+                    await bot.send_message(
+                        chat_id,
+                        f"❌ <b>Автозагрузка Видео #{job_id} в YouTube не удалась:</b>\n"
+                        f"<code>{html.escape(str(exc)[:320])}</code>\n"
+                        "Можно залить вручную кнопкой ниже:",
+                        parse_mode="HTML",
+                        reply_markup=_kb_youtube_upload_preview(job_id),
+                    )
+                except Exception:
+                    pass
                 return {"ok": False, "reason": "upload_error", "error": str(exc)}
 
-            after_j = await self.st.get_video_job(job_id) or latest_pre
-            ov_done = after_j.job_overrides()
-            ov_done["__yt_video_id"] = str(up_res["video_id"])
-            ov_done["__pitch_auto_status"] = "uploaded_yt"
-            ov_done.pop("__yt_card_msg_id", None)
-            await self.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_done, ensure_ascii=False))
+            await self.st.set_pitch_auto_status_atomic(
+                job_id,
+                "uploaded_yt",
+                extra_overrides={"__yt_video_id": str(up_res["video_id"]), "__yt_card_msg_id": None},
+            )
             try:
                 await self.st.upsert_video_publication(
                     job_id,
@@ -5528,22 +5919,27 @@ class VideoFlowContext:
             except Exception as pub_exc:
                 log.warning("upsert_video_publication after auto YT upload failed for #%s: %s", job_id, pub_exc)
 
+            await self._notify_pitch_batch_sync(bot, chat_id, ov.get("__pitch_batch_id"))
+
             audit_note = (
                 "\nℹ️ <i>Google поставил статус <b>private</b> (ограничение неаудированного OAuth) — открой YouTube Studio по ссылке ниже.</i>"
                 if up_res.get("locked_private_by_audit")
                 else ""
             )
-            await bot.send_message(
-                chat_id,
-                f"🤖✅ <b>Zero-HIL: Видео #{job_id} автоматически загружено в YouTube Shorts!</b>\n\n"
-                f"📌 <b>{html.escape(str(up_res['title']))}</b>\n"
-                f"🔒 Статус: <code>{html.escape(str(up_res['privacy_status']))}</code>\n"
-                f"▶️ <a href=\"{html.escape(str(up_res['url']))}\">Открыть Shorts</a> · "
-                f"🛠 <a href=\"{html.escape(str(up_res['studio_url']))}\">YouTube Studio</a>\n"
-                f"🔁 Связано с <code>/vloop</code> автоматически.{audit_note}",
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            )
+            try:
+                await bot.send_message(
+                    chat_id,
+                    f"🤖✅ <b>Zero-HIL: Видео #{job_id} автоматически загружено в YouTube Shorts!</b>\n\n"
+                    f"📌 <b>{html.escape(str(up_res['title']))}</b>\n"
+                    f"🔒 Статус: <code>{html.escape(str(up_res['privacy_status']))}</code>\n"
+                    f"▶️ <a href=\"{html.escape(str(up_res['url']))}\">Открыть Shorts</a> · "
+                    f"🛠 <a href=\"{html.escape(str(up_res['studio_url']))}\">YouTube Studio</a>\n"
+                    f"🔁 Связано с <code>/vloop</code> автоматически.{audit_note}",
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
+            except Exception as tg_exc:
+                log.warning("Telegram notify after YouTube auto-upload failed for #%d: %s", job_id, tg_exc)
             return {"ok": True, **up_res}
         finally:
             _YT_UPLOADING_JOBS.discard(job_id)
@@ -5558,14 +5954,16 @@ class VideoFlowContext:
         now = now_utc or datetime.now(timezone.utc)
         if await self.st.list_busy_video_jobs():
             return []
-        if not hasattr(self.st, "list_video_jobs_in_states"):
+        if hasattr(self.st, "list_due_pitch_auto_jobs"):
+            candidates = await self.st.list_due_pitch_auto_jobs(limit=25)
+        elif hasattr(self.st, "list_video_jobs_in_states"):
+            candidates = await self.st.list_video_jobs_in_states(("done", "preview_ready", "script_edit"), limit=25)
+        else:
             return []
 
-        candidates = await self.st.list_video_jobs_in_states(
-            ("done", "preview_ready", "script_edit"),
-            limit=25,
-        )
         triggered: list[dict[str, Any]] = []
+        runnable: list[store.VideoJob] = []
+        # Быстрый проход без запуска воркеров: снимаем `disputed`, просроченные `expired` и зависшие после рестарта `uploading_yt`
         for job in candidates:
             ov = job.job_overrides()
             if str(ov.get("__pitch_auto_mode") or "") != "rhythm_yt":
@@ -5574,37 +5972,120 @@ class VideoFlowContext:
             raw_chat = ov.get("__pitch_auto_chat_id")
             target_chat = int(raw_chat) if str(raw_chat or "").lstrip("-").isdigit() else int(job.user_id or self.admin_id)
 
+            if _is_job_claim_disputed(ov, job.script_dict()) and status in ("armed", "running_preview", "running_render"):
+                await self.st.set_pitch_auto_status_atomic(
+                    job.id, "paused_disputed", allowed_from_statuses=("armed", "running_preview", "running_render")
+                )
+                await self._notify_pitch_batch_sync(bot, target_chat, ov.get("__pitch_batch_id"))
+                continue
+
+            # M6: если рестарт сервиса застал задачу ровно в `uploading_yt`, вслепую НЕ дублируем на YouTube!
+            if job.state == "done" and status == "uploading_yt":
+                if job.id in _YT_UPLOADING_JOBS:
+                    continue
+                existing_yt = await _find_existing_yt_upload(self.st, job)
+                if existing_yt is not None:
+                    await self.st.set_pitch_auto_status_atomic(job.id, "uploaded_yt")
+                    continue
+                changed_int, _ = await self.st.set_pitch_auto_status_atomic(
+                    job.id, "upload_interrupted", allowed_from_statuses=("uploading_yt",)
+                )
+                if changed_int:
+                    try:
+                        await bot.send_message(
+                            target_chat,
+                            f"⚠️ <b>Видео #{job.id}:</b> сервис перезапустился во время загрузки в YouTube. "
+                            "Автоповтор отключён, чтобы не создать дубль — проверь YouTube Studio или залей кнопкой ниже:",
+                            parse_mode="HTML",
+                            reply_markup=_kb_youtube_upload_preview(job.id),
+                        )
+                    except Exception:
+                        pass
+                continue
+
+            if job.state == "script_edit" and status == "armed":
+                dl_dt = _parse_iso_utc(ov.get("__pitch_auto_deadline_utc"))
+                if dl_dt is not None and (now - dl_dt) > timedelta(minutes=MAX_PITCH_AUTO_OVERDUE_MINUTES):
+                    await self.st.set_pitch_auto_status_atomic(
+                        job.id, "expired", allowed_from_statuses=("armed",)
+                    )
+                    continue
+
+            runnable.append(job)
+
+        for job in runnable:
+            ov = job.job_overrides()
+            status = str(ov.get("__pitch_auto_status") or "").strip()
+            raw_chat = ov.get("__pitch_auto_chat_id")
+            target_chat = int(raw_chat) if str(raw_chat or "").lstrip("-").isdigit() else int(job.user_id or self.admin_id)
+
+            next_retry_dt = _parse_iso_utc(ov.get("__pitch_auto_next_retry_utc"))
+            if next_retry_dt is not None and now < next_retry_dt:
+                continue
+
             # 1. Доводка после рестарта сервиса: готовый рендер -> YouTube upload
             if job.state == "done" and status == "running_render":
                 up_res = await self.auto_upload_job_to_youtube(bot, target_chat, job.id, privacy_status="public")
                 triggered.append({"job_id": job.id, "stage": "auto_upload_youtube", "ok": bool(up_res.get("ok"))})
-                break
+                if up_res.get("ok"):
+                    break
+                continue
 
             # 2. Доводка после рестарта сервиса: готовое превью -> рендер «✨ Живой ритм»
             if job.state == "preview_ready" and status == "running_preview":
                 ren_ok = await self._continue_pitch_auto_after_preview(bot, target_chat, job.id)
                 triggered.append({"job_id": job.id, "stage": "auto_render_rhythm", "ok": ren_ok})
-                break
+                if ren_ok:
+                    break
+                continue
 
             # 3. Истечение 90-минутного окна вето на Шаге 1 (`script_edit`) -> запуск превью!
             if job.state == "script_edit" and status == "armed":
                 dl_dt = _parse_iso_utc(ov.get("__pitch_auto_deadline_utc"))
                 if dl_dt is None or now < dl_dt:
                     continue
-                veto_m = int(ov.get("__pitch_auto_veto_min") or DEFAULT_PITCH_AUTO_VETO_MINUTES)
-                ov["__pitch_auto_status"] = "running_preview"
-                sc_doc = job.script_dict() or {}
-                if isinstance(sc_doc.get("__pitch_auto"), dict):
-                    sc_doc["__pitch_auto"]["status"] = "running_preview"
-                saved = await self.st.update_video_job_if_state(
-                    job.id,
-                    ("script_edit",),
-                    job_overrides_json=json.dumps(ov, ensure_ascii=False),
-                    script_json=json.dumps(sc_doc, ensure_ascii=False) if sc_doc else job.script_json,
-                )
-                if not saved:
+                # M2: защита от протухших черновиков (например, если бот был выключен дольше 3 часов после дедлайна)
+                if (now - dl_dt) > timedelta(minutes=MAX_PITCH_AUTO_OVERDUE_MINUTES):
+                    await self.st.set_pitch_auto_status_atomic(
+                        job.id, "expired", allowed_from_statuses=("armed",)
+                    )
                     continue
 
+                veto_m = int(ov.get("__pitch_auto_veto_min") or DEFAULT_PITCH_AUTO_VETO_MINUTES)
+                claimed_prev, _ = await self.st.set_pitch_auto_status_atomic(
+                    job.id,
+                    "running_preview",
+                    allowed_from_statuses=("armed",),
+                    expected_states=("script_edit",),
+                )
+                if not claimed_prev:
+                    continue
+
+                started_prev = await self.start_preview_step(bot, target_chat, job.id)
+                if not started_prev:
+                    fresh_fail_j = await self.st.get_video_job(job.id)
+                    if fresh_fail_j and fresh_fail_j.state == "script_edit":
+                        await self._record_auto_retry_or_fail(
+                            bot,
+                            target_chat,
+                            fresh_fail_j,
+                            restore_status="armed",
+                            allowed_from_statuses=("running_preview", "auto_failed"),
+                            step_label="превью (озвучка + кадры)",
+                            now_utc=now,
+                        )
+                    triggered.append({"job_id": job.id, "stage": "auto_start_preview", "ok": False})
+                    continue
+
+                if hasattr(self.st, "patch_video_job_overrides_atomic"):
+                    await self.st.patch_video_job_overrides_atomic(
+                        job.id, {"__pitch_auto_retries": "0", "__pitch_auto_next_retry_utc": None}
+                    )
+                after_p_j = await self.st.get_video_job(job.id)
+                after_p_st = str((after_p_j.job_overrides() if after_p_j else {}).get("__pitch_auto_status") or "")
+                if after_p_st in ("cancelled", "disarmed", "manual_takeover"):
+                    triggered.append({"job_id": job.id, "stage": "auto_start_preview", "ok": False})
+                    continue
                 if ov.get("__pitch_event_key") and hasattr(self.st, "record_video_pitch_decision"):
                     try:
                         raw_bid = str(ov.get("__pitch_batch_id") or "")
@@ -5632,32 +6113,20 @@ class VideoFlowContext:
                     except Exception:
                         pass
 
-                await bot.send_message(
-                    target_chat,
-                    f"🤖 <b>Видео #{job.id}:</b> прошло {veto_m} мин без отмены — запускаю Zero-HIL сборку "
-                    f"(озвучка + кадры → <b>✨ Живой ритм</b> → <b>YouTube Shorts</b>)…",
-                    parse_mode="HTML",
-                    reply_markup=InlineKeyboardMarkup(
-                        inline_keyboard=[[InlineKeyboardButton(text="🛑 Отмена автосборки", callback_data=f"vid:cancel:{job.id}")]]
-                    ),
-                )
-                started_prev = await self.start_preview_step(bot, target_chat, job.id)
-                if not started_prev:
-                    # Если в эту же секунду занялся другой воркер — вернём статус armed для повтора на следующем тике
-                    rb_j = await self.st.get_video_job(job.id)
-                    if rb_j and rb_j.state == "script_edit":
-                        ov_r = rb_j.job_overrides()
-                        if ov_r.get("__pitch_auto_status") == "running_preview":
-                            ov_r["__pitch_auto_status"] = "armed"
-                            sc_r = rb_j.script_dict() or {}
-                            if isinstance(sc_r.get("__pitch_auto"), dict):
-                                sc_r["__pitch_auto"]["status"] = "armed"
-                            await self.st.update_video_job(
-                                job.id,
-                                job_overrides_json=json.dumps(ov_r, ensure_ascii=False),
-                                script_json=json.dumps(sc_r, ensure_ascii=False) if sc_r else rb_j.script_json,
-                            )
-                triggered.append({"job_id": job.id, "stage": "auto_start_preview", "ok": started_prev})
+                try:
+                    await bot.send_message(
+                        target_chat,
+                        f"🤖 <b>Видео #{job.id}:</b> прошло {veto_m} мин без отмены — запускаю Zero-HIL сборку "
+                        f"(озвучка + кадры → <b>✨ Живой ритм</b> → <b>YouTube Shorts</b>)…",
+                        parse_mode="HTML",
+                        reply_markup=InlineKeyboardMarkup(
+                            inline_keyboard=[[InlineKeyboardButton(text="🛑 Отмена автосборки", callback_data=f"vid:cancel:{job.id}")]]
+                        ),
+                    )
+                except Exception as tg_exc:
+                    log.warning("Telegram notify after auto preview launch failed for #%d: %s", job.id, tg_exc)
+
+                triggered.append({"job_id": job.id, "stage": "auto_start_preview", "ok": True})
                 break
 
         return triggered
@@ -6063,16 +6532,26 @@ class VideoFlowContext:
             if yt_job is not None and raw_text and not has_photos:
                 meta_cur = _resolve_job_yt_meta(yt_job)
                 new_t, new_d = youtube_upload.parse_yt_meta_edit(raw_text, meta_cur["title"], meta_cur["description"])
-                ov_yt = yt_job.job_overrides()
-                ov_yt["__yt_title"] = new_t
-                ov_yt["__yt_desc"] = new_d
                 sent_yt = await primary.answer(
                     _format_youtube_upload_preview(yt_job.id, new_t, new_d, note="✅ Название и описание обновлены."),
                     parse_mode="HTML",
                     reply_markup=_kb_youtube_upload_preview(yt_job.id),
                 )
-                ov_yt["__yt_card_msg_id"] = str(sent_yt.message_id)
-                await self.st.update_video_job(yt_job.id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
+                if hasattr(self.st, "patch_video_job_overrides_atomic"):
+                    await self.st.patch_video_job_overrides_atomic(
+                        yt_job.id,
+                        {
+                            "__yt_title": new_t,
+                            "__yt_desc": new_d,
+                            "__yt_card_msg_id": str(sent_yt.message_id),
+                        },
+                    )
+                else:
+                    ov_yt = yt_job.job_overrides()
+                    ov_yt["__yt_title"] = new_t
+                    ov_yt["__yt_desc"] = new_d
+                    ov_yt["__yt_card_msg_id"] = str(sent_yt.message_id)
+                    await self.st.update_video_job(yt_job.id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
                 return
             replied_job = await self.st.get_video_job_by_card_msg(uid, reply_to.message_id)
             if replied_job is not None and replied_job.state == "needs_source_text":
@@ -6290,7 +6769,7 @@ class VideoFlowContext:
             if job.state != "scene_failed":
                 new_script.pop("last_edited_beats", None)
 
-        _rev, ov_json = _bump_card_rev_overrides(job)
+        _rev, ov_json = _bump_card_rev_overrides(job, script=new_script)
         edit_states = ("script_edit", "preview_ready", "scene_failed", "done")
         if not await self.st.update_video_job_if_state(
             job.id, edit_states, script_json=json.dumps(new_script, ensure_ascii=False), job_overrides_json=ov_json
@@ -6374,6 +6853,8 @@ class VideoFlowContext:
         if manual is not None and isinstance(script.get("beats"), list) and script["beats"]:
             try:
                 new_script, changes = _manual_edits().apply_manual_edits(script, manual)
+                if isinstance(script.get("__pitch_auto"), dict) and isinstance(new_script, dict):
+                    new_script.setdefault("__pitch_auto", dict(script["__pitch_auto"]))
             except IndexError as exc:
                 await message.answer(
                     f"⚠️ {html.escape(str(exc))}. Напиши, например: <code>Сцена 1: ...</code> или <code>Кадр 1: ...</code>",
@@ -6396,7 +6877,7 @@ class VideoFlowContext:
         # Изменились только кадры или заголовки (перерисовка только этих PNG за ~$0.04, $0.00 TTS!)
         if any(changes.values()) and not changes["text"]:
             edited_nums = changes["frames"]
-            _new_rev, new_ov_json = _bump_card_rev_overrides(job)
+            _new_rev, new_ov_json = _bump_card_rev_overrides(job, script=new_script)
             saved = await self.st.update_video_job_if_state(
                 job.id,
                 ("script_edit", "preview_ready", "scene_failed", "done"),
@@ -6507,7 +6988,7 @@ class VideoFlowContext:
                     except OSError:
                         pass
 
-            _new_rev_v, new_ov_json_v = _bump_card_rev_overrides(job)
+            _new_rev_v, new_ov_json_v = _bump_card_rev_overrides(job, script=new_script)
             was_post_preview = job.state in ("preview_ready", "scene_failed", "done")
             saved_v = await self.st.update_video_job_if_state(
                 job.id,
@@ -6698,6 +7179,10 @@ class VideoFlowContext:
                 new_state = "failed"
             err = f"Прервано после рестарта (юнит {unit or 'none'} не активен, result.json отсутствует)."
             clean_dead_ov = self._strip_pending_swap_meta(dead_ov)
+            if str(clean_dead_ov.get("__pitch_auto_mode") or "") == "rhythm_yt" and str(clean_dead_ov.get("__pitch_auto_status") or "") in (
+                "waiting_script", "armed", "running_preview", "running_render",
+            ):
+                clean_dead_ov["__pitch_auto_status"] = "auto_failed"
             await self.st.update_video_job(
                 job.id,
                 state=new_state,
@@ -6819,21 +7304,32 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
         chat_id = cq.message.chat.id if cq.message else cq.from_user.id
 
         if action == "cancel":
-            old_unit = job.unit_name
-            ov_cancel = job.job_overrides()
-            was_auto_pitch = str(ov_cancel.get("__pitch_auto_mode") or "") == "rhythm_yt"
-            if was_auto_pitch:
-                ov_cancel["__pitch_auto_status"] = "cancelled"
-            sc_cancel = job.script_dict() or {}
-            if isinstance(sc_cancel.get("__pitch_auto"), dict):
-                sc_cancel["__pitch_auto"]["status"] = "cancelled"
-            await ctx.st.update_video_job(
-                job_id,
-                state="cancelled",
-                unit_name="",
-                job_overrides_json=json.dumps(ov_cancel, ensure_ascii=False),
-                script_json=json.dumps(sc_cancel, ensure_ascii=False) if sc_cancel else job.script_json,
-            )
+            if job_id in _YT_UPLOADING_JOBS:
+                await cq.answer(
+                    "⏳ Ролик прямо сейчас догружается в YouTube — проверь статус в YouTube Studio после завершения.",
+                    show_alert=True,
+                )
+                return
+            if hasattr(ctx.st, "cancel_video_job_atomic"):
+                c_res = await ctx.st.cancel_video_job_atomic(job_id)
+                if not c_res.get("ok"):
+                    rsn_c = str(c_res.get("reason") or "")
+                    if rsn_c == "already_uploaded":
+                        await cq.answer("⚠️ Ролик уже опубликован на YouTube — отмена недоступна.", show_alert=True)
+                        await _safe_edit_markup(cq.message, kb=None)
+                        return
+                    if rsn_c == "uploading_yt":
+                        await cq.answer(
+                            "⏳ Ролик прямо сейчас догружается в YouTube — проверь статус в YouTube Studio.",
+                            show_alert=True,
+                        )
+                        return
+                old_unit = str(c_res.get("unit_name") or "")
+                ov_cancel = dict(c_res.get("overrides") or job.job_overrides())
+            else:
+                old_unit = job.unit_name
+                ov_cancel = job.job_overrides()
+                await ctx.st.update_video_job(job_id, state="cancelled", unit_name="")
             if old_unit:
                 await ctx.runner.stop(old_unit)
             raw_bid_c = str(ov_cancel.get("__pitch_batch_id") or "")
@@ -6844,6 +7340,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                         await ctx.st.update_video_pitch_batch(int(raw_bid_c), active_job_id=None)
                 except Exception:
                     pass
+                await ctx._notify_pitch_batch_sync(cq.bot, chat_id, raw_bid_c)
             cancel_reason_kb: InlineKeyboardMarkup | None = None
             if ov_cancel.get("__pitch_event_key") and hasattr(ctx.st, "record_video_pitch_decision"):
                 try:
@@ -7215,6 +7712,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             cur_sc_v["narrator_gender"] = vp_sel["gender"]
             ov_v = job.job_overrides()
             ov_v["voice_key"] = vp_sel["key"]
+            _touch_pitch_auto_on_edit(ov_v, cur_sc_v)
             await ctx.st.update_video_job(
                 job_id,
                 script_json=json.dumps(cur_sc_v, ensure_ascii=False),
@@ -7358,10 +7856,12 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     except Exception:
                         pass
                 updated_sc = _revalidate_script_for_theme(updated_sc, new_theme)
+                _touch_pitch_auto_on_edit(ov_th_step1, updated_sc)
                 await ctx.st.update_video_job(
                     job_id,
                     theme=new_theme,
                     script_json=json.dumps(updated_sc, ensure_ascii=False),
+                    job_overrides_json=json.dumps(ov_th_step1, ensure_ascii=False),
                 )
                 wd_t = Path(job.work_dir) if job.work_dir else ctx.make_work_dir(job_id)
                 wd_t.mkdir(parents=True, exist_ok=True)
@@ -7442,10 +7942,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 await cq.answer(f"Уже обработано ({reason})", show_alert=True)
                 return
             await cq.answer("Ветка разбора-эссе")
-            ov_es_m = job.job_overrides()
-            if str(ov_es_m.get("__pitch_auto_status") or "") == "armed":
-                ov_es_m["__pitch_auto_status"] = "manual_takeover"
-                await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_es_m, ensure_ascii=False))
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             await _safe_edit_markup(cq.message, kb=None)
             if cq.message is not None:
                 await ctx.start_essay_branch(cq.message, cq.from_user.id, job_id)
@@ -7489,10 +7986,14 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             except (ValueError, IndexError):
                 await cq.answer("Вариант недоступен", show_alert=True)
                 return
+            ov_vr = job.job_overrides()
+            if job.state == "script_edit":
+                _touch_pitch_auto_on_edit(ov_vr, new_script)
             saved = await ctx.st.update_video_job_if_state(
                 job_id,
                 ("script_edit", "preview_ready", "scene_failed"),
                 script_json=json.dumps(new_script, ensure_ascii=False),
+                job_overrides_json=json.dumps(ov_vr, ensure_ascii=False),
             )
             if not saved:
                 await cq.answer("Задача занята, попробуй позже", show_alert=True)
@@ -7547,17 +8048,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         if action == "prev":
             await cq.answer("Запускаю озвучку и 12 кадров…")
-            ov_pre_manual = job.job_overrides()
-            if str(ov_pre_manual.get("__pitch_auto_status") or "") == "armed":
-                ov_pre_manual["__pitch_auto_status"] = "manual_takeover"
-                sc_pre_m = job.script_dict() or {}
-                if isinstance(sc_pre_m.get("__pitch_auto"), dict):
-                    sc_pre_m["__pitch_auto"]["status"] = "manual_takeover"
-                await ctx.st.update_video_job(
-                    job_id,
-                    job_overrides_json=json.dumps(ov_pre_manual, ensure_ascii=False),
-                    script_json=json.dumps(sc_pre_m, ensure_ascii=False) if sc_pre_m else job.script_json,
-                )
+            disarmed_ok, prev_auto_st = await ctx._disarm_pitch_auto_for_manual(job_id)
             if await ctx.start_preview_step(cq.bot, chat_id, job_id):
                 ov_prev = job.job_overrides()
                 if ov_prev.get("__pitch_event_key") and hasattr(ctx.st, "record_video_pitch_decision"):
@@ -7575,6 +8066,8 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     except Exception:
                         pass
                 await _safe_edit_markup(cq.message, kb=None)
+            elif disarmed_ok and prev_auto_st == "armed" and hasattr(ctx.st, "set_pitch_auto_status_atomic"):
+                await ctx.st.set_pitch_auto_status_atomic(job_id, "armed", allowed_from_statuses=("manual_takeover",))
             return
 
         # Проверка ревизии карточки `rev` на платных/рендер-кнопках (все живые карточки несут `:rev >= 1`)
@@ -7602,12 +8095,14 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         if action in ("rebuild_scene", "rscene"):
             await cq.answer("Перерисовываю кадры ($0.00 TTS)…")
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             if await ctx.start_rebuild_scene_step(cq.bot, chat_id, job_id, reroll_all=True):
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
         if action == "reroll":
             await cq.answer("Пишу другой дубль голоса…")
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             if await ctx.start_reroll_voice_step(cq.bot, chat_id, job_id):
                 await _safe_edit_markup(cq.message, kb=None)
             return
@@ -7628,6 +8123,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 else "Меняю голос превью ($0 кадры)…"
             )
             await cq.answer(ans_sw)
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             if await ctx.start_swap_voice_step(
                 cq.bot,
                 chat_id,
@@ -7680,23 +8176,27 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         if action == "force_render_noveo":
             await cq.answer("Подтверждено — собираю MP4 без Veo ($0.00)…")
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True, force_vlm_override=True):
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
         if action == "force_render":
             await cq.answer("Подтверждено — запускаю финальный рендер MP4…")
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True, force_vlm_override=True):
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
         if action == "render_noveo":
             await cq.answer("Собираю MP4 на статике ($0.00)…")
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True, animate_scenes=[]):
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
         if action in ("render_full", "force_render_full", "render_rhythm", "force_render_rhythm", "render_anim14", "force_render_anim14"):
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             sum_act = _load_job_motion_plan_summary(job)
             n_beats_a = max(1, int(sum_act.get("n_shots") or 4))
             if action in ("render_full", "force_render_full"):
@@ -7723,12 +8223,14 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
 
         if action == "upgrade_veo":
             await cq.answer("Запускаю апгрейд анимации через Veo 3.1 Lite…")
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=False):
                 await _safe_edit_markup(cq.message, kb=None)
             return
 
         if action == "render":
             await cq.answer("Запускаю финальный рендер MP4…")
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             if await ctx.start_render_step(cq.bot, chat_id, job_id, no_veo=True):
                 await _safe_edit_markup(cq.message, kb=None)
             return
@@ -7755,6 +8257,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if mp4_p is None:
                 await cq.answer("Готовый MP4 не найден на диске", show_alert=True)
                 return
+            await ctx._disarm_pitch_auto_for_manual(job_id)
             meta_yt = _resolve_job_yt_meta(job)
             await cq.answer("Подготовил название и описание")
             sent_yt = await cq.bot.send_message(
@@ -7763,17 +8266,32 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 parse_mode="HTML",
                 reply_markup=_kb_youtube_upload_preview(job_id),
             )
-            ov_yt = job.job_overrides()
-            ov_yt["__yt_title"] = meta_yt["title"]
-            ov_yt["__yt_desc"] = meta_yt["description"]
-            ov_yt["__yt_card_msg_id"] = str(sent_yt.message_id)
-            await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
+            if hasattr(ctx.st, "patch_video_job_overrides_atomic"):
+                await ctx.st.patch_video_job_overrides_atomic(
+                    job_id,
+                    {
+                        "__yt_title": meta_yt["title"],
+                        "__yt_desc": meta_yt["description"],
+                        "__yt_card_msg_id": str(sent_yt.message_id),
+                    },
+                )
+            else:
+                latest_ytm = await ctx.st.get_video_job(job_id) or job
+                ov_yt = latest_ytm.job_overrides()
+                ov_yt["__yt_title"] = meta_yt["title"]
+                ov_yt["__yt_desc"] = meta_yt["description"]
+                ov_yt["__yt_card_msg_id"] = str(sent_yt.message_id)
+                await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
             return
 
         if action == "ytcancel":
-            ov_yt = job.job_overrides()
-            ov_yt.pop("__yt_card_msg_id", None)
-            await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
+            if hasattr(ctx.st, "patch_video_job_overrides_atomic"):
+                await ctx.st.patch_video_job_overrides_atomic(job_id, {"__yt_card_msg_id": None})
+            else:
+                latest_ytc = await ctx.st.get_video_job(job_id) or job
+                ov_yt = latest_ytc.job_overrides()
+                ov_yt.pop("__yt_card_msg_id", None)
+                await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
             await cq.answer("Отменено")
             await _safe_edit_markup(cq.message, f"✖ Загрузка Видео #{job_id} в YouTube отменена.", kb=None)
             return
@@ -7785,28 +8303,28 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
             if job_id in _YT_UPLOADING_JOBS:
                 await cq.answer("⏳ Загрузка этого ролика в YouTube уже идёт…", show_alert=True)
                 return
-            fresh_yt_job = await ctx.st.get_video_job(job_id) or job
-            existing_yt = await _find_existing_yt_upload(ctx.st, fresh_yt_job)
-            if existing_yt is not None:
-                await cq.answer("Уже загружено — повторная загрузка отменена", show_alert=True)
-                await _safe_edit_markup(
-                    cq.message,
-                    f"✅ <b>Видео #{job_id} уже загружено в YouTube Shorts</b> (дубль предотвращён).\n"
-                    f"▶️ <a href=\"{html.escape(existing_yt['url'])}\">Открыть Shorts</a> · "
-                    f"🛠 <a href=\"{html.escape(existing_yt['studio_url'])}\">YouTube Studio</a>",
-                    kb=None,
-                )
-                return
-            privacy_req = parts[3].strip().lower() if len(parts) >= 4 else "private"
-            if privacy_req not in ("private", "public", "unlisted"):
-                privacy_req = "private"
-            mp4_p = _job_mp4_path(fresh_yt_job)
-            if mp4_p is None:
-                await cq.answer("Готовый MP4 не найден на диске", show_alert=True)
-                return
-            meta_yt = _resolve_job_yt_meta(fresh_yt_job)
             _YT_UPLOADING_JOBS.add(job_id)
             try:
+                fresh_yt_job = await ctx.st.get_video_job(job_id) or job
+                existing_yt = await _find_existing_yt_upload(ctx.st, fresh_yt_job)
+                if existing_yt is not None:
+                    await cq.answer("Уже загружено — повторная загрузка отменена", show_alert=True)
+                    await _safe_edit_markup(
+                        cq.message,
+                        f"✅ <b>Видео #{job_id} уже загружено в YouTube Shorts</b> (дубль предотвращён).\n"
+                        f"▶️ <a href=\"{html.escape(existing_yt['url'])}\">Открыть Shorts</a> · "
+                        f"🛠 <a href=\"{html.escape(existing_yt['studio_url'])}\">YouTube Studio</a>",
+                        kb=None,
+                    )
+                    return
+                privacy_req = parts[3].strip().lower() if len(parts) >= 4 else "private"
+                if privacy_req not in ("private", "public", "unlisted"):
+                    privacy_req = "private"
+                mp4_p = _job_mp4_path(fresh_yt_job)
+                if mp4_p is None:
+                    await cq.answer("Готовый MP4 не найден на диске", show_alert=True)
+                    return
+                meta_yt = _resolve_job_yt_meta(fresh_yt_job)
                 await cq.answer("Заливаю ролик в YouTube Shorts…")
                 await _safe_edit_markup(
                     cq.message,
@@ -7843,12 +8361,22 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     )
                     return
 
-                # Сначала фиксируем video_id в БД, чтобы даже при сетевом обрыве Telegram не допустить дубль.
-                latest_yt_job = await ctx.st.get_video_job(job_id) or fresh_yt_job
-                ov_yt = latest_yt_job.job_overrides()
-                ov_yt["__yt_video_id"] = str(up_res["video_id"])
-                ov_yt.pop("__yt_card_msg_id", None)
-                await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
+                # Сначала фиксируем video_id в БД атомарно, чтобы даже при сетевом обрыве Telegram не допустить дубль.
+                if hasattr(ctx.st, "patch_video_job_overrides_atomic"):
+                    ov_yt = await ctx.st.patch_video_job_overrides_atomic(
+                        job_id,
+                        {"__yt_video_id": str(up_res["video_id"]), "__yt_card_msg_id": None},
+                    )
+                    if str(ov_yt.get("__pitch_auto_mode") or "") == "rhythm_yt" and hasattr(ctx.st, "set_pitch_auto_status_atomic"):
+                        await ctx.st.set_pitch_auto_status_atomic(job_id, "uploaded_yt")
+                else:
+                    latest_yt_job = await ctx.st.get_video_job(job_id) or fresh_yt_job
+                    ov_yt = latest_yt_job.job_overrides()
+                    ov_yt["__yt_video_id"] = str(up_res["video_id"])
+                    ov_yt.pop("__yt_card_msg_id", None)
+                    if str(ov_yt.get("__pitch_auto_mode") or "") == "rhythm_yt":
+                        ov_yt["__pitch_auto_status"] = "uploaded_yt"
+                    await ctx.st.update_video_job(job_id, job_overrides_json=json.dumps(ov_yt, ensure_ascii=False))
                 try:
                     await ctx.st.upsert_video_publication(
                         job_id,
@@ -7857,6 +8385,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                     )
                 except Exception as pub_exc:
                     log.warning("upsert_video_publication after YT upload failed for #%s: %s", job_id, pub_exc)
+                await ctx._notify_pitch_batch_sync(cq.bot, chat_id, ov_yt.get("__pitch_batch_id"))
 
                 audit_note = (
                     "\nℹ️ <i>Google принудительно поставил статус <b>private</b> (приложение ещё не проходило YouTube API Audit) — "
