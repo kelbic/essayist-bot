@@ -37,6 +37,7 @@ YT_DATA_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
 DEFAULT_MONTHLY_BUDGET_USD = 75.0
 DEFAULT_ELEVENLABS_USD_PER_1K_CHARS = 0.1818  # ElevenLabs Creator: $22 / 121 000 кредитов (1 знак = 1 кредит)
 DEFAULT_NELEPI_LEGACY_TTS_USD_PER_1K = 0.30
+SPEND_SOURCE_KINDS = ("essayist_db", "blindspot_db", "nelepi_db")
 SUBSCRIBER_TIE_TOLERANCE = 10
 MEDIAN_MIN_AGE = timedelta(hours=48)
 
@@ -204,10 +205,12 @@ def _read_spend_events(
         return out
     kind = str(spend_source.get("kind") or "").strip()
     db_raw = str(spend_source.get("db_path") or "").strip()
-    if not kind or not db_raw:
+    if kind not in SPEND_SOURCE_KINDS or not db_raw:
+        out["spend_error"] = f"неизвестный журнал расходов «{kind}»"
         return out
     db_path = Path(db_raw)
     if not db_path.is_file():
+        out["spend_error"] = f"нет файла {db_path.name}"
         return out
 
     chg_events: list[tuple[datetime, float]] = []
@@ -549,6 +552,7 @@ def fetch_leaderboard_snapshot(
             "breaks_10k": 0,
             "spend_usd": spend_info["spend_usd"],
             "calibration_spend_usd": spend_info["calibration_spend_usd"],
+            "spend_error": spend_info["spend_error"],
             "budget_usd": budget_cap_usd,
             "budget_exhausted_at_utc": exhausted_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if exhausted_dt else "",
             "cost_per_video_usd": None,
@@ -673,8 +677,9 @@ def fetch_leaderboard_snapshot(
 
     # Авто-заморозка финального среза при достижении challenge_end_utc (02.02 00:00 МСК)
     if is_finished and not str(cfg.get("challenge_final_captured_at_utc") or "").strip():
+        # Без расходов не видно, какие ролики вышли сверх бюджета, поэтому такой срез ещё не итог
         active_no_errors = all(
-            not r.get("error")
+            not r.get("error") and not r.get("spend_error")
             for r in rows
             if r.get("status") == "active" and (r.get("channel_id") or r.get("handle"))
         )
@@ -783,7 +788,11 @@ def format_leaderboard_html(snap: dict[str, Any]) -> str:
         over_cnt = int(r.get("over_budget_videos") or 0)
         over_note = f" · ⛔ сверх бюджета: <b>{over_cnt}</b> рол." if over_cnt > 0 else ""
 
-        if in_chg:
+        if r.get("spend_error"):
+            lines.append(
+                f"   💰 ⚠️ <b>Расходы не прочитаны</b> ({html.escape(str(r['spend_error']))}): лимит бюджета не проверен, место предварительное"
+            )
+        elif in_chg:
             lines.append(
                 f"   💰 Потрачено: <b>${spend_usd:.2f} / ${row_cap:.0f}</b>"
                 f" · ролик: <b>{cpv_str}</b>"

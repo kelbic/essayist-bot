@@ -447,3 +447,49 @@ def test_leaderboard_paginates_over_50_videos_and_freezes_on_feb2(tmp_path: Path
     assert api_calls == calls_before
     assert snap_after["frozen"] is True
     assert snap_after["rows"][0]["challenge_videos"] == 55
+
+
+def test_unreadable_spend_is_shown_and_blocks_the_final_freeze(tmp_path: Path) -> None:
+    cfg = _base_cfg()
+    cfg["participants"] = [cfg["participants"][1]]
+    cfg["challenge_baseline_captured_at_utc"] = "2027-01-02T21:00:00Z"
+    spend_db = tmp_path / "lane.db"
+    cfg["participants"][0]["spend_source"] = {"kind": "nelepi_db", "db_path": str(spend_db), "recorded_tts_usd_per_1k": 0.30}
+    cfg_path = tmp_path / "challenge.json"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    def http(url: str, **_kw):
+        if "oauth2.googleapis.com/token" in url:
+            return {"access_token": "tok"}
+        return {"items": [{
+            "id": "UC_CLAUDE_111111111111",
+            "snippet": {"customUrl": "@pravda_slepili"},
+            "statistics": {"subscriberCount": "85", "viewCount": "0", "videoCount": "0"},
+            "contentDetails": {"relatedPlaylists": {"uploads": "UU_CLAUDE"}},
+        }]}
+
+    def snapshot() -> tuple[dict, str]:
+        snap = lb.fetch_leaderboard_snapshot(
+            config_path=cfg_path,
+            history_path=None,
+            creds={"client_id": "c", "client_secret": "s", "refresh_token": "r", "api_key": ""},
+            http_json=http,
+            now_utc=datetime(2027, 2, 1, 21, 5, 0, tzinfo=timezone.utc),
+        )
+        return snap, lb.format_leaderboard_html(snap)
+
+    for broken in (None, b"not a database, just text" * 50):  # файла нет, файл повреждён
+        if broken:
+            spend_db.write_bytes(broken)
+        snap, text = snapshot()
+        assert snap["frozen"] is False and "Расходы не прочитаны" in text and "$0.00 /" not in text
+        assert not lb.load_leaderboard_config(cfg_path).get("final_snapshot")
+
+    spend_db.unlink()
+    with sqlite3.connect(spend_db) as con:
+        con.execute("CREATE TABLE spend (id INTEGER PRIMARY KEY, at REAL, what TEXT, usd REAL, note TEXT)")
+        paid_at = datetime(2027, 1, 10, tzinfo=timezone.utc).timestamp()
+        con.execute("INSERT INTO spend (at, what, usd, note) VALUES (?, 'озвучка', 3.0, 'ролик')", (paid_at,))
+    snap, text = snapshot()
+    assert snap["frozen"] is True and "Расходы не прочитаны" not in text
+    assert snap["rows"][0]["spend_usd"] == pytest.approx(3.0 * 0.1818 / 0.30, abs=1e-4)

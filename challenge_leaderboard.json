@@ -41,6 +41,7 @@
       "spend_source": {
         "kind": "nelepi_db",
         "db_path": "/home/claude-agent/nelepi/data/lane.db",
+        "recorded_tts_usd_per_1k": 0.30,
         "voice_py_path": "/home/claude-agent/nelepi/lane/voice.py"
       },
       "baseline": {
