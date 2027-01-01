@@ -1271,6 +1271,15 @@ def _kb_theme_picker(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _refresh_frames_rows(job_id: int, stale: list[int] | None, *, drawn: bool) -> list[list[InlineKeyboardButton]]:
+    """Кнопка есть, только пока есть кадры под прежний текст. До отрисовки она бесплатна, после превью рисует их заново."""
+    if not stale:
+        return []
+    price = f"~${len(stale) * 0.04:.2f}" if drawn else "$0.00"
+    label = f"🖼 Обновить старые кадры: {', '.join(map(str, stale))} ({price})"
+    return [[InlineKeyboardButton(text=label, callback_data=f"vid:fresh:{job_id}")]]
+
+
 def _kb_script_edit(
     job_id: int,
     script: dict[str, Any] | None = None,
@@ -1360,6 +1369,7 @@ def _kb_script_edit(
         and script.get("source") != "literal"
         and (script.get("visual_fit") == "low" or bool(script.get("teaser_without_outcome")))
     )
+    rows.extend(_refresh_frames_rows(job_id, _detect_stale_frames_safe(script), drawn=False))
     auto_info = _extract_pitch_auto_info(script, job_overrides)
     if auto_info["active"]:
         rows.extend(
@@ -1424,17 +1434,18 @@ def _kb_preview_ready(
     n_cards: int = 0,
     evidence_media: dict[str, Any] | None = None,
     media_scenes: list[int] | None = None,
+    stale_scenes: list[int] | None = None,
 ) -> InlineKeyboardMarkup:
     cur_theme = _norm_theme(theme)
     rev_suf = f":{int(rev)}" if int(rev) > 0 else ""
     is_nb_theme = cur_theme in _ACTIVE_NB_THEMES
     active_m_prev = [int(x) for x in (media_scenes or []) if int(x) > 0]
     show_m_btn_prev = is_nb_theme and (evidence_media is not None or bool(active_m_prev))
-    m_btn_row_prev = (
-        [[InlineKeyboardButton(text=_media_entry_button_label(active_m_prev, evidence_media), callback_data=f"vid:mmenu:{job_id}:prev")]]
-        if show_m_btn_prev
-        else []
-    )
+    m_btn_row_prev = _refresh_frames_rows(job_id, stale_scenes, drawn=True)
+    if show_m_btn_prev:
+        m_btn_row_prev.append(
+            [InlineKeyboardButton(text=_media_entry_button_label(active_m_prev, evidence_media), callback_data=f"vid:mmenu:{job_id}:prev")]
+        )
     eff_n = max(1, int(n_shots or 4))
     n_live = max(0, eff_n - int(n_cards or 0))  # сцены с ИИ-кадрами; карточки медиа не оживляются и не перерисовываются
     eff_rhy_idxs = _compute_preset_indices_local(eff_n, "rhythm")
@@ -1844,6 +1855,11 @@ def _detect_stale_frames_safe(
         return [i + 1 for i, b in enumerate(beats) if b.get("stale_frame") and b.get("media_mode") != "source"]
 
 
+def _job_stale_frames(job: store.VideoJob) -> list[int]:
+    initial = job.initial_script_dict() if hasattr(job, "initial_script_dict") else None
+    return _detect_stale_frames_safe(job.script_dict() or {}, initial_script=initial)
+
+
 def _build_scene_voiceover_breakdown(
     script: dict[str, Any] | None,
     *,
@@ -2224,7 +2240,7 @@ def _format_script_card(
         if sync_warns else ""
     )
     stale_line = (
-        f"\n⚠️ <b>Кадры под старую строку ({_scene_nums(stale_nums_card)}):</b> текст озвучки заменён, а описание кадра осталось прежним — поправь <code>Кадр {stale_nums_card[0]}: ...</code>"
+        f"\n⚠️ <b>Кадры под старую строку ({_scene_nums(stale_nums_card)}):</b> текст озвучки заменён, а описание кадра осталось прежним — нажми «Обновить старые кадры» или напиши <code>Кадр {stale_nums_card[0]}: ...</code>"
         if stale_nums_card
         else ""
     )
@@ -2956,31 +2972,184 @@ class VideoFlowContext:
         _track_task(self._await_script(bot, chat_id, job_id, unit_name, res_path))
         return True
 
+    async def _record_script_llm_cost(self, job: store.VideoJob, res: dict[str, Any]) -> None:
+        cost = float(res.get("cost_usd") or 0.0)
+        calls = int(res.get("llm_calls") or 0)
+        if cost <= 0.0 and calls <= 0:
+            return
+        try:
+            await self.st.record_cost(
+                job.channel_id or 0,
+                job.user_id,
+                bool(res.get("ok")),
+                max(1, calls),
+                int(res.get("llm_tokens_in") or 0),
+                int(res.get("llm_tokens_out") or 0),
+                cost_usd=round(cost, 6),
+                kind="video_script",
+                chars=0,
+            )
+            if cost > 0.0:
+                await self.st.add_video_job_cost(job.id, cost)
+        except Exception as cost_exc:
+            log.warning("Failed to record script LLM cost for job #%d: %s", job.id, cost_exc)
+
+    async def start_refresh_frames_step(
+        self,
+        bot: Bot,
+        chat_id: int,
+        job_id: int,
+        *,
+        on_claimed: Callable[[], Awaitable[Any]] | None = None,
+    ) -> bool:
+        """«Обновить старые кадры»: режиссёр заново описывает помеченные кадры, озвучка не меняется.
+
+        До сборки меняются только описания ($0.00). После превью бот сразу рисует эти кадры заново поверх готового голоса.
+        """
+        async def _notify(txt: str) -> None:
+            try:
+                await bot.send_message(chat_id, txt)
+            except Exception:
+                pass
+
+        before = await self.st.get_video_job(job_id)
+        frames = _job_stale_frames(before) if before else []
+        if not before or not frames:
+            await _notify(f"✅ Видео #{job_id}: кадров под прежний текст нет, обновлять нечего.")
+            return False
+        ok, _att, unit_name, res_path = await self._claim_or_notify(
+            job_id, ("script_edit", "preview_ready"), "scripting", "frames", _notify
+        )
+        if not ok:
+            return False
+        if on_claimed is not None:
+            try:
+                await on_claimed()
+            except Exception:
+                pass
+        await _notify(
+            f"🖼 Видео #{job_id}: режиссёр заново описывает кадры {_scene_nums(frames)} под новый текст. "
+            "Озвучка и остальные кадры не меняются…"
+        )
+        try:
+            async with GLOBAL_WORKER_SEM:
+                await self.runner.launch(
+                    unit_name=unit_name,
+                    step="script",
+                    work_dir=res_path.parent,
+                    request_payload={
+                        "job_id": job_id,
+                        "source_text": before.source_text,
+                        "media_paths": before.media_paths(),
+                        "current_script": before.script_dict(),
+                        "initial_script": before.initial_script_dict() or None,
+                        "refresh_frames": frames,
+                    },
+                    result_path=res_path,
+                    private_network=False,
+                    memory_max="768M",
+                    runtime_max_sec=420,
+                )
+        except Exception as exc:
+            await self._undo_refresh_frames(bot, chat_id, before, str(exc))
+            return False
+        _track_task(self._await_refresh_frames(bot, chat_id, before, unit_name, res_path))
+        return True
+
+    async def _await_refresh_frames(
+        self, bot: Bot, chat_id: int, before: store.VideoJob, unit_name: str, res_path: Path
+    ) -> None:
+        job_id = before.id
+        try:
+            res = await self.runner.wait_result(unit_name, res_path, max_wait_s=450.0)
+            job = await self.st.get_video_job(job_id)
+            if not job or job.state != "scripting":
+                return
+            await self._record_script_llm_cost(job, res)
+            script = res.get("script")
+            done = [int(n) for n in (res.get("refreshed_frames") or [])]
+            if not res.get("ok") or not isinstance(script, dict) or not done:
+                await self._undo_refresh_frames(bot, chat_id, before, str(res.get("error") or "режиссёр не вернул новых кадров"))
+                return
+            redraw = before.state == "preview_ready" and (Path(job.work_dir) / "voice_clean_48k.wav").is_file()
+            _rev, ov_json = _bump_card_rev_overrides(job, script=script)
+            ov = json.loads(ov_json)
+            _touch_pitch_auto_on_edit(ov, script)
+            if not await self.st.update_video_job_if_state(
+                job_id,
+                ("scripting",),
+                state="preview_ready" if redraw else "script_edit",
+                script_json=json.dumps(script, ensure_ascii=False),
+                job_overrides_json=json.dumps(ov, ensure_ascii=False),
+                unit_name="",
+                error_text="",
+            ):
+                return
+            note = f"{_edit_result_note(res.get('edit_changes') or {})} (озвучка не менялась)"
+            job = await self.st.get_video_job(job_id) or job
+            if redraw:
+                await bot.send_message(chat_id, note, parse_mode="HTML")
+                if not await self.start_rebuild_scene_step(bot, chat_id, job_id, target_indices=done):
+                    await bot.send_message(
+                        chat_id,
+                        f"⚠️ Видео #{job_id}: описания новые, а перерисовка не началась. Нажми «🔄 Кадры», когда бот освободится.",
+                        reply_markup=self._build_revoice_rollback_kb(job_id, job, "preview_ready"),
+                    )
+                return
+            evidence = _load_evidence_media(job)
+            sent = await bot.send_message(
+                chat_id,
+                f"{note}\n\n"
+                + _format_script_card(
+                    job_id,
+                    script,
+                    assets_count=len(job.media_paths()),
+                    evidence_media=evidence,
+                    initial_script=job.initial_script_dict(),
+                    job_overrides=ov,
+                ),
+                parse_mode="HTML",
+                reply_markup=_kb_script_edit(job_id, script=script, evidence_media=evidence, job_overrides=ov),
+            )
+            await self.st.update_video_job_if_state(job_id, ("script_edit",), card_msg_id=sent.message_id)
+        except Exception as exc:
+            log.exception("_await_refresh_frames failed for job #%d", job_id)
+            await self._undo_refresh_frames(bot, chat_id, before, str(exc))
+
+    async def _undo_refresh_frames(self, bot: Bot, chat_id: int, before: store.VideoJob, error: str) -> None:
+        """Обновить кадры не вышло: задача возвращается в то состояние, из которого нажали кнопку."""
+        if not await self.st.update_video_job_if_state(
+            before.id,
+            ("scripting",),
+            state=before.state,
+            unit_name=before.unit_name,
+            result_path=before.result_path,
+            error_text=error[:350],
+        ):
+            return
+        script = before.script_dict()
+        kb = (
+            self._build_revoice_rollback_kb(before.id, before, "preview_ready")
+            if before.state == "preview_ready"
+            else _kb_script_edit(before.id, script=script, evidence_media=_load_evidence_media(before), job_overrides=before.job_overrides())
+        )
+        try:
+            sent = await bot.send_message(
+                chat_id,
+                f"⚠️ Видео #{before.id}: обновить кадры не вышло ({error[:200]}). Сценарий и кадры остались прежними.",
+                reply_markup=kb,
+            )
+            await self.st.update_video_job_if_state(before.id, (before.state,), card_msg_id=sent.message_id)
+        except Exception:
+            pass
+
     async def _await_script(self, bot: Bot, chat_id: int, job_id: int, unit_name: str, res_path: Path) -> None:
         try:
             res = await self.runner.wait_result(unit_name, res_path, max_wait_s=450.0)
             job = await self.st.get_video_job(job_id)
             if not job or job.state != "scripting":
                 return
-            script_cost = float(res.get("cost_usd") or 0.0)
-            script_llm_calls = int(res.get("llm_calls") or 0)
-            if script_cost > 0.0 or script_llm_calls > 0:
-                try:
-                    await self.st.record_cost(
-                        job.channel_id or 0,
-                        job.user_id,
-                        bool(res.get("ok")),
-                        max(1, script_llm_calls),
-                        int(res.get("llm_tokens_in") or 0),
-                        int(res.get("llm_tokens_out") or 0),
-                        cost_usd=round(script_cost, 6),
-                        kind="video_script",
-                        chars=0,
-                    )
-                    if script_cost > 0.0:
-                        await self.st.add_video_job_cost(job_id, script_cost)
-                except Exception as cost_exc:
-                    log.warning("Failed to record script LLM cost for job #%d: %s", job_id, cost_exc)
+            await self._record_script_llm_cost(job, res)
             if res.get("status") == "needs_source_text":
                 unf = res.get("unfurl") or {}
                 failed = unf.get("failed_urls") or []
@@ -4350,7 +4519,7 @@ class VideoFlowContext:
         stale_prev_nums = _detect_stale_frames_safe(job.script_dict() or {}, initial_script=init_sc_prev)
         if stale_prev_nums:
             notes.append(
-                f"⚠️ <b>Старые кадры ({_scene_nums(stale_prev_nums)}):</b> нарисованы под прежний текст строки — обнови <code>Кадр {stale_prev_nums[0]}: ...</code>"
+                f"⚠️ <b>Старые кадры ({_scene_nums(stale_prev_nums)}):</b> нарисованы под прежний текст строки — нажми «Обновить старые кадры» или напиши <code>Кадр {stale_prev_nums[0]}: ...</code>"
             )
         note_blk = ("\n" + "\n".join(notes)) if notes else ""
 
@@ -4454,6 +4623,7 @@ class VideoFlowContext:
             n_cards=n_cards_cur,
             evidence_media=evidence_cur,
             media_scenes=_media_scene_numbers(job.script_dict()),
+            stale_scenes=stale_prev_nums,
         )
         if sheet_p.is_file():
             sent = await bot.send_photo(
@@ -4711,6 +4881,7 @@ class VideoFlowContext:
             n_cards=int(rv_sum_rb.get("n_cards") or 0),
             evidence_media=_load_evidence_media(job),
             media_scenes=_media_scene_numbers(job.script_dict()),
+            stale_scenes=_job_stale_frames(job),
         )
 
     @staticmethod
@@ -5051,6 +5222,7 @@ class VideoFlowContext:
                 n_cards=int(rv_sum.get("n_cards") or 0),
                 evidence_media=_load_evidence_media(cur_rv_job),
                 media_scenes=_media_scene_numbers(cur_rv_job.script_dict()),
+                stale_scenes=_job_stale_frames(cur_rv_job),
             )
             if mp3_p.is_file():
                 sent = await bot.send_audio(
@@ -7586,6 +7758,7 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 n_cards=int(b_sum_r.get("n_cards") or len(ms_r)),
                 evidence_media=ev_r,
                 media_scenes=ms_r,
+                stale_scenes=_job_stale_frames(job),
             )
 
         if action == "tback":
@@ -8033,6 +8206,13 @@ def create_video_router(ctx: VideoFlowContext) -> Router:
                 allowed_from=("script_edit", "preview_ready", "failed"),
                 force_osint=True,
                 on_claimed=lambda: _safe_edit_markup(cq.message, kb=None),
+            )
+            return
+
+        if action == "fresh":
+            await cq.answer("Обновляю старые кадры…")
+            await ctx.start_refresh_frames_step(
+                cq.bot, chat_id, job_id, on_claimed=lambda: _safe_edit_markup(cq.message, kb=None)
             )
             return
 

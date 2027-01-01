@@ -154,3 +154,83 @@ async def test_text_and_frame_edit_after_preview_keeps_other_pictures(tmp_path: 
     assert launched == [] and job.state == "script_edit" and job.script_dict()["preserve_cached_keyframes"] is True
     assert "перерисую только кадры #3" in said[0] and not (wd / "voice_clean_48k.wav").exists()
     assert not (wd / "veo_clips" / "clip_03.mp4").exists() and (wd / "veo_clips" / "clip_02.mp4").exists()
+
+
+def _refreshed(request: dict[str, Any]) -> dict[str, Any]:
+    """Ответ воркера: режиссёр заново описал только запрошенные кадры."""
+    if "refresh_frames" not in request:
+        return {"ok": True}  # шаг перерисовки
+    script = json.loads(json.dumps(request["current_script"]))
+    for n in request["refresh_frames"]:
+        beat = script["beats"][n - 1]
+        beat.update(visual=f"Свежий кадр {n}", keyframe_prompt=f"Fresh {n}", frame_for_line=beat["narration"])
+        beat.pop("stale_frame", None)
+    script.pop("stale_frame_scenes", None)
+    changes = {"text": [], "frames": request["refresh_frames"], "other": []}
+    return {"ok": True, "script": script, "refreshed_frames": request["refresh_frames"], "edit_changes": changes}
+
+
+async def _press(ctx: Any, bot: Any, data: str) -> None:
+    handler = vf.create_video_router(ctx).callback_query.handlers[0].callback
+    message = SimpleNamespace(
+        bot=bot, message_id=500, chat=SimpleNamespace(id=ADMIN_ID, type="private"), edit_text=AsyncMock(), edit_reply_markup=AsyncMock(),
+        edit_caption=AsyncMock(), photo=None, text="карточка", caption=None,
+    )
+    await handler(SimpleNamespace(bot=bot, from_user=SimpleNamespace(id=ADMIN_ID, username=""), data=data, message=message, answer=AsyncMock()))
+    await _drain_bg()
+
+
+def _buttons(message: dict[str, Any]) -> dict[str, str]:
+    markup = message.get("reply_markup")
+    return {b.callback_data: b.text for row in (markup.inline_keyboard if markup else []) for b in row}
+
+
+NEW_LINE = "Кофемашина сломалась, и офис опустел за час."
+
+
+@pytest.mark.asyncio
+async def test_refresh_button_updates_only_stale_frame_descriptions(tmp_path: Path) -> None:
+    st, ctx, bot, jid, launched, _wd = await _setup(tmp_path, answer=_refreshed)
+    await _say(ctx, bot, f"Сцена 4: {NEW_LINE}")
+    assert _buttons(bot.sent_messages[-1])[f"vid:fresh:{jid}"] == "🖼 Обновить старые кадры: 4 ($0.00)"
+    assert "нажми «Обновить старые кадры»" in bot.sent_messages[-1]["text"]
+
+    await _press(ctx, bot, f"vid:fresh:{jid}")
+
+    job = await st.get_video_job(jid)
+    script = job.script_dict()
+    assert [r["step"] for r in launched] == ["script"] and launched[0]["refresh_frames"] == [4]
+    assert job.state == "script_edit" and NEW_LINE in script["voiceover_ru"]
+    assert [b["visual"] for b in script["beats"]] == [*FRAMES[:3], "Свежий кадр 4", *FRAMES[4:]]
+    card = bot.sent_messages[-1]
+    assert "описание кадров #4" in card["text"] and "под старую строку" not in card["text"]
+    assert f"vid:fresh:{jid}" not in _buttons(card) and f"vid:prev:{jid}" in _buttons(card)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer, state, steps", [
+    (_refreshed, "previewing", ["script", "rebuild-scene"]),
+    (lambda _r: {"ok": False, "error": "модель занята"}, "preview_ready", ["script"]),
+])
+async def test_refresh_after_preview_redraws_only_these_frames_or_changes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: Any, state: str, steps: list[str]
+) -> None:
+    st, ctx, bot, jid, launched, wd = await _setup(tmp_path, state="preview_ready", answer=answer)
+    monkeypatch.setattr(ctx, "_await_preview_pipeline", AsyncMock())
+    script = _script()
+    script["beats"][3].update(frame_for_line="Роботы красят забор у моря.", narration=LINES[3])
+    await st.update_video_job(jid, script_json=json.dumps(script, ensure_ascii=False))
+    (wd / "voice_clean_48k.wav").write_bytes(b"RIFF")
+    kb = vf._kb_preview_ready(jid, stale_scenes=vf._job_stale_frames(await st.get_video_job(jid)))
+    assert "🖼 Обновить старые кадры: 4 (~$0.04)" in [b.text for row in kb.inline_keyboard for b in row]
+
+    await _press(ctx, bot, f"vid:fresh:{jid}")
+
+    job = await st.get_video_job(jid)
+    assert job.state == state and [r["step"] for r in launched] == steps
+    assert (wd / "voice_clean_48k.wav").exists()
+    if len(steps) == 2:
+        assert launched[1]["target_indices"] == [4] and job.script_dict()["beats"][3]["visual"] == "Свежий кадр 4"
+    else:
+        assert job.script_dict() == script
+        assert "остались прежними" in bot.sent_messages[-1]["text"] and f"vid:fresh:{jid}" in _buttons(bot.sent_messages[-1])
