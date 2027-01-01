@@ -1095,3 +1095,67 @@ async def test_vpitch_zero_hil_edge_cases_await_script_races_retries_and_recover
     assert (await st_e.get_video_job(jid_cache_disp)).job_overrides()["__pitch_auto_status"] == "paused_disputed"
     assert (265715923, 88) in synced_batches
     assert "Сан-Франциско" in (wd_cd / "osint_brief.json").read_text(encoding="utf-8")
+
+
+class _StopLoop(BaseException):
+    pass
+
+
+@pytest.mark.asyncio
+async def test_pitcher_tells_owner_why_a_slot_is_empty(tmp_path: Path, monkeypatch) -> None:
+    """Пропущенный слот — одно сообщение с причиной и ближайшими темами; первый сбой модели ещё не пропуск."""
+    test_store = store.Store(str(tmp_path / "es.db"))
+    await test_store.init()
+    fake = _FakeBot()
+    monkeypatch.setattr(bot_mod, "st", test_store)
+    monkeypatch.setattr(bot_mod, "ADMIN", 265715923)
+    monkeypatch.setattr(bot_mod, "_ensure_video_router", lambda: None)
+    near = [{"headline_ru": "Фермеры сравнили <датчики>", "why": "нет неожиданности", "author": "beta", "url": "https://x.com/beta/status/1"}]
+    replies = [
+        {"ok": False, "reason": "no_strong_topics", "pool_size": 66, "near_misses": near},
+        {"ok": False, "reason": "llm_unavailable", "pool_size": 40},
+        {"ok": False, "reason": "llm_unavailable", "pool_size": 40},
+    ]
+    slots = ["2027-01-02 09:00", "2027-01-02 18:30"]
+
+    async def fake_once(_bot, **_kw):
+        return replies.pop(0)
+
+    def fake_due(*_a, last_slot_key="", **_kw):
+        rest = [s for s in slots if s > last_slot_key]
+        return rest[0] if rest else None
+
+    sent_after: list[int] = []
+
+    async def fake_sleep(_sec):
+        sent_after.append(len(fake.sent))
+        if len(sent_after) > 5:
+            raise _StopLoop
+
+    monkeypatch.setattr(bot_mod, "run_video_pitch_once", fake_once)
+    monkeypatch.setattr(bot_mod, "_due_video_pitch_slot_msk", fake_due)
+    monkeypatch.setattr(bot_mod.asyncio, "sleep", fake_sleep)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    with pytest.raises(_StopLoop):
+        await bot_mod.video_pitch_loop(fake)
+
+    assert sent_after == [0, 1, 1, 2, 2, 2]  # слот 09:00; сбой модели; слот 18:30 пропущен; дальше тишина
+    first, second = fake.sent[0], fake.sent[1]
+    assert first["chat_id"] == 265715923 and "Питчер 09:00 МСК: ролика не будет" in first["text"]
+    assert "сильной темы не нашлось" in first["text"] and "Просмотрено тем: 66" in first["text"]
+    assert "Фермеры сравнили &lt;датчики&gt;" in first["text"] and "нет неожиданности" in first["text"]
+    assert "18:30" in second["text"] and "не ответила ни одна модель" in second["text"]
+
+
+def test_pitch_card_names_backup_model_and_shows_what_to_check() -> None:
+    items = [{"headline_ru": "Хинтон пожалел о работе", "author": "a", "hook_idea_ru": "Инженер Хинтон пожалел.", "check_notes": ["«Инженер»", "14"]}]
+
+    def card(ranked_by: str) -> str:
+        return bot_mod._format_video_pitch_digest_card({"id": 1, "items": items, "pool_size": 5, "ranked_by": ranked_by})[0]
+
+    assert "Проверь по посту: «Инженер», 14" in card("llm_producer")
+    assert "запасная модель: Gemini" in card("llm_producer_gemini_fallback") and "эвристика" not in card("llm_producer_gemini_fallback")
+    assert "запасная модель" in card("llm_producer_gateway_fallback") and "эвристика" not in card("llm_producer_gateway_fallback")
+    assert "эвристика" in card("heuristic_strong_fallback")
+    disputed = bot_mod._format_pitch_skip_note({"reason": "all_disputed", "near_misses": [{"headline_ru": "Слух про GPT"}]})
+    assert "Опровергнуты:" in disputed and "пришли мне ссылку" not in disputed

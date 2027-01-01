@@ -1716,7 +1716,11 @@ def _format_video_pitch_digest_card(
     active_jid = batch.get("active_job_id")
     osint_st = str(batch.get("osint_status") or "").strip()
     ranked_by = str(batch.get("ranked_by") or "heuristic").strip().lower()
-    rank_chip = " · 🤖 LLM" if ranked_by == "llm_producer" else " · ⚠️ эвристика"
+    rank_chip = {
+        "llm_producer": " · 🤖 LLM",
+        "llm_producer_gemini_fallback": " · 🤖 запасная модель: Gemini",
+        "llm_producer_gateway_fallback": " · 🤖 запасная модель",
+    }.get(ranked_by, " · ⚠️ эвристика")
 
     head_lines = [
         f"🎬 <b>12ч Видео-Дайджест БД #{bid}</b> (Канал #{ch_id} · тем: <b>{pool_sz}</b>{rank_chip})",
@@ -1745,6 +1749,9 @@ def _format_video_pitch_digest_card(
         )
         if is_sel and it.get("hook_idea_ru"):
             head_lines.append(f"   💡 <i>Хук: {html.escape(str(it['hook_idea_ru'])[:135])}</i>")
+        check_notes = [str(x) for x in (it.get("check_notes") or []) if str(x).strip()]
+        if check_notes:
+            head_lines.append(f"   ⚠️ <i>Проверь по посту: {html.escape(', '.join(check_notes)[:120])}</i>")
 
     osint_labels = {
         "confirmed": "🔎 Авто-OSINT: ✅ <b>confirmed</b> (факты подтверждены веб-источниками)",
@@ -1817,6 +1824,53 @@ def _format_video_pitch_digest_card(
             )
     kb_rows.append([InlineKeyboardButton(text="⚙️ Питчер 12ч", callback_data="vpitch:panel")])
     return "\n".join(head_lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+_PITCH_SKIP_REASONS = {
+    "no_strong_topics": "сильной темы не нашлось",
+    "empty_pool": "за сутки нет ни одного нового поста",
+    "all_disputed": "все отобранные темы опровергла проверка в вебе",
+    "llm_unavailable": "не ответила ни одна модель: ни Claude, ни Gemini, ни платный шлюз",
+}
+
+
+def _format_pitch_skip_note(res: dict, *, slot_key: str | None = None) -> str:
+    """Сообщение владельцу, когда питчер не нашёл темы: причина, размер пула и ближайшие темы."""
+    reason = str(res.get("reason") or "empty_pool")
+    slot_m = re.search(r"(\d{1,2}:\d{2})\s*$", str(slot_key or ""))
+    head = f"📭 <b>Питчер{f' {slot_m.group(1)} МСК' if slot_m else ''}: ролика не будет</b>"
+    pool_sz = int(res.get("pool_size") or 0)
+    lines = [
+        head,
+        f"Причина: {_PITCH_SKIP_REASONS.get(reason, html.escape(reason))}"
+        + (f". Просмотрено тем: {pool_sz}." if pool_sz else "."),
+    ]
+    near = [n for n in (res.get("near_misses") or []) if isinstance(n, dict) and n.get("headline_ru")][:3]
+    if near:
+        lines.append("\nБлиже всего были:" if reason != "all_disputed" else "\nОпровергнуты:")
+        for i, n in enumerate(near, 1):
+            url = str(n.get("url") or "")
+            link = f' <a href="{html.escape(url)}">↗</a>' if url.startswith("https://") else ""
+            tail = f" — {html.escape(str(n['why'])[:80])}" if n.get("why") else ""
+            author = f" <code>@{html.escape(str(n['author']))}</code>" if n.get("author") else ""
+            lines.append(f"{i}. {html.escape(str(n['headline_ru'])[:125])}{link}{author}{tail}")
+        if reason != "all_disputed":
+            lines.append("\nЕсли какая-то из них всё-таки нужна, пришли мне ссылку на пост.")
+    return "\n".join(lines)
+
+
+async def _notify_pitch_skipped(bot: Bot, res: dict, *, slot_key: str | None = None) -> bool:
+    """Питчер не молчит: о каждом пропущенном слоте владелец узнаёт одним сообщением."""
+    if str(res.get("reason") or "") not in _PITCH_SKIP_REASONS:
+        return False
+    try:
+        await bot.send_message(
+            ADMIN, _format_pitch_skip_note(res, slot_key=slot_key), parse_mode="HTML", disable_web_page_preview=True
+        )
+        return True
+    except Exception as exc:
+        log.warning("video_pitch_loop: skip notice failed: %s", exc)
+        return False
 
 
 async def _pitch_launch_selected_item(
@@ -2125,7 +2179,13 @@ async def run_video_pitch_once(
         llm_json_fn=llm_json_fn,
     )
     if not digest.get("ok") or not digest.get("items"):
-        return {"ok": False, "reason": digest.get("reason") or "empty_pool", "channel_id": eff_ch}
+        return {
+            "ok": False,
+            "reason": digest.get("reason") or "empty_pool",
+            "channel_id": eff_ch,
+            "pool_size": int(digest.get("pool_size") or 0),
+            "near_misses": list(digest.get("near_misses") or []),
+        }
 
     batch_id = await st.create_video_pitch_batch(
         channel_id=eff_ch,
@@ -2158,7 +2218,12 @@ async def run_video_pitch_once(
                 headline=str(shown_it.get("headline_ru") or shown_it.get("text") or ""),
             )
         await st.set_setting("video_pitch_last_at", datetime.now(timezone.utc).isoformat())
-    return {**res, "pool_size": digest.get("pool_size", 0), "ranked_by": digest.get("ranked_by")}
+    out = {**res, "pool_size": digest.get("pool_size", 0), "ranked_by": digest.get("ranked_by")}
+    if res.get("reason") == "all_disputed":
+        out["near_misses"] = [
+            {k: str(it.get(k) or "") for k in ("headline_ru", "author", "url")} for it in digest["items"][:3]
+        ]
+    return out
 
 
 async def _format_vpitch_panel(note: str = "") -> tuple[str, InlineKeyboardMarkup]:
@@ -2298,10 +2363,7 @@ async def cmd_vpitch(message: Message, command: CommandObject) -> None:
         except Exception:
             pass
         if not res.get("ok"):
-            await message.answer(
-                f"📭 Новых непросмотренных сюжетов для видео за последние 24ч в БД пока нет (<code>{html.escape(str(res.get('reason')))}</code>).",
-                parse_mode="HTML",
-            )
+            await message.answer(_format_pitch_skip_note(res), parse_mode="HTML", disable_web_page_preview=True)
         return
     if arg.isdigit() and int(arg) > 0:
         await st.set_setting("video_pitch_channel_id", str(int(arg)))
@@ -2378,9 +2440,7 @@ async def cb_vpitch(cq: CallbackQuery) -> None:
         await cq.answer("Собираю дайджест и сценарий…")
         res = await run_video_pitch_once(cq.bot, chat_id=chat_id, trigger_source="manual")
         if not res.get("ok"):
-            txt, kb = await _format_vpitch_panel(
-                f"📭 Новых непросмотренных тем за 24ч не найдено (<code>{html.escape(str(res.get('reason')))}</code>)."
-            )
+            txt, kb = await _format_vpitch_panel(_format_pitch_skip_note(res))
             if cq.message:
                 await cq.message.edit_text(txt, parse_mode="HTML", reply_markup=kb)
         return
@@ -2644,6 +2704,7 @@ async def video_pitch_loop(bot: Bot) -> None:
                                         if due_slot_key:
                                             await st.set_setting("video_pitch_last_slot_msk", due_slot_key)
                                         log.warning("video_pitch_loop: skipped slot=%s after 2 llm_unavailable attempts", due_slot_key or "interval")
+                                        await _notify_pitch_skipped(bot, res, slot_key=due_slot_key)
                                 else:
                                     await st.set_setting("video_pitch_llm_fail_count", "0")
                                     await st.set_setting("video_pitch_last_at", datetime.now(timezone.utc).isoformat())
@@ -2654,6 +2715,7 @@ async def video_pitch_loop(bot: Bot) -> None:
                                         due_slot_key or "interval",
                                         fail_reason,
                                     )
+                                    await _notify_pitch_skipped(bot, res, slot_key=due_slot_key)
         except Exception as exc:
             log.warning("video_pitch_loop tick error: %s", exc)
         await asyncio.sleep(VIDEO_PITCH_TICK_SECONDS)
