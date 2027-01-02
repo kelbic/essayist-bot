@@ -3366,8 +3366,9 @@ async def test_flexible_4_to_6_scenes_switching_keeps_v5_and_extracts_text_link_
     await ctx.handle_grouped_input([m_ent])
     await _drain_bg()
 
+    # Скрытая text_link ссылка на X в /v НЕ должна молча подмешивать внешний аккаунт в пул питчера (питчер работает строго по Каналу #6)
     handles = {s["handle_lower"] for s in await st.list_video_pitch_sources(enabled_only=True)}
-    assert "entityonlylab" in handles
+    assert "entityonlylab" not in handles
     assert "foo" not in handles
 
     j1 = await st.get_video_job(1)
@@ -3421,8 +3422,9 @@ async def test_flexible_4_to_6_scenes_switching_keeps_v5_and_extracts_text_link_
         assert script_reqs[-1]["n_scenes"] == len_choice
         assert script_reqs[-1]["prompt_version"] == "v5_prose_first"
 
-    # `/vpitch del` (upsert enabled=False) для несуществующего автора честно возвращает False, а для активного — True
+    # `/vpitch del` (upsert enabled=False) для несуществующего автора честно возвращает False, а для добавленного вручную — True
     assert (await st.upsert_video_pitch_source("NeverExisted99", added_by="manual_cmd", enabled=False)) is False
+    assert (await st.upsert_video_pitch_source("EntityOnlyLab", added_by="manual_cmd", enabled=True)) is True
     assert (await st.upsert_video_pitch_source("EntityOnlyLab", added_by="manual_cmd", enabled=False)) is True
 
     # Для EN или `three3d` выбор 4 сцен через `vid:len` откатывается на `v3_director`, а не на 6-сценный `v3_story6_arc`

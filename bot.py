@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1737,6 +1738,7 @@ def _format_video_pitch_digest_card(
         trig = html.escape(str(it.get("trigger_label") or ""))
         likes = int(it.get("likes") or 0)
         media_chip = " · 🎬MP4" if it.get("has_video") else (f" · 🖼×{it['photo_count']}" if int(it.get("photo_count") or 0) > 0 else "")
+        pub_chip = " · 📢ТГ" if it.get("published_in_channel") else ""
         likes_chip = f" · ❤️{likes}" if likes > 0 else ""
         lb = float(it.get("learned_boost") or 0.0)
         learn_chip = f" · 🧠{'+' if lb > 0 else ''}{lb:.1f}" if abs(lb) >= 1.5 else ""
@@ -1745,7 +1747,7 @@ def _format_video_pitch_digest_card(
         bold_open, bold_close = ("<b>", "</b>") if is_sel else ("", "")
         head_lines.append(
             f"{mark} {bold_open}{hl}{bold_close}{link}\n"
-            f"   <code>@{author}</code>{likes_chip}{media_chip} · <i>{trig}</i>{learn_chip}"
+            f"   <code>@{author}</code>{pub_chip}{likes_chip}{media_chip} · <i>{trig}</i>{learn_chip}"
         )
         if is_sel and it.get("hook_idea_ru"):
             head_lines.append(f"   💡 <i>Хук: {html.escape(str(it['hook_idea_ru'])[:135])}</i>")
@@ -2150,7 +2152,7 @@ async def run_video_pitch_once(
     enrich_fn=None,
     start_script: bool = True,
 ) -> dict:
-    """P1-10: собирает 12ч дайджест по ленте `twidgest.db` + отдельному пулу X-авторов питчера, запускает авто-OSINT и выдаёт карточку Шага 1."""
+    """P1-10: собирает 12ч дайджест СТРОГО по активным источникам Канала #6 в `twidgest.db` (с приоритетом опубликованным в ТГ), запускает авто-OSINT и выдаёт карточку Шага 1."""
     target_chat = int(chat_id or ADMIN)
     raw_ch = await st.get_setting("video_pitch_channel_id", str(DEFAULT_VIDEO_PITCH_CHANNEL_ID))
     eff_ch = int(channel_id) if channel_id is not None else (int(raw_ch) if str(raw_ch).isdigit() else DEFAULT_VIDEO_PITCH_CHANNEL_ID)
@@ -2160,10 +2162,6 @@ async def run_video_pitch_once(
             await asyncio.to_thread(_run_free_radar_sync, max(18, int(lookback_hours)))
         except Exception as exc_r:
             log.warning("vpitch channel free radar refresh failed: %s", exc_r)
-        try:
-            await _sync_pitcher_only_authors_once(max_age_hours=max(24.0, float(lookback_hours) * 1.5))
-        except Exception as exc:
-            log.warning("vpitch pitcher-only X refresh failed: %s", exc)
 
     vpd = _load_video_pitch_module()
     pb = load_active_channel_playbook()
@@ -2177,6 +2175,7 @@ async def run_video_pitch_once(
         top_k=5,
         use_llm=use_llm,
         llm_json_fn=llm_json_fn,
+        include_pitcher_only_sources=False,
     )
     if not digest.get("ok") or not digest.get("items"):
         return {
@@ -2242,11 +2241,20 @@ async def _format_vpitch_panel(note: str = "") -> tuple[str, InlineKeyboardMarku
     stats = await st.get_video_pitch_stats()
     dec = stats["decisions"]
 
-    pitch_sources = await st.list_video_pitch_sources(enabled_only=True)
-    src_handles = [f"<code>@{html.escape(str(r['handle']))}</code>" for r in pitch_sources[:14]]
-    more_src = f" (+{len(pitch_sources) - 14})" if len(pitch_sources) > 14 else ""
+    ch_sources_cnt = 0
+    try:
+        if Path(TWIDGEST_DB).is_file():
+            with sqlite3.connect(f"file:{TWIDGEST_DB}?mode=ro", uri=True, timeout=3.0) as _twc:
+                _row_sc = _twc.execute(
+                    "SELECT COUNT(*) FROM channel_sources WHERE channel_id=? AND is_active=1",
+                    (ch_id,),
+                ).fetchone()
+                ch_sources_cnt = int(_row_sc[0] or 0) if _row_sc else 0
+    except Exception:
+        ch_sources_cnt = 0
 
     sched_lbl = f"слоты: <b>{html.escape(_format_pitch_slots_label(slots))}</b>" if slots else f"интервал: <b>каждые {hrs}ч</b>"
+    src_cnt_lbl = f" (<b>{ch_sources_cnt}</b> шт.)" if ch_sources_cnt else ""
     lines = [
         "🎬 <b>Видео-Питчер (Дайджест БД → Авто-OSINT → Шаг 1)</b>",
         f"• Статус: {'✅ <b>АКТИВЕН</b>' if enabled else '⏸ <b>НА ПАУЗЕ</b>'} · {sched_lbl} · Канал <b>#{ch_id}</b>",
@@ -2255,9 +2263,8 @@ async def _format_vpitch_panel(note: str = "") -> tuple[str, InlineKeyboardMarku
         f"• Последний питч: <code>{html.escape(last_at[:19].replace('T', ' ') + ' UTC') if last_at else 'ещё не запускался'}</code>",
         f"• Собрано дайджестов: <b>{stats['batches_count']}</b> · Golden Set решений: "
         f"✅ в работу <b>{dec['accepted']}</b> · 🔄 смена сюжета <b>{dec['switched']}</b> · ✖ отклонено <b>{dec['rejected']}</b>",
-        f"• Авторы только для питчера (вне ленты #{ch_id}, <b>{len(pitch_sources)}</b>): "
-        + (", ".join(src_handles) + more_src if src_handles else "нет")
-        + "\n  <i>Новые X-авторы добавляются автоматически по твоим ссылкам (или <code>/vpitch add @handle</code> / <code>del @handle</code>).</i>",
+        f"• Источники: <b>только активные источники Канала #{ch_id}</b>{src_cnt_lbl}, приоритет уже опубликованным в ТГ (<code>📢ТГ</code>).\n"
+        f"  <i>Внешний пул питчера отключён — добавляй/убирай авторов через <code>/addsource {ch_id}</code> в Twidgest-боте.</i>",
     ]
     try:
         vpd = _load_video_pitch_module()

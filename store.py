@@ -464,15 +464,8 @@ CREATE TABLE IF NOT EXISTS video_pitch_posts (
 CREATE INDEX IF NOT EXISTS idx_vpitch_posts_queued ON video_pitch_posts(queued_at);
 """
 
-DEFAULT_PITCHER_ONLY_HANDLES: tuple[str, ...] = (
-    "SHAyesbullshi",
-    "KKAYABALI",
-    "DecisionOS",
-    "JamieAA_Again",
-    "dexerto",
-    "AndrewCurran_",
-    "Tylerhe01",
-)
+# Питчер работает строго по активным источникам Канала #6 (twidgest.db) — внешний seed-список отключён
+DEFAULT_PITCHER_ONLY_HANDLES: tuple[str, ...] = ()
 _RESERVED_X_HANDLES = frozenset(
     {
         "i", "home", "explore", "search", "intent", "hashtag", "share",

@@ -6642,19 +6642,8 @@ class VideoFlowContext:
         raw_text = "\n\n".join(texts).strip()
         has_photos = any(bool(m.photo) for m in messages)
         is_forwarded = any(getattr(m, "forward_origin", None) is not None for m in messages)
-        if self._is_superadmin(uid) and hasattr(self.st, "register_pitch_sources_from_text"):
-            entity_urls: list[str] = []
-            for m_ent in messages:
-                for ent in (*(getattr(m_ent, "entities", None) or ()), *(getattr(m_ent, "caption_entities", None) or ())):
-                    u_ent = str(getattr(ent, "url", "") or "").strip()
-                    if u_ent:
-                        entity_urls.append(u_ent)
-            owner_url_blob = f"{raw_text}\n" + "\n".join(entity_urls) if entity_urls else raw_text
-            if owner_url_blob and re.search(r"(?<![A-Za-z0-9-])(?:x|twitter|fxtwitter|vxtwitter|fixupx)\.com/", owner_url_blob, re.I):
-                try:
-                    await self.st.register_pitch_sources_from_text(owner_url_blob, added_by="owner_link")
-                except Exception as exc_ps:
-                    log.warning("register_pitch_sources_from_text failed: %s", exc_ps)
+        # Питчер работает строго по активным источникам Канала #6 в twidgest.db —
+        # разовые X-ссылки владельца в /v НЕ подмешиваем автоматически во внешний список питчера.
 
         # 1. Явные префиксы `/v` и `/e` (включая подпись к первому фото альбома!)
         m_pref = _PREFIX_CMD_RE.match(raw_text)

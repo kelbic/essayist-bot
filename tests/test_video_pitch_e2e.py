@@ -230,13 +230,11 @@ async def test_vpitch_auto_osint_disputed_guard_switch_and_reject_memory(tmp_pat
     assert stats["decisions"]["switched"] >= 1
     assert stats["decisions"]["pitched"] >= 1
 
-    # Проверяем, что причина отказа записана в БД и что 7 авторов питчера посеяны отдельно от ленты канала #6
+    # Проверяем, что причина отказа записана в БД и что внешние seed-аккаунты (@dexerto/@decisionos и др.) по умолчанию НЕ посеяны (питчер работает строго по Каналу #6)
     seeded_sources = await test_store.list_video_pitch_sources(enabled_only=True)
-    seeded_handles = {s["handle_lower"] for s in seeded_sources}
-    for expected_h in ("shayesbullshi", "kkayabali", "decisionos", "jamieaa_again", "dexerto", "andrewcurran_", "tylerhe01"):
-        assert expected_h in seeded_handles
+    assert seeded_sources == []
 
-    # Автодобавление нового X-автора по ссылке владельца (без мусорных /i/status/, без ложных доменов dropbox.com и без изменения twidgest.db)
+    # Явный вызов register_pitch_sources_from_text по-прежнему корректно парсит x.com и отсекает /i/status/ и чужие домены
     added = await test_store.register_pitch_sources_from_text(
         "Посмотри https://x.com/FreshHardLab/status/1999888777666 и https://x.com/i/status/123 и https://dropbox.com/user/status/555",
         added_by="owner_link",
