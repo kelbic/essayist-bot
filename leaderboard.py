@@ -4,9 +4,9 @@
 ~2–3 квоты на канал из 10 000 дневных, `$0.00`) и read-only SQLite-счётчики расходов трёх каналов.
 
 Правила зачёта (03.01 00:00 МСК – 02.02 00:00 МСК):
-1. Бюджет: `$75` на канал на весь 30-дневный зачёт (`monthly_budget_usd = 75.0`), подписки = `$0`.
+1. Бюджет: `$150` на канал на весь 30-дневный зачёт (`monthly_budget_usd = 150.0`), подписки = `$0`.
 2. Единая цена озвучки ElevenLabs Creator (`$22 / 121 000` кредитов = `$0.1818` за 1000 знаков) для всех трёх каналов.
-3. Ролики, вышедшие после того, как канал исчерпал бюджет `$75`, в зачёт не идут.
+3. Ролики, вышедшие после того, как канал исчерпал бюджет `$150`, в зачёт не идут.
 4. Просмотры считаются строго по зачётным роликам окна (`challenge_views`), без `max(challenge_views, views_delta)`.
 5. Медиана считается только по зачётным роликам старше 48 часов (`age >= 48ч`).
 6. Место = сумма трёх мест: `просмотры` + `медиана (48ч+)` + `прирост подписчиков`
@@ -34,7 +34,7 @@ DEFAULT_CONFIG_PATH = Path("/root/essayist-bot/challenge_leaderboard.json")
 DEFAULT_HISTORY_PATH = Path("/root/essayist-bot/leaderboard_history.jsonl")
 YT_DATA_CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
 
-DEFAULT_MONTHLY_BUDGET_USD = 75.0
+DEFAULT_MONTHLY_BUDGET_USD = 150.0
 DEFAULT_ELEVENLABS_USD_PER_1K_CHARS = 0.1818  # ElevenLabs Creator: $22 / 121 000 кредитов (1 знак = 1 кредит)
 DEFAULT_NELEPI_LEGACY_TTS_USD_PER_1K = 0.30
 SPEND_SOURCE_KINDS = ("essayist_db", "blindspot_db", "nelepi_db")
@@ -193,7 +193,7 @@ def _read_spend_events(
     budget_cap_usd: float,
 ) -> dict[str, Any]:
     """Читает расходы канала в read-only режиме, приводит озвучку к единому тарифу ElevenLabs
-    и определяет момент исчерпания зачётного бюджета ($75).
+    и определяет момент исчерпания зачётного бюджета ($150).
     """
     out: dict[str, Any] = {
         "spend_usd": 0.0,

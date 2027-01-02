@@ -20,7 +20,7 @@ def _base_cfg() -> dict:
         "challenge_baseline_captured_at_utc": "",
         "calibration_days": 7,
         "challenge_days": 30,
-        "monthly_budget_usd": 75.0,
+        "monthly_budget_usd": 150.0,
         "elevenlabs_usd_per_1k_chars": 0.1818,
         "participants": [
             {
@@ -126,7 +126,7 @@ def test_leaderboard_calibration_uses_challenge_views_only_and_48h_median(tmp_pa
         now_utc=datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc),
     )
     assert snap["in_challenge"] is False
-    assert snap["monthly_budget_usd"] == 75.0
+    assert snap["monthly_budget_usd"] == 150.0
     assert [r["id"] for r in snap["rows"]] == ["claude", "hybrid", "antigravity"]
 
     cld, hyb, _ = snap["rows"]
@@ -142,7 +142,7 @@ def test_leaderboard_calibration_uses_challenge_views_only_and_48h_median(tmp_pa
     assert cld["rank_subs"] == 1 and hyb["rank_subs"] == 1
 
     txt = lb.format_leaderboard_html(snap)
-    assert "$75" in txt
+    assert "$150" in txt
     assert "Медиана 48ч+" in txt
     assert "10k+:" in txt
 
@@ -248,15 +248,15 @@ def test_spend_tracking_unified_tts_and_over_budget_video_cutoff(tmp_path: Path)
         conn.execute(
             "CREATE TABLE essay_costs (id INTEGER PRIMARY KEY, created_at TEXT, kind TEXT, cost_usd REAL, chars INTEGER)"
         )
-        # До 03.01 (калибровка — не входит в $75 зачёта)
+        # До 03.01 (калибровка — не входит в $150 зачёта)
         conn.execute("INSERT INTO essay_costs VALUES (1, '2026-12-30T10:00:00+00:00', 'video_veo', 10.0, 0)")
         # Не-видео расход 'essay' — игнорируется (нужен только kind LIKE 'video%')
         conn.execute("INSERT INTO essay_costs VALUES (2, '2027-01-03T08:00:00+00:00', 'essay', 9.99, 0)")
         # Зачётный TTS 1000 знаков со старой цифрой $0.11 -> должен посчитаться по единой цене $0.1818!
         conn.execute("INSERT INTO essay_costs VALUES (3, '2027-01-03T09:00:00+00:00', 'video_tts', 0.11, 1000)")
-        # Крупные траты Veo/черновики, которые ровно в 2027-01-10T12:00:00Z доводят расход до >= $75.00
-        conn.execute("INSERT INTO essay_costs VALUES (4, '2027-01-05T10:00:00+00:00', 'video_veo', 40.0, 0)")
-        conn.execute("INSERT INTO essay_costs VALUES (5, '2027-01-10T12:00:00+00:00', 'video_veo', 35.0, 0)")
+        # Крупные траты Veo/черновики, которые ровно в 2027-01-10T12:00:00Z доводят расход до >= $150.00
+        conn.execute("INSERT INTO essay_costs VALUES (4, '2027-01-05T10:00:00+00:00', 'video_veo', 80.0, 0)")
+        conn.execute("INSERT INTO essay_costs VALUES (5, '2027-01-10T12:00:00+00:00', 'video_veo', 70.0, 0)")
 
     blindspot_db = tmp_path / "blindspot.db"
     with sqlite3.connect(blindspot_db) as conn:
@@ -339,7 +339,7 @@ def test_spend_tracking_unified_tts_and_over_budget_video_cutoff(tmp_path: Path)
     by_id = {r["id"]: r for r in snap["rows"]}
 
     # Пункт 3: все три канала получили ровно $0.1818 за 1000 знаков озвучки!
-    assert by_id["hybrid"]["spend_usd"] == pytest.approx(75.1818, abs=1e-4)
+    assert by_id["hybrid"]["spend_usd"] == pytest.approx(150.1818, abs=1e-4)
     assert by_id["antigravity"]["spend_usd"] == pytest.approx(0.1818 + 0.08, abs=1e-4)
     assert by_id["claude"]["spend_usd"] == pytest.approx(0.1818 + 0.50, abs=1e-4)
 
@@ -355,7 +355,7 @@ def test_spend_tracking_unified_tts_and_over_budget_video_cutoff(tmp_path: Path)
 
     html_card = lb.format_leaderboard_html(snap)
     assert "Потрачено:" in html_card
-    assert "/ $75" in html_card
+    assert "/ $150" in html_card
     assert "ролик:" in html_card
     assert "1k просм.:" in html_card
     assert "сверх бюджета: <b>1</b> рол." in html_card

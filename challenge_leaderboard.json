@@ -8,7 +8,7 @@
   "final_snapshot": null,
   "calibration_days": 7,
   "challenge_days": 30,
-  "monthly_budget_usd": 75.0,
+  "monthly_budget_usd": 150.0,
   "elevenlabs_usd_per_1k_chars": 0.1818,
   "participants": [
     {
